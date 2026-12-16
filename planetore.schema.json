@@ -1,0 +1,2182 @@
+{
+  "$defs": {
+    "OneOrMany": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "PatchMode": {
+      "description": "What a patch does to targeted features that meet its mask",
+      "oneOf": [
+        {
+          "const": "clip",
+          "description": "Keep the parts outside the mask",
+          "type": "string"
+        },
+        {
+          "const": "drop",
+          "description": "Delete the whole feature, from every tile and zoom, if any part of it meets the mask",
+          "type": "string"
+        }
+      ]
+    },
+    "Patterns": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "Pattern written as one value or a list"
+    },
+    "RawAllAttributes": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RawAllAttributesFilter"
+        }
+      ],
+      "description": "`all_attributes`: `true` or a filter on names to keep"
+    },
+    "RawAllAttributesFilter": {
+      "additionalProperties": false,
+      "properties": {
+        "exclude": {
+          "default": [],
+          "description": "Names to exclude",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "default": [],
+          "description": "Names to keep (all if omitted)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "types": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Attribute types (name -> `string` / `int` / `float` / `bool`; `*` and `?` wildcards in names).\nInferred from the value if omitted. Attributes that do not convert (e.g. `abc` as `int`) are\nnot output",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "RawAsNeeded": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RawThin"
+        }
+      ],
+      "description": "`drop_as_needed` / `coalesce_as_needed`: `true` / `false` or a strategy"
+    },
+    "RawBounds": {
+      "anyOf": [
+        {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "RawClip": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RawClipMode"
+        }
+      ],
+      "description": "Whether to clip to tiles"
+    },
+    "RawClipMode": {
+      "enum": [
+        "single_tile"
+      ],
+      "type": "string"
+    },
+    "RawCluster": {
+      "additionalProperties": false,
+      "description": "Point clustering",
+      "properties": {
+        "aggregate": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Attribute -> aggregation (sum / product / min / max / mean / comma / concat / arbitrary /\narbitrary_non_null)",
+          "type": "object"
+        },
+        "comma": {
+          "default": [],
+          "description": "Attributes set to the distinct values of clustered points joined by commas",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "count": {
+          "default": null,
+          "description": "Attribute for the cluster count (default `point_count`; not set on single points)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "distance": {
+          "description": "Clustering distance (pixels on a 256-pixel tile)",
+          "format": "double",
+          "type": "number"
+        },
+        "max": {
+          "default": [],
+          "description": "Numeric attributes set to the maximum over clustered points",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_zoom": {
+          "default": null,
+          "description": "Cluster up to this zoom (default one below max zoom)",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mean": {
+          "default": [],
+          "description": "Numeric attributes averaged over clustered points",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "min": {
+          "default": [],
+          "description": "Numeric attributes set to the minimum over clustered points",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "min_zoom": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sum": {
+          "default": [],
+          "description": "Numeric attributes summed over clustered points",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "distance"
+      ],
+      "type": "object"
+    },
+    "RawDedupe": {
+      "additionalProperties": false,
+      "description": "Remove duplicates within a tile",
+      "properties": {
+        "by": {
+          "description": "Among features with the same value of this attribute (usually a `_` temporary), keep the first\nin order",
+          "type": "string"
+        },
+        "max_zoom": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_zoom": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prefer": {
+          "default": null,
+          "description": "Prefer features where this attribute is truthy (replaces a kept one where it is falsy)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "by"
+      ],
+      "type": "object"
+    },
+    "RawDropRate": {
+      "additionalProperties": false,
+      "description": "Settings for thinning points at low zooms",
+      "properties": {
+        "base_zoom": {
+          "default": null,
+          "description": "Keep all points at and above this zoom (default: the schema's max zoom)",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lines": {
+          "default": false,
+          "description": "Thin lines too (positioned at the bbox center; tippecanoe's `--drop-lines`). Default: points only",
+          "type": "boolean"
+        },
+        "polygons": {
+          "default": false,
+          "description": "Thin polygons too (tippecanoe's `--drop-polygons`)",
+          "type": "boolean"
+        },
+        "rate": {
+          "description": "Inverse of the fraction of points kept at each lower zoom (tippecanoe default 2.5)",
+          "format": "double",
+          "type": "number"
+        },
+        "retain_multiplier": {
+          "default": null,
+          "description": "Keep this multiple of the points `rate` would keep at each zoom, and mark those `rate` keeps\nwith `retain_points_multiplier_first: true` (filtering on `[\"has\",\n\"retain_points_multiplier_first\"]` in a style gives the `rate` look; tippecanoe's\n`--retain-points-multiplier`, default 1)",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "rate"
+      ],
+      "type": "object"
+    },
+    "RawGroupBy": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "`group_by`: `${...}` or a list of attribute names"
+    },
+    "RawJoin": {
+      "additionalProperties": false,
+      "properties": {
+        "geometry": {
+          "default": false,
+          "description": "Also read geometries (for the rule's `geometry_from`)",
+          "type": "boolean"
+        },
+        "key": {
+          "type": "string"
+        },
+        "layer": {
+          "default": null,
+          "description": "For multi-file sources, the file to read (name without extension, same as `$source_layer`)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "key"
+      ],
+      "type": "object"
+    },
+    "RawLabelGrid": {
+      "additionalProperties": false,
+      "description": "Label thinning (point features)",
+      "properties": {
+        "keep_within": {
+          "default": null,
+          "description": "After ranking, remove points farther than this (pixels) outside the tile",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "limit": {
+          "default": null,
+          "description": "Max features per cell (0 for no limit). A zoom table is allowed"
+        },
+        "limit_only_if": {
+          "default": null,
+          "description": "Only features where this attribute is truthy are dropped by the limit (others still count)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_zoom": {
+          "default": null,
+          "description": "Thin up to this zoom (default one below max zoom)",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "only_if": {
+          "default": null,
+          "description": "Only features where this attribute (usually a `_` temporary) is truthy go into the grid; others\nare counted as one gridless group",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rank": {
+          "default": null,
+          "description": "Attribute for the rank within the cell (from 1). Ranks are set at all zooms",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rank_points_only": {
+          "default": false,
+          "description": "Set the rank only on points (and only where only_if is truthy, if given)",
+          "type": "boolean"
+        },
+        "rank_start": {
+          "default": null,
+          "description": "First rank (default 1)",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Grid cell size (pixels)",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "size"
+      ],
+      "type": "object"
+    },
+    "RawLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "clip": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawClip"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Clip features to tiles (default `true`). `false` writes whole features to every tile they touch\n(tippecanoe's `--no-clipping`); `single_tile` writes them unclipped only to the tile holding the\nfirst vertex per zoom (tippecanoe's `--no-duplication`). Large features make tiles large since\neach tile holds the whole shape"
+        },
+        "cluster": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawCluster"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Cluster nearby points into one and store the count in an attribute (tippecanoe's\n`--cluster-distance`)"
+        },
+        "coalesce_as_needed": {
+          "$ref": "#/$defs/RawAsNeeded",
+          "description": "Coalesce when a tile exceeds a limit (size or feature count). `true` merges features of this\nlayer with identical attributes and sort order into one multi-feature before dropping (shapes\nunchanged, also at max zoom; the merged ID is the first feature's ID with the kind digit set\nto 0). `densest` / `fraction` / `smallest` pick features as `drop_as_needed` does but add their\nshapes to a nearby kept feature instead of discarding them (kept feature's attributes; not at\nmax zoom; tippecanoe's `--coalesce-*-as-needed`)"
+        },
+        "dedupe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawDedupe"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Merge features with identical values within a tile"
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "drop_as_needed": {
+          "$ref": "#/$defs/RawAsNeeded",
+          "description": "Thin this layer's features when a tile exceeds the limit (`build --max-tile-size`, default\n500 KiB); not at max zoom. `true` drops points from dense areas, short lines and small polygons\nfirst. Also `densest` (dense areas first for all), `fraction` (an even fraction everywhere) and\n`smallest` (smallest lines / polygons first, points by fraction); tippecanoe's\n`--drop-*-as-needed`"
+        },
+        "drop_rate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawDropRate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Thin points at low zooms (tippecanoe's `--drop-rate` / `--base-zoom`). Each zoom below\n`base_zoom` keeps `1 / rate` of the points"
+        },
+        "extent": {
+          "default": null,
+          "description": "MVT layer extent (power of two from 256 to 8192, default 4096; smaller values coarsen\ncoordinates to shrink tiles)",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "features": {
+          "items": {
+            "$ref": "#/$defs/RawRule"
+          },
+          "type": "array"
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawTileFilters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Condition for keeping features at the tile stage (applied first in post-processing)"
+        },
+        "gamma": {
+          "default": null,
+          "description": "Reduce points clustered within 1 pixel to n^(1/gamma) for a cluster of n (not at max zoom;\ntippecanoe's `-g` / `--gamma`; with 2, a cluster of 100 becomes 10)",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label_grid": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawLabelGrid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "description": "Limit the number of features (N per tile in attribute order, or one per grid cell of the tile)",
+          "items": {
+            "$ref": "#/$defs/RawLimit"
+          },
+          "type": "array"
+        },
+        "max_size": {
+          "default": null,
+          "description": "Max size of this layer in a tile (KiB, uncompressed MVT). Features at the end of the order are\ndropped beyond it",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_zoom": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "merge_lines": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawMerge"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "merge_multi": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawMergeMulti"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Merge points / lines / polygons with identical attributes into one multi-feature (shapes unchanged)"
+        },
+        "merge_polygons": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawMerge"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_zoom": {
+          "default": null,
+          "description": "Zoom range written to vector_layers (derived from rules by default)",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "order_by": {
+          "description": "Reorder features in a tile (draw order) at the end of post-processing (default: `sort_key`\norder). A list of attribute names (ascending), `{attribute: name, descending: true}`, or size\n`{size: true}` (length for lines, area for polygons; `descending: true` for largest first).\nTies fall through to the next key, then `sort_key` order (tippecanoe's `--order-by` /\n`--order-descending-by` / `--order-smallest-first` / `--order-largest-first`)",
+          "items": {
+            "$ref": "#/$defs/RawOrderKey"
+          },
+          "type": "array"
+        },
+        "output_attributes": {
+          "default": null,
+          "description": "Attribute names to output (`*` and `?` wildcards). Others are removed at the end of\npost-processing",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "point_density": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawPointDensity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Store per point the number of points nearby, itself included (like tippecanoe's\n`--calculate-feature-density`). `true` (attribute `point_density`, radius 16 pixels) or\n`{attribute, radius, min_zoom, max_zoom}`"
+        },
+        "remove_filled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawRemoveFilled"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Remove polygons covering the whole tile (`true`, or `${...}` evaluated with attributes and\n`$zoom`)"
+        },
+        "shared_borders": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSharedBorders"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Simplify shared polygon borders consistently (tippecanoe's `--detect-shared-borders`). Polygons\nare not simplified when sliced; at the tile stage, points where two or more polygons meet are\nkept and the borders between are simplified identically (no gaps or overlaps between\nneighbors). `true` or `{tolerance: pixels}`"
+        },
+        "shared_nodes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSharedBorders"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Simplify lines keeping points shared with other lines, such as intersections (tippecanoe's\n`--no-simplification-of-shared-nodes`). Lines are not simplified when sliced; at the tile stage,\npoints occurring twice or more and endpoints are kept and the rest is simplified.\n`true` or `{tolerance: pixels, at_max_zoom: pixels}`"
+        },
+        "simplify_algorithm": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSimplifyAlgorithm"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Simplification method (`douglas_peucker` / `visvalingam`, default `douglas_peucker` as in\nPlanetiler). `visvalingam` removes points whose triangle with their neighbors has an area below\nthe squared tolerance (tippecanoe's `--visvalingam`)"
+        },
+        "tile_attributes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawTileAttributes"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Attributes computed at the tile stage (values varying with `$zoom`, aggregates after merging)"
+        },
+        "zoom_element": {
+          "default": [],
+          "description": "Attributes whose value is a per-zoom array (JSON array string). Zoom z uses element z (or the\nlast)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "features"
+      ],
+      "type": "object"
+    },
+    "RawLimit": {
+      "additionalProperties": false,
+      "description": "Feature count limit",
+      "properties": {
+        "by": {
+          "description": "Attribute to order by (features without the value last)",
+          "type": "string"
+        },
+        "count": {
+          "default": null,
+          "description": "Number to keep within the tile (and buffer)",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_zoom": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_zoom": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "order": {
+          "default": null,
+          "description": "lowest (keep smallest first, default) or highest",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "regions": {
+          "default": null,
+          "description": "Number of regions the tile is split into (1, 4, 16, ..., 16384; rounded to the nearest power of\n4). One feature is kept per region",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "where": {
+          "default": null,
+          "description": "Features to limit (attribute name or `${...}`; all if omitted). Other features are kept",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "by"
+      ],
+      "type": "object"
+    },
+    "RawMerge": {
+      "additionalProperties": false,
+      "description": "Line / polygon merge settings (lengths in pixels, areas in square pixels, on a 256-pixel tile)",
+      "properties": {
+        "aggregate": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "How merged features' attribute values are computed (attribute -> sum / product / min / max /\nmean / comma / concat / arbitrary / arbitrary_non_null), over each group merged in the tile",
+          "type": "object"
+        },
+        "directed": {
+          "default": null,
+          "description": "Lines: lines where this attribute (or `${...}`) is truthy (e.g. one-way roads) are directed; only\nruns with equal attributes that continue in the same direction (end meets the next start, with\nexactly one line ending and one starting there) are joined. Joined lines are not joined with\nothers by the later undirected merge",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "drop_short": {
+          "default": null,
+          "description": "Lines: which short lines to drop. dead_ends (default; dead ends and isolated lines) or all (even\nif connected; for labeled lines: at 4-way points the two straight pairs are joined, at 3-way\npoints nothing is joined)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawGroupBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Value that further splits merge groups (`${...}`, evaluated with attributes and `$zoom`). A list\nof attribute names merges features with equal values of those and drops other attributes\n(except those in `aggregate` and those starting with `_`)"
+        },
+        "ignore_attrs": {
+          "default": [],
+          "description": "Attributes removed after evaluating unless / group_by and before merging (do not split groups;\ne.g. num_points_attr attributes)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ignore_sort_key": {
+          "default": false,
+          "description": "Merge features with equal attributes even if sort_key differs",
+          "type": "boolean"
+        },
+        "join": {
+          "default": null,
+          "description": "Lines (drop_short: all): how ends are joined. collapsed (default; at 4-way points join the two\nstraight pairs, and merge ends within snap), simple (join only where exactly two ends meet,\nmeasure length after simplifying; JTS LineMerger), loop (collapse small loops into one line,\ndrop stubs, join straight continuations at intersections; same as Planetiler's current\nFeatureMerge.mergeLineStrings)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_zoom": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_area": {
+          "default": null
+        },
+        "min_features": {
+          "default": 0,
+          "description": "Do nothing if the tile layer has fewer features than this",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_hole_area": {
+          "default": null
+        },
+        "min_length": {
+          "default": null
+        },
+        "min_zoom": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nearby": {
+          "default": null,
+          "description": "Polygons: join polygons closer than this (pixels) by buffering, unioning and unbuffering"
+        },
+        "snap": {
+          "default": null,
+          "description": "Lines (drop_short: all): also join ends closer than this (pixels). A zoom table is allowed"
+        },
+        "tolerance": {
+          "default": null
+        },
+        "trim_buffer": {
+          "default": null,
+          "description": "Lines (drop_short: all): after joining, remove parts farther than this (pixels) outside the tile",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "unless": {
+          "default": null,
+          "description": "Features where this attribute (usually a `_` temporary) is truthy are not merged and are kept\nas is (placed first). `${...}` is evaluated with the feature's attributes and `$zoom`",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawMergeMulti": {
+      "additionalProperties": false,
+      "description": "Merge into multi-features",
+      "properties": {
+        "aggregate": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "How merged features' attribute values are computed (same as merge_lines' `aggregate`)",
+          "type": "object"
+        },
+        "group_by": {
+          "default": null,
+          "description": "Merge features with equal values of these attributes and drop other attributes (except those\nin `aggregate`)",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "max_zoom": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_zoom": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unless": {
+          "default": null,
+          "description": "Do not merge features where this attribute (usually a `_` temporary) is truthy (`${...}` allowed)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawOrderKey": {
+      "anyOf": [
+        {
+          "description": "Attribute name (ascending)",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RawOrderKeyWith"
+        }
+      ],
+      "description": "Sort key"
+    },
+    "RawOrderKeyWith": {
+      "additionalProperties": false,
+      "properties": {
+        "attribute": {
+          "default": null,
+          "description": "Order by attribute value (numbers numerically, strings lexically, numbers first; features\nwithout the value last)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "descending": {
+          "default": false,
+          "description": "Descending order",
+          "type": "boolean"
+        },
+        "size": {
+          "default": false,
+          "description": "Order by size (length for lines, area for polygons, 0 for points)",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "RawOutput": {
+      "additionalProperties": false,
+      "description": "Output settings (defaults for `planetore build` options; options given take precedence)",
+      "properties": {
+        "bounds": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawBounds"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Area to output: `[west, south, east, north]` in degrees or `\"west,south,east,north\"`; `world`\nfor the whole world. Defaults to the bounds in the OSM PBF header"
+        },
+        "fail_on_oversize": {
+          "default": null,
+          "description": "Fail if a tile still exceeds a limit (size or feature count) after coalescing and dropping\n(default false: warn)",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_tile_features": {
+          "default": null,
+          "description": "Max features per tile (unlimited by default). Tiles over it are reduced as for the size limit:\n`coalesce_as_needed` layers are merged and `drop_as_needed` layers are thinned",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tile_size": {
+          "default": null,
+          "description": "Max tile size (KiB after compression, default 500). Larger tiles drop features from\n`drop_as_needed: true` layers to fit",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "default": null,
+          "description": "Output file, relative to the schema file, or an `s3://` / `gs://` URL. As with `-o`, a\n`.mbtiles` extension writes MBTiles and a trailing `/` writes a `{z}/{x}/{y}` directory",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tile_compression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawTileCompression"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Tile compression (`gzip` / `none`, default `gzip`)"
+        },
+        "tile_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawTileType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Tile format (`mvt` / `mlt`, default `mvt`)"
+        },
+        "tilestats": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawTilestats"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Write `tilestats` into the metadata (Mapbox tilestats format: per-layer feature count,\ngeometry, attribute value samples and ranges; default false). Counts features at max zoom"
+        }
+      },
+      "type": "object"
+    },
+    "RawPatch": {
+      "additionalProperties": false,
+      "description": "One entry of `patches:`",
+      "properties": {
+        "insert": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Patterns"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Files whose features are added as ordinary features of the source named `name` (`*` / `?`\nin the last component; all files must be of one format)"
+        },
+        "layers": {
+          "default": null,
+          "description": "Only target features of these layers (all layers if omitted)",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "mask": {
+          "description": "File of mask polygons (GeoJSON / GeoPackage / FlatGeobuf / ...; `*` / `?` in the last\ncomponent reads all matching files). Points and lines in it are ignored",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/PatchMode",
+          "description": "`clip` (default): keep the parts outside the mask. `drop`: delete a whole feature, from every\ntile and zoom, when any part of it meets the mask"
+        },
+        "name": {
+          "description": "Patch name. With `insert`, also the name of the source that reads the inserted files (layer\nrules and plugins pick their features up by this name)",
+          "type": "string"
+        },
+        "targets": {
+          "description": "Sources whose features are deleted or cut under the mask",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "mask",
+        "targets"
+      ],
+      "type": "object"
+    },
+    "RawPointDensity": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RawPointDensityWith"
+        }
+      ],
+      "description": "Point density settings"
+    },
+    "RawPointDensityWith": {
+      "additionalProperties": false,
+      "properties": {
+        "attribute": {
+          "default": null,
+          "description": "Attribute to store the count in (default `point_density`)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_zoom": {
+          "default": null,
+          "description": "Store up to this zoom (default max zoom)",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_zoom": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "radius": {
+          "default": null,
+          "description": "Counting radius (pixels on a 256-pixel tile, default 16). At or below the layer buffer, values\nmatch across tile edges",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawRemoveFilled": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "RawRomanize": {
+      "additionalProperties": false,
+      "description": "Romanization settings\n\n```yaml\nsegmenter:\n  dictionary: data/sudachi/system.dic\n  readings: [data/readings.tsv]\n  romanize:\n    long_vowels: macron     # macron (Ōdōri) / double (Oodoori) / omit (Odori)\n    spelling: modern        # modern (kanpai, icchi) / traditional (Shimbashi, Kutchan)\n```",
+      "properties": {
+        "from": {
+          "default": null,
+          "description": "Name tags to romanize (searched in order). Default [name:ja, name]",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "layers": {
+          "default": null,
+          "description": "Layers whose names are filled. Defaults to the segmenter's `layers`",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "long_vowels": {
+          "default": null,
+          "description": "Long vowels: macron (default; ā ū ē ō, the basic form of the 2025 Cabinet Notice on romaji) /\ndouble (repeated vowels: oo, ou; allowed by the notice) / omit (Tokyo; common on road signs)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "names": {
+          "default": null,
+          "description": "Fill names' name:latin (and name_int when name:en and int_name are absent) with romaji when\nthere is no other Latin name. Default true; false limits romanization to the expression romanize()",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reading_tags": {
+          "default": null,
+          "description": "Tags with human-given readings (searched in order). Default [name:ja-Hira, name:ja-Kana,\nname:ja_kana]",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "spelling": {
+          "default": null,
+          "description": "Spelling: modern (default; per the notice, n before b/m/p and c before ch: kanpai, icchi) /\ntraditional (traditional Hepburn: Shimbashi, Kutchan; passports, road signs, station names)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawRule": {
+      "additionalProperties": false,
+      "properties": {
+        "all_attributes": {
+          "$ref": "#/$defs/RawAllAttributes",
+          "description": "Output every source attribute (tag) as is; values that parse as numbers / booleans become\nnumbers / booleans. Names in `attributes` use only that definition.\n`{include: [...], exclude: [...]}` filters names (`*` and `?` wildcards)"
+        },
+        "attributes": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Attributes (name -> value: constant, {tag}, `${...}`, match / coalesce / join, {value, min_zoom})",
+          "type": "object"
+        },
+        "bbox": {
+          "default": null,
+          "description": "Clip features to this area (`[west, south, east, north]` in degrees)",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "buffer": {
+          "default": null,
+          "description": "Buffer outside the tile (pixels; a zoom table is allowed)"
+        },
+        "defer": {
+          "default": null,
+          "description": "Evaluate after all sources are read (true or a condition; for rules reading collect tables\nwith `agg` / `side`)"
+        },
+        "exclude_when": {
+          "default": null,
+          "description": "Exclusion condition"
+        },
+        "for_each_relation": {
+          "default": null,
+          "description": "Emit one feature per relation of this definition the feature belongs to (rel_ functions only see\nthat relation)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "geometry": {
+          "description": "Output geometry",
+          "enum": [
+            "point",
+            "line",
+            "polygon",
+            "label_point",
+            "centroid",
+            "centroid_if_convex",
+            "innermost_point"
+          ],
+          "type": "string"
+        },
+        "geometry_from": {
+          "default": null,
+          "description": "Look up the geometry from a table: {join, on, else: label_point}"
+        },
+        "id": {
+          "default": null,
+          "description": "Tile feature ID (non-negative integer; expressions and `{tag: code, type: integer}` allowed).\nIf omitted or empty, `source ID × 10 + kind` (OSM: node 1 / way 2 / relation 3, others 0)"
+        },
+        "include_when": {
+          "default": null,
+          "description": "Condition (tag map, a list means \"any\", `${...}`, all_of / any_of / not)"
+        },
+        "keep_small": {
+          "default": false,
+          "description": "Instead of dropping lines / polygons below `min_pixel_size`, keep them with probability\nproportional to length / area as a segment of `min_pixel_size` length or a `min_pixel_size`\nsquare (total length / area is roughly preserved, so the distribution of small features shows\nat low zooms; like tippecanoe's tiny polygon reduction). Default false (drop)",
+          "type": "boolean"
+        },
+        "max_zoom": {
+          "default": null,
+          "description": "Max zoom (number, expression, match)"
+        },
+        "min_pixel_size": {
+          "default": null,
+          "description": "Drop lines / polygons smaller than this (pixels; a zoom table is allowed; values may be `${...}`)"
+        },
+        "min_zoom": {
+          "default": null,
+          "description": "Min zoom (number, expression, match)"
+        },
+        "names": {
+          "default": null,
+          "description": "Name attributes (`openmaptiles` or {preset, languages, min_zoom, name, from_relation,\ntransliterate})"
+        },
+        "num_points_attr": {
+          "default": null,
+          "description": "Attribute storing the vertex count after simplification (usually a `_` temporary, used in\npost-processing)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "simplify_at_max_zoom": {
+          "default": null,
+          "description": "Simplification tolerance at max zoom (pixels; default: the smaller of `simplify_tolerance` and\n0.0625). `0` disables simplification at max zoom (tippecanoe's `--simplify-only-low-zooms`)",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "simplify_outward_only": {
+          "default": false,
+          "description": "Simplify polygons only outward (no gaps between neighbors, slight overlaps instead)",
+          "type": "boolean"
+        },
+        "simplify_tolerance": {
+          "default": null,
+          "description": "Simplification tolerance (pixels; a zoom table is allowed; values may be `${...}`)"
+        },
+        "sort_key": {
+          "default": null,
+          "description": "Draw order (smaller first)"
+        },
+        "source": {
+          "$ref": "#/$defs/OneOrMany",
+          "description": "Source name (one or a list)"
+        }
+      },
+      "required": [
+        "source",
+        "geometry"
+      ],
+      "type": "object"
+    },
+    "RawSegmenter": {
+      "additionalProperties": false,
+      "description": "Morphological analyzer settings\n\n```yaml\nsegmenter:\n  dictionary: data/sudachi/system.dic   # SudachiDict V1 (in the sudachidict_core wheel)\n  download: sudachidict-core            # build --download fetches it if missing\n  optional: true                        # continue without segmenting if the dictionary is missing\n  layers: [place, poi]                  # all layers if omitted\n  attributes: [name, \"name:ja\"]         # only the expression segment() if omitted\n```",
+      "properties": {
+        "attributes": {
+          "default": [],
+          "description": "Attributes to segment (set by names or attributes, e.g. [name, \"name:ja\"]). Only the expression\nsegment() if omitted",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "config": {
+          "default": null,
+          "description": "Config file. sudachi: sudachi.json (e.g. userDict for user dictionaries; Sudachi's default if\nomitted); a plugin engine: passed to the plugin",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dictionary": {
+          "default": null,
+          "description": "Dictionary (relative to the schema). sudachi: a SudachiDict V1 system.dic; lindera: the\ndirectory of an unpacked Lindera dictionary release (IPADIC, UniDic, ...); a plugin engine:\npassed to the plugin",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "download": {
+          "default": null,
+          "description": "Dictionary that `build --download` fetches into `dictionary` when it is missing (also\n`planetore dict download NAME PATH`): sudachidict-core (engine sudachi), lindera-ipadic,\nlindera-unidic, lindera-sudachidict or lindera-ipadic-neologd (engine lindera)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "engine": {
+          "default": null,
+          "description": "Morphological analyzer: sudachi (default), lindera (planetore built with the `lindera`\nfeature), or a name a Rust plugin provides (its `tokenizer` hook)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layers": {
+          "default": null,
+          "description": "Layers whose `attributes` are segmented. All layers if omitted",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "min_chars": {
+          "default": null,
+          "description": "Do not make chunks shorter than this (characters). Default 2",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "optional": {
+          "default": false,
+          "description": "If the dictionary file is missing, warn and continue without segmenting",
+          "type": "boolean"
+        },
+        "readings": {
+          "default": [],
+          "description": "TSV of names and human-given readings (made from an OSM PBF by `planetore readings`; one\n`name<TAB>reading[<TAB>count]` per line, lines starting with `#` are skipped). Per-word readings\nare learned and added to Sudachi; an exact name match uses its reading. Warns if missing",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "romanize": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawRomanize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Romanize Japanese names (the expression `romanize()` and names' name:latin / name_int)"
+        }
+      },
+      "type": "object"
+    },
+    "RawSharedBorders": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RawSharedBordersWith"
+        }
+      ],
+      "description": "Settings for simplifying shared polygon borders"
+    },
+    "RawSharedBordersWith": {
+      "additionalProperties": false,
+      "properties": {
+        "at_max_zoom": {
+          "default": null,
+          "description": "Tolerance at max zoom (pixels; defaults to `tolerance`, or 0.0625 if that is omitted too; 0\ndisables simplification)",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tolerance": {
+          "default": null,
+          "description": "Simplification tolerance (pixels; a zoom table is allowed). Default 0.1 (0.0625 at max zoom,\nsame as the rule default)"
+        }
+      },
+      "type": "object"
+    },
+    "RawSimplifyAlgorithm": {
+      "description": "Simplification method",
+      "enum": [
+        "douglas_peucker",
+        "visvalingam"
+      ],
+      "type": "string"
+    },
+    "RawThin": {
+      "enum": [
+        "densest",
+        "fraction",
+        "smallest"
+      ],
+      "type": "string"
+    },
+    "RawTileAttributeSet": {
+      "additionalProperties": false,
+      "properties": {
+        "before_merge": {
+          "default": false,
+          "description": "Compute before merging lines / polygons (default: after)",
+          "type": "boolean"
+        },
+        "max_zoom": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_zoom": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "set": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "required": [
+        "set"
+      ],
+      "type": "object"
+    },
+    "RawTileAttributes": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/RawTileAttributeSet"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "Attributes computed at the tile stage (`tile_attributes`): name -> `${...}` (evaluated with\nattributes, `$zoom` and `$id`) or a value. null removes the attribute. Name `$id` sets the\nfeature ID (null writes no ID)"
+    },
+    "RawTileCompression": {
+      "enum": [
+        "gzip",
+        "none"
+      ],
+      "type": "string"
+    },
+    "RawTileFilter": {
+      "additionalProperties": false,
+      "description": "Condition for keeping features at the tile stage",
+      "properties": {
+        "after_merge": {
+          "default": false,
+          "description": "Apply after merging lines / polygons (and into multi-features); default: first in post-processing",
+          "type": "boolean"
+        },
+        "keep": {
+          "description": "Attribute name (kept when truthy) or `${...}` evaluated with attributes and `$zoom`",
+          "type": "string"
+        },
+        "max_zoom": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_zoom": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "keep"
+      ],
+      "type": "object"
+    },
+    "RawTileFilters": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawTileFilter"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/RawTileFilter"
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "RawTileType": {
+      "enum": [
+        "mvt",
+        "mlt"
+      ],
+      "type": "string"
+    },
+    "RawTilestats": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RawTilestatsLimits"
+        }
+      ],
+      "description": "`tilestats`: `true` or limits"
+    },
+    "RawTilestatsLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "attributes_limit": {
+          "default": null,
+          "description": "Number of attributes listed (default 1000; tippecanoe `--tile-stats-attributes-limit`)",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sample_values_limit": {
+          "default": null,
+          "description": "Number of distinct values counted (default 1000; `count` caps here;\n`--tile-stats-sample-values-limit`)",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "values_limit": {
+          "default": null,
+          "description": "Number of sample values listed (default 100; `--tile-stats-values-limit`)",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawWikidata": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RawWikidataFull"
+        }
+      ],
+      "description": "`wikidata: data/wikidata_names.json` or `{path: ..., optional: true}`"
+    },
+    "RawWikidataFull": {
+      "additionalProperties": false,
+      "properties": {
+        "optional": {
+          "default": false,
+          "description": "If the file is missing, warn and continue without translations",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Translation file (relative to the schema)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "SourceDef": {
+      "additionalProperties": true,
+      "description": "Input source definition. Type-specific settings stay in `options`",
+      "properties": {
+        "files": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Patterns"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When `path` is a zip, which files inside to read (paths in the zip; `*` also matches `/`, e.g.\n`*/UTF-8/*_RailroadSection.geojson`; a list matches any). All readable files if omitted"
+        },
+        "optional": {
+          "default": false,
+          "description": "Continue without reading if the file is missing",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Path. `*` / `?` in the last component reads all matching files (external data only)",
+          "type": "string"
+        },
+        "type": {
+          "default": null,
+          "description": "osm / geojson / flatgeobuf / geopackage / shapefile / csv / geoparquet / gml / kml / gpx.\nInferred from the extension if omitted",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Patterns"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the file is missing, `build --download` fetches it from here into `path` (http / https).\nA zip URL with a non-zip `path` is extracted so the file of the same name lands at `path`. If\n`path` is a pattern like `*.shp`, list URLs; each zip is extracted into `path`'s directory\n(`ne_10m_lakes.zip` is fetched if `ne_10m_lakes.shp` is missing)"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Schema YAML as written",
+  "properties": {
+    "$schema": {
+      "default": null,
+      "description": "Location of this JSON Schema (for editor completion in JSON; ignored when loading)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "args": {
+      "additionalProperties": true,
+      "default": {},
+      "description": "Schema arguments (name -> default, or {default, description}). `${args.NAME}` in strings is\nreplaced with the value; override with `planetore build --arg NAME=VALUE`",
+      "type": "object"
+    },
+    "attribution": {
+      "default": "",
+      "description": "Attribution shown on the map (HTML)",
+      "type": "string"
+    },
+    "collect": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "by": {
+            "description": "Value compared by min_by / max_by / representative"
+          },
+          "each": {
+            "description": "How keys are chosen (the key expression when omitted)",
+            "enum": [
+              "vertices",
+              "relations",
+              "overlaps"
+            ]
+          },
+          "join": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "each: overlaps compares against this table (a join with geometry: true)"
+          },
+          "key": {
+            "description": "Key expression (when each is omitted)"
+          },
+          "keys_from": {
+            "additionalProperties": false,
+            "description": "each: vertices collects these keys (e.g. coordinates of point features)",
+            "properties": {
+              "key": {},
+              "source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ]
+              },
+              "when": {}
+            },
+            "type": "object"
+          },
+          "match": {
+            "additionalProperties": false,
+            "description": "each: overlaps compares only against rows whose column matches, when there are any",
+            "properties": {
+              "column": {
+                "type": "string"
+              },
+              "value": {}
+            },
+            "required": [
+              "column",
+              "value"
+            ],
+            "type": "object"
+          },
+          "reduce": {
+            "description": "Reduction",
+            "enum": [
+              "max",
+              "min",
+              "sum",
+              "count",
+              "first",
+              "last",
+              "min_by",
+              "max_by",
+              "representative",
+              "rings"
+            ]
+          },
+          "relation": {
+            "description": "each: relations uses this relation definition",
+            "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "Sources to collect from"
+          },
+          "value": {
+            "description": "Value to collect (features with null are skipped; 1 when omitted)"
+          },
+          "when": {
+            "description": "Condition for features to collect"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "default": {},
+      "description": "Tables aggregated while reading (name -> definition); read with agg / side in defer rules and\nlayer filters",
+      "type": "object"
+    },
+    "defs": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Named expressions (name -> expression). `defs.NAME` in expressions is replaced with `(expr)`.\nExpressions may reference each other and use `args.NAME`",
+      "type": "object"
+    },
+    "description": {
+      "default": "",
+      "type": "string"
+    },
+    "extends": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OneOrMany"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Base schemas (relative to this file; a list is merged in order). `layers` with the same `id`\nand `plugins` / `patches` with the same `name` replace the base in place, new ones are appended.\n`sources`, `joins`, `relations`, `collect` and `args` are replaced per name, `output` per field;\nother keys replace the base's"
+    },
+    "joins": {
+      "additionalProperties": {
+        "$ref": "#/$defs/RawJoin"
+      },
+      "description": "Tables looked up by key (name -> definition), for the expression functions join / within / near\nand the rule's geometry_from",
+      "type": "object"
+    },
+    "layers": {
+      "items": {
+        "$ref": "#/$defs/RawLayer"
+      },
+      "type": "array"
+    },
+    "maxzoom": {
+      "default": 14,
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "minzoom": {
+      "default": 0,
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "name": {
+      "description": "Tileset name (PMTiles metadata)",
+      "type": "string"
+    },
+    "output": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawOutput"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Output settings (file, bounds, tile format and compression, size limit). Defaults for\n`planetore build` `-o`, `--bounds`, `--tile-type`, `--tile-compression`, `--max-tile-size`\n(options given take precedence)"
+    },
+    "patches": {
+      "description": "Patches: after tiling, delete or cut features of some sources where they meet a mask\npolygon, and add features from other files (applied in order)",
+      "items": {
+        "$ref": "#/$defs/RawPatch"
+      },
+      "type": "array"
+    },
+    "plugins": {
+      "description": "Built-in Rust plugins and WASM plugins (entries with `wasm:`)",
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "config": {
+            "description": "WASM: settings passed as JSON to the module's planetore_init"
+          },
+          "exclude_layers": {
+            "description": "Layers not to build",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "const": true
+                    },
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ]
+                },
+                "type": "object"
+              }
+            ],
+            "description": "WASM: pass only features with these tags to the module. A list of tag names, or tag name -> value (true matches any value)"
+          },
+          "layers": {
+            "description": "WASM: layers the module emits features into (a name or {id, min_zoom, max_zoom, description})",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "description": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "max_zoom": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "min_zoom": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "Plugin name (built-in: openmaptiles)",
+            "type": "string"
+          },
+          "sources": {
+            "description": "Sources the plugin reads (in this order)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "wasm": {
+            "description": "WASM plugin module (path relative to the schema file). Setting it makes this a WASM plugin",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "relations": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "members": {
+            "anyOf": [
+              {
+                "enum": [
+                  "node",
+                  "way",
+                  "relation"
+                ]
+              },
+              {
+                "items": {
+                  "enum": [
+                    "node",
+                    "way",
+                    "relation"
+                  ]
+                },
+                "type": "array"
+              }
+            ],
+            "description": "Member types (all when omitted)"
+          },
+          "name_tags": {
+            "description": "Keep the name tags (used by a rule's names.from_relation)",
+            "type": "boolean"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "Member roles (all when omitted; no role is \"\")"
+          },
+          "sort_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "Name of the value that orders rel_first / rel_list / rel_get (ascending, ties by ID). A list compares by the next name when the previous ones are equal"
+          },
+          "values": {
+            "description": "Values to keep (name -> value). Read with rel_min('definition', 'value') and similar. '$id' is the relation ID",
+            "type": "object"
+          },
+          "when": {
+            "description": "Relation condition (same syntax as a rule's include_when)"
+          }
+        },
+        "type": "object"
+      },
+      "default": {},
+      "description": "Pass OSM relation values to their members (name -> definition); read with rel_ functions",
+      "type": "object"
+    },
+    "remove_layers": {
+      "default": [],
+      "description": "Layers to remove from the `extends` base schemas",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "segmenter": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawSegmenter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Morphological analyzer that inserts line-break hints (U+200B) at word boundaries in labels.\nApplies to the expression `segment()` and to the attributes chosen by `layers` / `attributes`"
+    },
+    "sources": {
+      "additionalProperties": {
+        "$ref": "#/$defs/SourceDef"
+      },
+      "description": "Inputs (name -> definition)",
+      "type": "object"
+    },
+    "wikidata": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawWikidata"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Wikidata name translation file (made by `planetore wikidata`, relative to the schema). Fills\n`name:xx` missing from tags using translations of the OSM `wikidata` tag. `build --wikidata`\ntakes precedence"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "planetore schema",
+  "type": "object"
+}

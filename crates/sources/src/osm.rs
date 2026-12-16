@@ -1,0 +1,1546 @@
+//! OSM PBF reader.
+//!
+//! - Pass 1: reads only relations and hands them to plugin preprocessing (only when a plugin needs
+//!   it)
+//! - Pass 2: reads nodes, then ways, then relations. In ID-sorted PBFs nodes come first, so node
+//!   coordinates are all in the node store before way coordinates are looked up
+//!
+//! Blobs (PBF blocks) are read on a dedicated thread; decompression and feature processing run in
+//! parallel on rayon.
+//!
+//! Multipolygons (relations with `type=multipolygon` / `boundary` / `land_area`): pass 1 collects the
+//! relations and their member way IDs, pass 2 keeps those ways' coordinates, and once all ways are
+//! read the rings are assembled and emitted ([`crate::multipolygon`]).
+
+use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow};
+use osmpbf::{BlobDecode, BlobReader, BlobType, ByteOffset, PrimitiveBlock, RelMemberType};
+use planetore_core::geom::lonlat_to_world;
+use planetore_core::progress::Unit;
+use planetore_core::{
+    ElementKind, Geometry, GeometrySource, RelationInfo, RelationMember, Source, SourceContext,
+    SourceFeature,
+};
+use rayon::prelude::*;
+
+use crate::multipolygon::{MemberWay, assemble};
+use crate::nodestore::{NodeStore, NodeStoreKind, NodeStoreWriter, pack, unpack};
+use crate::waystore::{WayStore, WayStoreWriter};
+
+/// How the node store is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeStoreChoice {
+    /// Start with Packed; switch to Sparse midway if IDs are not sorted.
+    Auto,
+    Sorted,
+    Packed,
+    Sparse,
+}
+
+impl std::str::FromStr for NodeStoreChoice {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(match s {
+            "auto" => Self::Auto,
+            "sorted" => Self::Sorted,
+            "packed" => Self::Packed,
+            "sparse" => Self::Sparse,
+            _ => {
+                return Err(anyhow!(
+                    "unknown node store '{s}' (auto / packed / sorted / sparse)"
+                ));
+            }
+        })
+    }
+}
+
+impl std::fmt::Display for NodeStoreChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Sorted => "sorted",
+            Self::Packed => "packed",
+            Self::Sparse => "sparse",
+        })
+    }
+}
+
+pub struct OsmPbfSource {
+    name: String,
+    path: PathBuf,
+    node_store: NodeStoreChoice,
+    tmp_dir: PathBuf,
+    multipolygons: bool,
+    _temp: Option<tempfile::TempPath>,
+}
+
+/// Multipolygon relation collected in pass 1.
+struct MpRelation {
+    id: i64,
+    tags: Vec<(String, String)>,
+    /// Member way IDs and whether the role is inner.
+    ways: Vec<(i64, bool)>,
+}
+
+/// Member way kept in pass 2 (coordinates packed with [`pack`]).
+struct StoredWay {
+    first: i64,
+    last: i64,
+    coords: Vec<u64>,
+}
+
+/// Blobs decompressed per batch, as a multiple of the thread count.
+const BATCH_PER_THREAD: usize = 4;
+
+impl OsmPbfSource {
+    pub fn new(name: &str, path: &Path, tmp_dir: &Path) -> Self {
+        Self {
+            name: name.to_string(),
+            path: path.to_path_buf(),
+            node_store: NodeStoreChoice::Auto,
+            tmp_dir: tmp_dir.to_path_buf(),
+            multipolygons: true,
+            _temp: None,
+        }
+    }
+
+    /// Temp file removed after reading (PBF rewritten from OSM XML).
+    pub fn with_temp_file(mut self, temp: tempfile::TempPath) -> Self {
+        self._temp = Some(temp);
+        self
+    }
+
+    /// Whether to assemble multipolygon relations (default on).
+    /// Turning it off when no rule uses areas lets pass 1 be skipped.
+    pub fn with_multipolygons(mut self, on: bool) -> Self {
+        self.multipolygons = on;
+        self
+    }
+
+    pub fn with_node_store(mut self, choice: NodeStoreChoice) -> Self {
+        self.node_store = choice;
+        self
+    }
+
+    /// Header bbox (lon/lat `[west, south, east, north]`).
+    fn header_bbox(&self) -> Result<Option<[f64; 4]>> {
+        let reader = BlobReader::from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        for blob in reader {
+            if let BlobDecode::OsmHeader(h) = blob?.decode()? {
+                // osmpbf's top is the north edge, bottom the south edge.
+                return Ok(h.bbox().and_then(|b| {
+                    let (s, n) = (b.top.min(b.bottom), b.top.max(b.bottom));
+                    (b.left < b.right && s < n).then_some([b.left, s, b.right, n])
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Replication info from the header (same keys as Planetiler, e.g.
+    /// `planetore:<source>:osmosisreplicationtime`).
+    fn replication_metadata(&self) -> Result<Vec<(String, serde_json::Value)>> {
+        let reader = BlobReader::from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        for blob in reader {
+            if let BlobDecode::OsmHeader(h) = blob?.decode()? {
+                let key = |k: &str| format!("planetore:{}:osmosisreplication{k}", self.name);
+                let mut out = Vec::new();
+                if let Some(t) = h.osmosis_replication_timestamp() {
+                    out.push((key("time"), utc_timestamp(t).into()));
+                }
+                if let Some(n) = h.osmosis_replication_sequence_number() {
+                    out.push((key("seq"), n.to_string().into()));
+                }
+                if let Some(u) = h.osmosis_replication_base_url() {
+                    out.push((key("url"), u.into()));
+                }
+                return Ok(out);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Whether the header's optional_features contains `feature` (`Sort.Type_then_ID`,
+    /// `LocationsOnWays`, ...).
+    fn header_has_feature(&self, feature: &str) -> Result<bool> {
+        let reader = BlobReader::from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        for blob in reader {
+            if let BlobDecode::OsmHeader(h) = blob?.decode()? {
+                return Ok(h.optional_features().iter().any(|f| f == feature));
+            }
+        }
+        Ok(false)
+    }
+
+    /// Offsets of data blobs (walks only the blob headers).
+    fn data_blob_offsets(&self) -> Result<Vec<ByteOffset>> {
+        let mut reader = BlobReader::seekable_from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        let mut offsets: Vec<ByteOffset> = Vec::new();
+        while let Some(h) = reader.next_header_skip_blob() {
+            let (header, offset) = h.with_context(|| after(offsets.last()))?;
+            if matches!(header.blob_type(), BlobType::OsmData) {
+                offsets.push(offset.context("blob without offset")?);
+            }
+        }
+        Ok(offsets)
+    }
+
+    /// Index of the first blob, in type-sorted order, satisfying `pred` (the count if none). `pred`
+    /// must stay true for all later blobs once true; binary search decompresses only a few blocks.
+    fn first_blob_where(
+        &self,
+        offsets: &[ByteOffset],
+        pred: impl Fn(&PrimitiveBlock) -> bool,
+    ) -> Result<usize> {
+        let mut reader = BlobReader::seekable_from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        let (mut lo, mut hi) = (0, offsets.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let block = reader
+                .blob_from_offset(offsets[mid])
+                .and_then(|b| b.to_primitiveblock())
+                .with_context(|| at(offsets[mid]))?;
+            if pred(&block) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Ok(lo)
+    }
+
+    /// In a type-sorted PBF (nodes, ways, relations), the offset of the first data blob containing
+    /// relations and the number of data blobs before it. Offset is `None` without relations (count is
+    /// then the total number of data blobs).
+    fn first_relation_blob(&self) -> Result<(Option<ByteOffset>, usize)> {
+        let offsets = self.data_blob_offsets()?;
+        // Blocks with relations are grouped at the end.
+        let lo =
+            self.first_blob_where(&offsets, |b| b.groups().any(|g| g.relations().len() > 0))?;
+        Ok((offsets.get(lo).copied(), lo))
+    }
+
+    /// Computes bounds (lon/lat `[west, south, east, north]`) by reading nodes, for PBFs without a
+    /// header bbox (e.g. updated Geofabrik files). Assuming type order, only node blobs (before the
+    /// first blob with ways or relations) are read, in parallel.
+    fn scan_node_bbox(&self) -> Result<Option<[f64; 4]>> {
+        let t = Instant::now();
+        let offsets = self.data_blob_offsets()?;
+        let end = self.first_blob_where(&offsets, |b| {
+            b.groups()
+                .any(|g| g.ways().len() > 0 || g.relations().len() > 0)
+        })?;
+        let threads = rayon::current_num_threads().max(1);
+        let per = end.div_ceil(threads * 4).max(1);
+        let empty = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let join = |a: [f64; 4], b: [f64; 4]| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        };
+        let b = offsets[..end]
+            .par_chunks(per)
+            .map(|chunk| -> Result<[f64; 4]> {
+                let mut reader = BlobReader::seekable_from_path(&self.path)
+                    .with_context(|| format!("open {}", self.path.display()))?;
+                let mut file = std::fs::File::open(&self.path)
+                    .with_context(|| format!("open {}", self.path.display()))?;
+                let mut bufs = crate::pbf_scan::Buffers::default();
+                let mut b = empty;
+                for &o in chunk {
+                    // Read only the lat/lon columns; fall back to osmpbf for unsupported blobs
+                    // (error if unreadable).
+                    match crate::pbf_scan::node_bounds(&mut file, o.0, &mut bufs) {
+                        Some(Some(nb)) => {
+                            b = join(b, crate::pbf_scan::to_degrees(nb));
+                            continue;
+                        }
+                        Some(None) => continue,
+                        None => {}
+                    }
+                    let block = reader
+                        .blob_from_offset(o)
+                        .and_then(|b| b.to_primitiveblock())
+                        .with_context(|| at(o))?;
+                    let mut add = |lon: f64, lat: f64| {
+                        b = join(b, [lon, lat, lon, lat]);
+                    };
+                    for g in block.groups() {
+                        for n in g.dense_nodes() {
+                            add(n.lon(), n.lat());
+                        }
+                        for n in g.nodes() {
+                            add(n.lon(), n.lat());
+                        }
+                    }
+                }
+                Ok(b)
+            })
+            .try_reduce(|| empty, |a, b| Ok(join(a, b)))?;
+        log::info!(
+            "[{}] no bbox in the PBF header: scanned {} node blocks for the bounds in {:.1}s",
+            self.name,
+            end,
+            t.elapsed().as_secs_f64()
+        );
+        Ok((b[0] <= b[2] && b[1] <= b[3]).then_some(b))
+    }
+
+    /// Reads blobs on a dedicated thread and passes them to `f` decompressed in groups of
+    /// `BATCH_PER_THREAD × threads`. With `start`, reading starts at that blob. Progress (how far
+    /// into the file) is reported under the name `stage`.
+    fn for_each_batch(
+        &self,
+        ctx: &SourceContext<'_>,
+        stage: &str,
+        start: Option<ByteOffset>,
+        mut f: impl FnMut(Vec<PrimitiveBlock>) -> Result<()>,
+    ) -> Result<()> {
+        let mut reader = BlobReader::seekable_from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        if let Some(start) = start {
+            reader.seek(start)?;
+        }
+        let file_len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let progress = ctx.progress();
+        progress.start(format!("[{}] {stage}", self.name), file_len, Unit::Bytes);
+        let batch = rayon::current_num_threads() * BATCH_PER_THREAD;
+        let (tx, rx) = sync_channel(batch * 2);
+        std::thread::scope(|s| -> Result<()> {
+            s.spawn(move || {
+                for blob in reader {
+                    if tx.send(blob).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut pending = Vec::with_capacity(batch);
+            let mut run = |pending: &mut Vec<osmpbf::Blob>| -> Result<()> {
+                let pos = pending.last().and_then(|b| b.offset()).map(|o| o.0);
+                let blocks: Vec<Option<PrimitiveBlock>> = pending
+                    .par_drain(..)
+                    .map(|b| {
+                        let offset = b.offset();
+                        match b
+                            .decode()
+                            .with_context(|| offset.map_or_else(String::new, at))?
+                        {
+                            BlobDecode::OsmData(block) => Ok(Some(block)),
+                            _ => Ok(None),
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                f(blocks.into_iter().flatten().collect())?;
+                if let Some(pos) = pos {
+                    progress.set(pos);
+                }
+                Ok(())
+            };
+            let mut last = None;
+            for blob in rx {
+                let blob = blob.with_context(|| after(last.as_ref()))?;
+                last = blob.offset().or(last);
+                pending.push(blob);
+                if pending.len() >= batch {
+                    run(&mut pending)?;
+                }
+            }
+            if !pending.is_empty() {
+                run(&mut pending)?;
+            }
+            progress.set(file_len);
+            Ok(())
+        })
+    }
+
+    /// Pass 1: plugin relation preprocessing and multipolygon collection.
+    ///
+    /// PBFs are usually sorted by type (nodes, ways, relations) with relations grouped at the end,
+    /// so only that part is read. Returns the number of data blobs skipped (pass 2 verifies they
+    /// contain no relations).
+    fn relation_pass(
+        &self,
+        ctx: &SourceContext<'_>,
+        plugins: bool,
+    ) -> Result<(Vec<MpRelation>, usize)> {
+        let t = Instant::now();
+        let count = AtomicU64::new(0);
+        let mut multipolygons = Vec::new();
+        let (start, skipped) = self.first_relation_blob()?;
+        let Some(start) = start else {
+            log::info!("[{}] pass 1: no relations", self.name);
+            return Ok((Vec::new(), skipped));
+        };
+        self.for_each_batch(ctx, "pass 1", Some(start), |blocks| {
+            let found: Vec<Vec<MpRelation>> = blocks
+                .par_iter()
+                .map(|block| {
+                    let mut found = Vec::new();
+                    let mut tags = Vec::new();
+                    let mut members = Vec::new();
+                    for g in block.groups() {
+                        for r in g.relations() {
+                            tags.clear();
+                            tags.extend(r.tags());
+                            count.fetch_add(1, Ordering::Relaxed);
+                            if self.multipolygons && is_area_relation(&tags) {
+                                found.push(MpRelation {
+                                    id: r.id(),
+                                    tags: tags
+                                        .iter()
+                                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                                        .collect(),
+                                    ways: r
+                                        .members()
+                                        .filter(|m| m.member_type == RelMemberType::Way)
+                                        .map(|m| {
+                                            (m.member_id, m.role().is_ok_and(|r| r == "inner"))
+                                        })
+                                        .collect(),
+                                });
+                            }
+                            if !plugins {
+                                continue;
+                            }
+                            members.clear();
+                            members.extend(r.members().map(|m| RelationMember {
+                                kind: match m.member_type {
+                                    RelMemberType::Node => ElementKind::Node,
+                                    RelMemberType::Way => ElementKind::Way,
+                                    RelMemberType::Relation => ElementKind::Relation,
+                                },
+                                id: m.member_id,
+                                role: m.role().unwrap_or(""),
+                            }));
+                            ctx.preprocess_relation(&RelationInfo {
+                                source: &self.name,
+                                id: r.id(),
+                                tags: &tags,
+                                members: &members,
+                            });
+                        }
+                    }
+                    found
+                })
+                .collect();
+            multipolygons.extend(found.into_iter().flatten());
+            Ok(())
+        })?;
+        log::info!(
+            "[{}] pass 1: {} relations ({} multipolygons) in {:.1}s (from data block {})",
+            self.name,
+            count.load(Ordering::Relaxed),
+            multipolygons.len(),
+            t.elapsed().as_secs_f64(),
+            skipped
+        );
+        Ok((multipolygons, skipped))
+    }
+
+    /// Pass 2: emits nodes and ways and returns the coordinates of multipolygon members (`members`,
+    /// sorted).
+    fn main_pass(
+        &self,
+        ctx: &SourceContext<'_>,
+        kind: NodeStoreKind,
+        members: &[i64],
+        skipped: usize,
+        locations_on_ways: bool,
+    ) -> Result<WayStore> {
+        let plugins = ctx.wants_relations();
+        // If the first `skipped` data blocks skipped in pass 1 contain relations, the PBF is not
+        // type-sorted (and those relations were missed).
+        let mut block_index = 0usize;
+        let t = Instant::now();
+        std::fs::create_dir_all(&self.tmp_dir)?;
+        let mut kept = WayStoreWriter::new(&self.tmp_dir)
+            .with_context(|| self.tmp_write("multipolygon member ways"))?;
+        // PBFs whose ways carry node coordinates (`osmium add-locations-to-ways`) need no node store.
+        let mut writer = if locations_on_ways {
+            None
+        } else {
+            Some(NodeWriterThread::spawn(
+                NodeStoreWriter::new(kind, &self.tmp_dir)
+                    .with_context(|| self.tmp_write("node locations"))?,
+            )?)
+        };
+        let mut store: Option<NodeStore> = None;
+        let stats = PassStats::default();
+        let mut late_nodes = 0u64;
+        self.for_each_batch(ctx, "pass 2", None, |blocks| {
+            if block_index < skipped {
+                let early = &blocks[..blocks.len().min(skipped - block_index)];
+                if early
+                    .iter()
+                    .any(|b| b.groups().any(|g| g.relations().len() > 0))
+                {
+                    anyhow::bail!(
+                        "{}: relations come before nodes or ways; the PBF is not sorted by type \
+                         (sort it with `osmium sort`)",
+                        self.path.display()
+                    );
+                }
+            }
+            block_index += blocks.len();
+            // Nodes: collect coordinates in parallel, then insert into the store in block order on
+            // one thread (to keep the order).
+            let coords: Vec<Vec<(i64, u64)>> = blocks
+                .par_iter()
+                .map_init(
+                    || (ctx.worker(), Vec::new()),
+                    |(w, tags), block| {
+                        process_nodes(&self.name, block, w, tags, &stats, !locations_on_ways)
+                    },
+                )
+                .collect();
+            if let Some(wr) = writer.as_mut() {
+                wr.send(coords)
+                    .with_context(|| self.tmp_write("node locations"))?;
+            } else if !locations_on_ways {
+                late_nodes += coords.iter().map(|c| c.len() as u64).sum::<u64>();
+            }
+            let has_ways = blocks
+                .iter()
+                .any(|b| b.groups().any(|g| g.ways().len() > 0));
+            if has_ways {
+                if let Some(wr) = writer.take() {
+                    let s = wr
+                        .finish()
+                        .with_context(|| self.tmp_write("node locations"))?;
+                    log::info!(
+                        "[{}] stored {} node locations ({:?}, {:.1} MiB) in {:.1}s",
+                        self.name,
+                        s.len(),
+                        s.kind(),
+                        s.file_bytes() as f64 / (1 << 20) as f64,
+                        t.elapsed().as_secs_f64()
+                    );
+                    store = Some(s);
+                }
+                let store = store.as_ref();
+                let found: Vec<Vec<(i64, StoredWay)>> = blocks
+                    .par_iter()
+                    .map_init(
+                        || (ctx.worker(), Vec::new(), Vec::new(), Vec::new()),
+                        |(w, tags, refs, locs), block| {
+                            let ways = Ways {
+                                source: &self.name,
+                                store,
+                                members,
+                                untagged: plugins,
+                                stats: &stats,
+                            };
+                            ways.process(block, w, tags, refs, locs)
+                        },
+                    )
+                    .collect();
+                for (id, s) in found.into_iter().flatten() {
+                    kept.put(id, s.first, s.last, &s.coords)
+                        .with_context(|| self.tmp_write("multipolygon member ways"))?;
+                }
+            }
+            Ok(())
+        })?;
+        if late_nodes > 0 {
+            log::warn!(
+                "[{}] {late_nodes} nodes came after ways and were ignored (is the PBF sorted?)",
+                self.name
+            );
+        }
+        log::info!(
+            "[{}] pass 2: {} nodes, {} ways ({} tagged), {} missing node refs in {:.1}s",
+            self.name,
+            stats.nodes.load(Ordering::Relaxed),
+            stats.ways.load(Ordering::Relaxed),
+            stats.tagged_ways.load(Ordering::Relaxed),
+            stats.missing_refs.load(Ordering::Relaxed),
+            t.elapsed().as_secs_f64()
+        );
+        let kept = kept
+            .finish()
+            .with_context(|| self.tmp_write("multipolygon member ways"))?;
+        log::info!(
+            "[{}] stored {} member ways of multipolygons ({} nodes, {:.1} MiB)",
+            self.name,
+            kept.len(),
+            kept.nodes(),
+            kept.file_bytes() as f64 / (1 << 20) as f64
+        );
+        Ok(kept)
+    }
+
+    /// After all ways are read, assembles and emits multipolygons.
+    fn multipolygon_pass(
+        &self,
+        ctx: &SourceContext<'_>,
+        relations: &[MpRelation],
+        ways: &WayStore,
+    ) {
+        let t = Instant::now();
+        let stats = MultipolygonStats::default();
+        relations.par_iter().for_each_init(
+            || (ctx.worker(), Vec::new()),
+            |(w, tags), r| {
+                tags.clear();
+                tags.extend(r.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                let geom = RelationGeometry {
+                    relation: r,
+                    ways,
+                    stats: &stats,
+                    cache: OnceCell::new(),
+                };
+                w.process(&SourceFeature {
+                    text_tags: &[],
+                    source: &self.name,
+                    source_layer: None,
+                    kind: ElementKind::Relation,
+                    id: r.id,
+                    tags,
+                    geometry: &geom,
+                });
+            },
+        );
+        log::info!(
+            "[{}] {} multipolygons ({} could not be built, {} built from incomplete members) in {:.1}s",
+            self.name,
+            relations.len(),
+            stats.failed.load(Ordering::Relaxed),
+            stats.partial.load(Ordering::Relaxed),
+            t.elapsed().as_secs_f64()
+        );
+    }
+}
+
+/// Multipolygon geometry, assembled lazily on first use (the result is cached so a relation used by
+/// several layers is assembled once).
+struct RelationGeometry<'a> {
+    relation: &'a MpRelation,
+    ways: &'a WayStore,
+    stats: &'a MultipolygonStats,
+    cache: OnceCell<Option<Geometry>>,
+}
+
+impl GeometrySource for RelationGeometry<'_> {
+    fn can_be_polygon(&self) -> bool {
+        !self.relation.ways.is_empty()
+    }
+
+    fn polygon(&self) -> Option<Geometry> {
+        self.cache.get_or_init(|| self.build()).clone()
+    }
+}
+
+impl RelationGeometry<'_> {
+    fn build(&self) -> Option<Geometry> {
+        let r = self.relation;
+        let mut members = Vec::with_capacity(r.ways.len());
+        let mut missing = 0;
+        for &(id, inner) in &r.ways {
+            // Skip missing members (ways outside the extract) and build from the remaining closed
+            // rings (as Planetiler does).
+            let Some(w) = self.ways.get(id) else {
+                missing += 1;
+                continue;
+            };
+            members.push(MemberWay {
+                first: w.first,
+                last: w.last,
+                points: w
+                    .coords()
+                    .map(|p| {
+                        let (lat, lon) = unpack(p);
+                        node_point(lat, lon)
+                    })
+                    .collect(),
+                inner,
+            });
+        }
+        let a = assemble(&members, missing > 0);
+        if missing > 0 || a.unclosed > 0 {
+            log::debug!(
+                "multipolygon r{}: {missing} missing way(s), {} unclosed ring(s), {} polygon(s)",
+                r.id,
+                a.unclosed,
+                a.polygons.len()
+            );
+        }
+        if a.polygons.is_empty() {
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if missing > 0 || a.unclosed > 0 {
+            self.stats.partial.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Geometry::Polygon(a.polygons))
+    }
+}
+
+/// Counts of multipolygon assembly results.
+#[derive(Default)]
+struct MultipolygonStats {
+    /// No polygon produced at all.
+    failed: AtomicU64,
+    /// Built from the remaining members when some were missing or a chain did not close.
+    partial: AtomicU64,
+}
+
+#[derive(Default)]
+struct PassStats {
+    nodes: AtomicU64,
+    ways: AtomicU64,
+    tagged_ways: AtomicU64,
+    missing_refs: AtomicU64,
+}
+
+fn node_point(lat_e7: i32, lon_e7: i32) -> [f64; 2] {
+    lonlat_to_world(lon_e7 as f64 * 1e-7, lat_e7 as f64 * 1e-7)
+}
+
+struct NodeGeometry([f64; 2]);
+
+impl GeometrySource for NodeGeometry {
+    fn can_be_point(&self) -> bool {
+        true
+    }
+    fn point(&self) -> Option<Geometry> {
+        Some(Geometry::Point(vec![self.0]))
+    }
+}
+
+fn process_nodes<'a>(
+    source: &str,
+    block: &'a PrimitiveBlock,
+    w: &mut planetore_core::FeatureWorker<'_>,
+    tags: &mut Vec<(&'a str, &'a str)>,
+    stats: &PassStats,
+    keep_locations: bool,
+) -> Vec<(i64, u64)> {
+    let mut out = Vec::new();
+    let mut count = 0u64;
+    let mut handle = |id: i64, lat: i32, lon: i32, tags: &[(&str, &str)]| {
+        if !tags.is_empty() {
+            let g = NodeGeometry(node_point(lat, lon));
+            w.process(&SourceFeature {
+                text_tags: &[],
+                source,
+                source_layer: None,
+                kind: ElementKind::Node,
+                id,
+                tags,
+                geometry: &g,
+            });
+        }
+    };
+    for g in block.groups() {
+        for n in g.dense_nodes() {
+            let (lat, lon) = (n.decimicro_lat(), n.decimicro_lon());
+            if keep_locations {
+                out.push((n.id(), pack(lat, lon)));
+            }
+            count += 1;
+            tags.clear();
+            tags.extend(n.tags());
+            handle(n.id(), lat, lon, tags);
+        }
+        for n in g.nodes() {
+            let (lat, lon) = (n.decimicro_lat(), n.decimicro_lon());
+            if keep_locations {
+                out.push((n.id(), pack(lat, lon)));
+            }
+            count += 1;
+            tags.clear();
+            tags.extend(n.tags());
+            handle(n.id(), lat, lon, tags);
+        }
+    }
+    stats.nodes.fetch_add(count, Ordering::Relaxed);
+    out
+}
+
+/// Node coordinates carried by the way (`LocationsOnWays`). osmium writes out-of-range values for
+/// nodes without coordinates.
+fn way_locations(way: &osmpbf::Way<'_>, out: &mut Vec<Option<u64>>) {
+    out.clear();
+    out.extend(way.node_locations().map(|l| {
+        let (lat, lon) = (l.decimicro_lat(), l.decimicro_lon());
+        ((-900_000_000..=900_000_000).contains(&lat)
+            && (-1_800_000_000..=1_800_000_000).contains(&lon))
+        .then(|| pack(lat, lon))
+    }));
+}
+
+/// Way geometry; node coordinates are looked up lazily on first use (and cached, so a way emitted to
+/// several layers, such as roads, is looked up once).
+struct WayGeometry<'a> {
+    refs: &'a [i64],
+    /// Node coordinate table. `None` uses the coordinates carried by the way (`locations`).
+    store: Option<&'a NodeStore>,
+    /// Coordinates carried by the way (`LocationsOnWays`; same length as `refs`, `None` for nodes
+    /// without coordinates).
+    locations: &'a [Option<u64>],
+    area_tag: Option<&'a str>,
+    missing: &'a AtomicU64,
+    /// World coordinates and the number of nodes with missing coordinates.
+    cache: OnceCell<(Vec<[f64; 2]>, usize)>,
+}
+
+impl WayGeometry<'_> {
+    fn closed(&self) -> bool {
+        self.refs.len() >= 4 && self.refs.first() == self.refs.last()
+    }
+
+    fn coords(&self) -> &(Vec<[f64; 2]>, usize) {
+        self.cache.get_or_init(|| self.lookup_coords())
+    }
+
+    /// Packed node coordinates (`None` for missing nodes).
+    fn packed(&self) -> impl Iterator<Item = Option<u64>> + '_ {
+        let n = self.refs.len();
+        let from_way =
+            (self.store.is_none() && self.locations.len() == n).then_some(self.locations);
+        (0..n).map(move |i| match (self.store, from_way) {
+            (Some(store), _) => store.get(self.refs[i]),
+            (None, Some(locs)) => locs[i],
+            // If the coordinate count does not match, treat every node as missing.
+            (None, None) => None,
+        })
+    }
+
+    fn lookup_coords(&self) -> (Vec<[f64; 2]>, usize) {
+        let mut pts = Vec::with_capacity(self.refs.len());
+        let mut missing = 0;
+        for p in self.packed() {
+            match p {
+                Some(p) => {
+                    let (lat, lon) = unpack(p);
+                    pts.push(node_point(lat, lon));
+                }
+                None => missing += 1,
+            }
+        }
+        if missing > 0 {
+            self.missing.fetch_add(missing as u64, Ordering::Relaxed);
+        }
+        (pts, missing)
+    }
+}
+
+impl WayGeometry<'_> {
+    /// Shape kept for multipolygons (`None` if any node is missing).
+    fn stored(&self) -> Option<StoredWay> {
+        let coords: Option<Vec<u64>> = self.packed().collect();
+        let coords = coords?;
+        (coords.len() >= 2).then(|| StoredWay {
+            first: self.refs[0],
+            last: self.refs[self.refs.len() - 1],
+            coords,
+        })
+    }
+}
+
+impl GeometrySource for WayGeometry<'_> {
+    fn can_be_line(&self) -> bool {
+        // A closed way with area=yes is treated as an area.
+        self.refs.len() >= 2 && !(self.closed() && self.area_tag == Some("yes"))
+    }
+
+    fn can_be_polygon(&self) -> bool {
+        self.closed() && self.area_tag != Some("no")
+    }
+
+    fn line(&self) -> Option<Geometry> {
+        let (pts, _) = self.coords();
+        (pts.len() >= 2).then(|| Geometry::Line(vec![pts.clone()]))
+    }
+
+    fn polygon(&self) -> Option<Geometry> {
+        let (pts, missing) = self.coords();
+        (*missing == 0 && pts.len() >= 4).then(|| Geometry::Polygon(vec![vec![pts.clone()]]))
+    }
+}
+
+struct Ways<'a> {
+    source: &'a str,
+    /// `None` uses the coordinates carried by the way.
+    store: Option<&'a NodeStore>,
+    /// Way IDs of multipolygon members (sorted).
+    members: &'a [i64],
+    /// Whether to emit untagged ways too (relation preprocessing plugins look at boundary members
+    /// etc.).
+    untagged: bool,
+    stats: &'a PassStats,
+}
+
+impl Ways<'_> {
+    /// Emits a block's ways and returns the coordinates of multipolygon members.
+    fn process<'b>(
+        &self,
+        block: &'b PrimitiveBlock,
+        w: &mut planetore_core::FeatureWorker<'_>,
+        tags: &mut Vec<(&'b str, &'b str)>,
+        refs: &mut Vec<i64>,
+        locations: &mut Vec<Option<u64>>,
+    ) -> Vec<(i64, StoredWay)> {
+        let mut kept = Vec::new();
+        let mut n = 0u64;
+        let mut tagged = 0u64;
+        for g in block.groups() {
+            for way in g.ways() {
+                n += 1;
+                let member = self.members.binary_search(&way.id()).is_ok();
+                tags.clear();
+                tags.extend(way.tags());
+                if tags.is_empty() && !member && !self.untagged {
+                    continue;
+                }
+                refs.clear();
+                refs.extend(way.refs());
+                if self.store.is_none() {
+                    way_locations(&way, locations);
+                }
+                let geom = WayGeometry {
+                    refs,
+                    store: self.store,
+                    locations,
+                    area_tag: tags.iter().find(|(k, _)| *k == "area").map(|(_, v)| *v),
+                    missing: &self.stats.missing_refs,
+                    cache: OnceCell::new(),
+                };
+                if member && let Some(s) = geom.stored() {
+                    kept.push((way.id(), s));
+                }
+                if tags.is_empty() && !self.untagged {
+                    continue;
+                }
+                tagged += !tags.is_empty() as u64;
+                w.process(&SourceFeature {
+                    text_tags: &[],
+                    source: self.source,
+                    source_layer: None,
+                    kind: ElementKind::Way,
+                    id: way.id(),
+                    tags,
+                    geometry: &geom,
+                });
+            }
+        }
+        self.stats.ways.fetch_add(n, Ordering::Relaxed);
+        self.stats.tagged_ways.fetch_add(tagged, Ordering::Relaxed);
+        kept
+    }
+}
+
+impl Source for OsmPbfSource {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn bounds(&self) -> Result<Option<[f64; 4]>> {
+        let bbox = match self.header_bbox().map_err(|e| self.explain(e))? {
+            Some(b) => Some(b),
+            None => self.scan_node_bbox().map_err(|e| self.explain(e))?,
+        };
+        Ok(bbox)
+    }
+
+    fn clip_to_bounds(&self) -> bool {
+        false
+    }
+
+    fn metadata(&self) -> Result<Vec<(String, serde_json::Value)>> {
+        self.replication_metadata().map_err(|e| self.explain(e))
+    }
+
+    fn read(&self, ctx: &SourceContext<'_>) -> Result<()> {
+        self.read_all(ctx).map_err(|e| self.explain(e))
+    }
+}
+
+impl OsmPbfSource {
+    /// Error context on read failure: if it failed as a PBF, make clear the file is damaged or
+    /// truncated.
+    fn explain(&self, e: anyhow::Error) -> anyhow::Error {
+        if !e
+            .chain()
+            .any(|c| c.downcast_ref::<osmpbf::Error>().is_some())
+        {
+            return e.context(format!("read {}", self.path.display()));
+        }
+        let size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+        e.context(format!(
+            "read {} ({}): the file is damaged or cut short \
+             (an incomplete download? compare its size or checksum with the source)",
+            self.path.display(),
+            planetore_core::progress::human_bytes(size as f64)
+        ))
+    }
+
+    /// Error context when writing a temp file fails (so a full disk points at changing the temp
+    /// location).
+    fn tmp_write(&self, what: &str) -> String {
+        format!(
+            "write {what} to a temporary file in {} (is the disk full? another place can be given with --tmp-dir)",
+            self.tmp_dir.display()
+        )
+    }
+
+    fn read_all(&self, ctx: &SourceContext<'_>) -> Result<()> {
+        let locations_on_ways = self.header_has_feature("LocationsOnWays")?;
+        if locations_on_ways {
+            log::info!(
+                "[{}] the ways carry their node locations (LocationsOnWays); not storing nodes",
+                self.name
+            );
+        }
+        let kind = match self.node_store {
+            NodeStoreChoice::Sorted => NodeStoreKind::Sorted,
+            NodeStoreChoice::Packed => NodeStoreKind::Packed,
+            NodeStoreChoice::Sparse => NodeStoreKind::Sparse,
+            // Often ID-sorted even when the header does not say so (e.g. Geofabrik extracts);
+            // switch midway if not.
+            NodeStoreChoice::Auto => {
+                if self.header_has_feature("Sort.Type_then_ID")? {
+                    NodeStoreKind::Packed
+                } else {
+                    NodeStoreKind::Auto
+                }
+            }
+        };
+        let plugins = ctx.wants_relations();
+        let (relations, skipped) = if plugins || self.multipolygons {
+            self.relation_pass(ctx, plugins)?
+        } else {
+            (Vec::new(), 0)
+        };
+        let mut members: Vec<i64> = relations
+            .iter()
+            .flat_map(|r| r.ways.iter().map(|&(id, _)| id))
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        let ways = self.main_pass(ctx, kind, &members, skipped, locations_on_ways)?;
+        drop(members);
+        if !relations.is_empty() {
+            self.multipolygon_pass(ctx, &relations, &ways);
+        }
+        Ok(())
+    }
+}
+
+/// (node ID, packed coordinates) per block.
+type NodeBatch = Vec<Vec<(i64, u64)>>;
+
+/// Writes node coordinates to the node store on a dedicated thread. Writing is single-threaded (to
+/// keep ID order), so it overlaps with decompressing and processing the next blocks.
+struct NodeWriterThread {
+    tx: Option<SyncSender<NodeBatch>>,
+    handle: Option<JoinHandle<Result<NodeStore>>>,
+}
+
+impl NodeWriterThread {
+    fn spawn(mut writer: NodeStoreWriter) -> Result<Self> {
+        let (tx, rx) = sync_channel::<NodeBatch>(2);
+        let handle = std::thread::Builder::new()
+            .name("node-store".into())
+            .spawn(move || -> Result<NodeStore> {
+                for batch in rx {
+                    for list in batch {
+                        for (id, p) in list {
+                            writer.put(id, p)?;
+                        }
+                    }
+                }
+                writer.finish()
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    /// Sends coordinates in block order. Returns the writer's error if it has stopped.
+    fn send(&mut self, coords: NodeBatch) -> Result<()> {
+        let sent = self.tx.as_ref().is_some_and(|tx| tx.send(coords).is_ok());
+        if sent {
+            return Ok(());
+        }
+        match self.join() {
+            Err(e) => Err(e),
+            Ok(_) => Err(anyhow!("the node store writer stopped")),
+        }
+    }
+
+    /// Finishes writing and returns the node store.
+    fn finish(mut self) -> Result<NodeStore> {
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<NodeStore> {
+        self.tx = None;
+        let handle = self
+            .handle
+            .take()
+            .ok_or_else(|| anyhow!("the node store writer stopped"))?;
+        match handle.join() {
+            Ok(r) => r,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+}
+
+impl Drop for NodeWriterThread {
+    /// Waits for the writer to close its temp file even when exiting early on error.
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Relations assembled as areas (multipolygon / boundary / land_area, as in Planetiler).
+/// National parks and protected areas are often `type=boundary`.
+fn is_area_relation(tags: &[(&str, &str)]) -> bool {
+    tags.iter()
+        .any(|&(k, v)| k == "type" && matches!(v, "multipolygon" | "boundary" | "land_area"))
+}
+
+/// Offset of a corrupt blob (error context).
+fn at(offset: ByteOffset) -> String {
+    format!("the block at byte {}", offset.0)
+}
+
+/// Header offset of a blob that could not be read (right after the last readable blob).
+fn after(last: Option<&ByteOffset>) -> String {
+    match last {
+        Some(o) => format!("the block after byte {}", o.0),
+        None => "the first block".to_string(),
+    }
+}
+
+/// UNIX time (seconds) to ISO 8601 UTC (`2026-12-05T00:21:24Z`).
+fn utc_timestamp(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's civil_from_days).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use planetore_core::{BuildOptions, LayerRegistry, Pipeline};
+
+    // Minimal PBF writer for tests (uncompressed raw blobs).
+
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn zigzag(v: i64) -> u64 {
+        ((v << 1) ^ (v >> 63)) as u64
+    }
+
+    fn field_varint(out: &mut Vec<u8>, field: u64, v: u64) {
+        varint(out, field << 3);
+        varint(out, v);
+    }
+
+    fn field_bytes(out: &mut Vec<u8>, field: u64, b: &[u8]) {
+        varint(out, (field << 3) | 2);
+        varint(out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+
+    fn packed(vs: &[u64]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for &v in vs {
+            varint(&mut b, v);
+        }
+        b
+    }
+
+    fn blob(out: &mut Vec<u8>, kind: &str, data: &[u8]) {
+        let mut blob = Vec::new();
+        field_bytes(&mut blob, 1, data); // raw
+        field_varint(&mut blob, 2, data.len() as u64); // raw_size
+        let mut header = Vec::new();
+        field_bytes(&mut header, 1, kind.as_bytes());
+        field_varint(&mut header, 3, blob.len() as u64);
+        out.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&blob);
+    }
+
+    /// String table: 0 = "", 1 = "type", 2 = "multipolygon", 3 = "outer", 4 = "natural", 5 = "wood"
+    fn block(group: &[u8]) -> Vec<u8> {
+        let mut st = Vec::new();
+        for s in ["", "type", "multipolygon", "outer", "natural", "wood"] {
+            field_bytes(&mut st, 1, s.as_bytes());
+        }
+        let mut b = Vec::new();
+        field_bytes(&mut b, 1, &st);
+        field_bytes(&mut b, 2, group);
+        b
+    }
+
+    fn node_block() -> Vec<u8> {
+        let mut g = Vec::new();
+        for (id, lat, lon) in [(1, 0, 0), (2, 0, 1000), (3, 1000, 1000)] {
+            let mut n = Vec::new();
+            field_varint(&mut n, 1, zigzag(id));
+            field_varint(&mut n, 8, zigzag(lat));
+            field_varint(&mut n, 9, zigzag(lon));
+            field_bytes(&mut g, 1, &n);
+        }
+        block(&g)
+    }
+
+    fn way_block() -> Vec<u8> {
+        let mut w = Vec::new();
+        field_varint(&mut w, 1, 10);
+        // 1 -> 2 -> 3 -> 1 (delta-encoded)
+        field_bytes(
+            &mut w,
+            8,
+            &packed(&[zigzag(1), zigzag(1), zigzag(1), zigzag(-2)]),
+        );
+        let mut g = Vec::new();
+        field_bytes(&mut g, 3, &w);
+        block(&g)
+    }
+
+    fn relation_block() -> Vec<u8> {
+        let mut r = Vec::new();
+        field_varint(&mut r, 1, 20);
+        field_bytes(&mut r, 2, &packed(&[1, 4])); // type, natural
+        field_bytes(&mut r, 3, &packed(&[2, 5])); // multipolygon, wood
+        field_bytes(&mut r, 8, &packed(&[3])); // outer
+        field_bytes(&mut r, 9, &packed(&[zigzag(10)]));
+        field_bytes(&mut r, 10, &packed(&[1])); // way
+        let mut g = Vec::new();
+        field_bytes(&mut g, 4, &r);
+        block(&g)
+    }
+
+    fn write_pbf(path: &Path, blocks: &[Vec<u8>]) {
+        write_pbf_with_header(path, blocks, |_| {});
+    }
+
+    /// `extra` adds fields to the header.
+    fn write_pbf_with_header(path: &Path, blocks: &[Vec<u8>], extra: impl Fn(&mut Vec<u8>)) {
+        let mut out = Vec::new();
+        let mut header = Vec::new();
+        field_bytes(&mut header, 4, b"OsmSchema-V0.6");
+        extra(&mut header);
+        blob(&mut out, "OSMHeader", &header);
+        for b in blocks {
+            blob(&mut out, "OSMData", b);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn run(path: &Path, dir: &Path) -> Result<()> {
+        let options = BuildOptions {
+            tmp_dir: dir.to_path_buf(),
+            ..Default::default()
+        };
+        let pipeline = Pipeline::new(options, LayerRegistry::new(), Vec::new());
+        let source = OsmPbfSource::new("osm", path, dir);
+        pipeline
+            .run(&[&source], &dir.join("out.pmtiles"))
+            .map(|_| ())
+    }
+
+    /// Without a header bbox, bounds are computed by reading nodes.
+    #[test]
+    fn bounds_from_nodes_without_a_header_bbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nobbox.osm.pbf");
+        write_pbf(&path, &[node_block(), way_block(), relation_block()]);
+        let source = OsmPbfSource::new("osm", &path, dir.path());
+        assert_eq!(source.header_bbox().unwrap(), None);
+        let b = source.bounds().unwrap().unwrap();
+        let want = [0.0, 0.0, 0.0001, 0.0001];
+        for (got, want) in b.iter().zip(want) {
+            assert!((got - want).abs() < 1e-12, "{b:?}");
+        }
+        // No nodes, no bounds.
+        write_pbf(&path, &[way_block()]);
+        let source = OsmPbfSource::new("osm", &path, dir.path());
+        assert_eq!(source.bounds().unwrap(), None);
+    }
+
+    /// The fast bounds scan matches the bounds from reading all nodes with osmpbf (real zlib
+    /// dense-node data).
+    #[test]
+    fn fast_bounds_match_reading_every_node() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/sapporo.osm.pbf"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let fast = OsmPbfSource::new("osm", path, dir.path())
+            .scan_node_bbox()
+            .unwrap()
+            .unwrap();
+        let mut want = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        osmpbf::ElementReader::from_path(path)
+            .unwrap()
+            .for_each(|e| {
+                let (lon, lat) = match e {
+                    osmpbf::Element::DenseNode(n) => (n.lon(), n.lat()),
+                    osmpbf::Element::Node(n) => (n.lon(), n.lat()),
+                    _ => return,
+                };
+                want = [
+                    want[0].min(lon),
+                    want[1].min(lat),
+                    want[2].max(lon),
+                    want[3].max(lat),
+                ];
+            })
+            .unwrap();
+        assert_eq!(fast, want);
+    }
+
+    #[test]
+    fn a_cut_short_file_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.osm.pbf");
+        // No header bbox, so node blobs are read to compute bounds.
+        write_pbf(&path, &[node_block(), node_block()]);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 10]).unwrap();
+        let source = OsmPbfSource::new("osm", &path, dir.path());
+        let err = format!("{:#}", source.bounds().unwrap_err());
+        assert!(err.contains("damaged or cut short"), "{err}");
+        assert!(err.contains("the block at byte"), "{err}");
+    }
+
+    #[test]
+    fn utc_timestamps() {
+        assert_eq!(utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc_timestamp(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(utc_timestamp(1_796_430_084), "2026-12-05T00:21:24Z");
+        assert_eq!(utc_timestamp(-1), "1969-12-31T23:59:59Z");
+    }
+
+    /// Header replication info goes into the output metadata (same keys as Planetiler).
+    #[test]
+    fn replication_metadata_goes_to_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repl.osm.pbf");
+        write_pbf_with_header(&path, &[node_block(), way_block()], |h| {
+            field_varint(h, 32, 1_796_430_084);
+            field_varint(h, 33, 4_321);
+            field_bytes(h, 34, b"https://download.geofabrik.de/asia/japan-updates");
+        });
+        run(&path, dir.path()).unwrap();
+        let r =
+            planetore_core::pmtiles::PmtilesReader::open(&dir.path().join("out.pmtiles")).unwrap();
+        let m = r.metadata().unwrap();
+        assert_eq!(
+            m["planetore:osm:osmosisreplicationtime"],
+            "2026-12-05T00:21:24Z"
+        );
+        assert_eq!(m["planetore:osm:osmosisreplicationseq"], "4321");
+        assert_eq!(
+            m["planetore:osm:osmosisreplicationurl"],
+            "https://download.geofabrik.de/asia/japan-updates"
+        );
+        // Nothing added when absent.
+        write_pbf(&path, &[node_block(), way_block()]);
+        run(&path, dir.path()).unwrap();
+        let r =
+            planetore_core::pmtiles::PmtilesReader::open(&dir.path().join("out.pmtiles")).unwrap();
+        let m = r.metadata().unwrap();
+        assert!(
+            m.get("planetore:osm:osmosisreplicationtime").is_none(),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn pass_one_reads_only_the_relation_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sorted.osm.pbf");
+        write_pbf(&path, &[node_block(), way_block(), relation_block()]);
+        let source = OsmPbfSource::new("osm", &path, dir.path());
+        let (start, skipped) = source.first_relation_blob().unwrap();
+        assert!(start.is_some());
+        assert_eq!(skipped, 2);
+        run(&path, dir.path()).unwrap();
+
+        // Without relations pass 1 reads nothing.
+        write_pbf(&path, &[node_block(), way_block()]);
+        let source = OsmPbfSource::new("osm", &path, dir.path());
+        assert_eq!(source.first_relation_blob().unwrap(), (None, 2));
+        run(&path, dir.path()).unwrap();
+    }
+
+    /// PBF whose ways carry coordinates (`osmium add-locations-to-ways`): geometry is built without
+    /// nodes.
+    #[test]
+    fn ways_with_their_node_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("low.osm.pbf");
+        let mut w = Vec::new();
+        field_varint(&mut w, 1, 10);
+        field_bytes(
+            &mut w,
+            8,
+            &packed(&[zigzag(1), zigzag(1), zigzag(1), zigzag(-2)]),
+        );
+        // (0,0) -> (0,1000) -> (1000,1000) -> (0,0) (deltas, granularity 100 nanodegrees)
+        field_bytes(
+            &mut w,
+            9,
+            &packed(&[zigzag(0), zigzag(0), zigzag(1000), zigzag(-1000)]),
+        );
+        field_bytes(
+            &mut w,
+            10,
+            &packed(&[zigzag(0), zigzag(1000), zigzag(0), zigzag(-1000)]),
+        );
+        let mut g = Vec::new();
+        field_bytes(&mut g, 3, &w);
+        write_pbf_with_header(&path, &[block(&g), relation_block()], |h| {
+            field_bytes(h, 5, b"LocationsOnWays");
+        });
+        let source = OsmPbfSource::new("osm", &path, dir.path());
+        assert!(source.header_has_feature("LocationsOnWays").unwrap());
+        assert!(!source.header_has_feature("Sort.Type_then_ID").unwrap());
+
+        let mut locations = Vec::new();
+        osmpbf::ElementReader::from_path(&path)
+            .unwrap()
+            .for_each(|e| {
+                if let osmpbf::Element::Way(way) = e {
+                    way_locations(&way, &mut locations);
+                }
+            })
+            .unwrap();
+        let want: Vec<Option<u64>> = [(0, 0), (0, 1000), (1000, 1000), (0, 0)]
+            .iter()
+            .map(|&(lat, lon)| Some(pack(lat, lon)))
+            .collect();
+        assert_eq!(locations, want);
+
+        let missing = AtomicU64::new(0);
+        let refs = [1, 2, 3, 1];
+        let geom = |locations: &[Option<u64>]| {
+            let g = WayGeometry {
+                refs: &refs,
+                store: None,
+                locations,
+                area_tag: None,
+                missing: &missing,
+                cache: OnceCell::new(),
+            };
+            (g.polygon(), g.stored().map(|s| s.coords))
+        };
+        let (poly, stored) = geom(&locations);
+        let Some(Geometry::Polygon(rings)) = poly else {
+            panic!("{poly:?}")
+        };
+        assert_eq!(rings[0][0][2], node_point(1000, 1000));
+        assert_eq!(
+            stored.unwrap(),
+            want.iter().map(|p| p.unwrap()).collect::<Vec<_>>()
+        );
+        // No area if any node lacks coordinates; on a count mismatch all are treated as missing.
+        let mut holes = locations.clone();
+        holes[1] = None;
+        assert_eq!(geom(&holes), (None, None));
+        assert_eq!(geom(&locations[..3]), (None, None));
+        assert_eq!(missing.load(Ordering::Relaxed), 1 + 4);
+        // Also readable through the pipeline (multipolygon members from way coordinates too).
+        run(&path, dir.path()).unwrap();
+    }
+
+    /// Errors from the node store writer (dedicated thread) surface as read errors.
+    #[test]
+    fn node_store_errors_stop_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repeated.osm.pbf");
+        // The same node ID appears again in the second block.
+        write_pbf(&path, &[node_block(), node_block(), way_block()]);
+        let pipeline = Pipeline::new(
+            BuildOptions {
+                tmp_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+            LayerRegistry::new(),
+            Vec::new(),
+        );
+        let source =
+            OsmPbfSource::new("osm", &path, dir.path()).with_node_store(NodeStoreChoice::Sorted);
+        let err = pipeline
+            .run(&[&source], &dir.path().join("out.pmtiles"))
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("node locations"), "{err}");
+        assert!(err.contains("is not sorted"), "{err}");
+        // The default (auto) switches to the sparse array and reads fine.
+        run(&path, dir.path()).unwrap();
+    }
+
+    #[test]
+    fn relations_before_ways_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unsorted.osm.pbf");
+        write_pbf(
+            &path,
+            &[
+                relation_block(),
+                node_block(),
+                way_block(),
+                relation_block(),
+            ],
+        );
+        let err = run(&path, dir.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("not sorted by type"), "{err:#}");
+    }
+}

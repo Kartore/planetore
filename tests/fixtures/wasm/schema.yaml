@@ -1,0 +1,16 @@
+# WASM plugin test (roads.wasm is examples/wasm-plugin built for wasm32-unknown-unknown)
+name: wasm
+maxzoom: 14
+sources:
+  osm: {type: osm, path: ../sapporo.osm.pbf}
+plugins:
+  - name: roads
+    wasm: roads.wasm
+    sources: [osm]
+    # Pass only the values the module turns into roads (skipping footways etc. is faster)
+    keys:
+      highway: [motorway, motorway_link, trunk, trunk_link, primary, primary_link, secondary, secondary_link,
+                tertiary, tertiary_link, unclassified, residential, living_street, service]
+    layers:
+      - {id: roads, min_zoom: 4, max_zoom: 14, description: Roads}
+    config: {minor_min_zoom: 13}

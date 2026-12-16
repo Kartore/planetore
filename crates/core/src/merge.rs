@@ -1,0 +1,2780 @@
+//! Layer post-processing helpers: join lines and merge polygons with identical attributes.
+//!
+//! At low zooms, lines split into short ways (e.g. roads) vanish one by one as too small, and
+//! borders between adjacent polygons become visible. Within one layer of one tile, features with
+//! the same attributes and sort_key are merged into one. A merged feature's ID is the first
+//! member's ID with the type digit set to 0 ([`merged_id`], same as Planetiler); single-member
+//! groups keep their ID.
+//!
+//! Lengths, areas and tolerances are in tile coordinates (extent units).
+
+use crate::fasthash::{HashMap, HashSet};
+
+use crate::feature::Value;
+use crate::feature::{TileFeature, merged_id};
+use crate::geom::{
+    EXTENT, GeometryType, IPoint, Point, TileGeometry, fix_polygons, ring_area2, simplify,
+};
+use crate::record::encode_attrs;
+use i_overlay::i_float::int::point::IntPoint;
+
+/// Line merge options (extent units).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineMerge {
+    /// Drop lines shorter than this after joining.
+    pub min_length: f64,
+    /// Simplification tolerance after joining.
+    pub tolerance: f64,
+}
+
+/// Polygon merge options (extent units squared).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolygonMerge {
+    /// Drop polygons whose exterior area is below this after merging.
+    pub min_area: f64,
+    /// Fill (drop) holes smaller than this after merging.
+    pub min_hole_area: f64,
+}
+
+/// ID of a group of `n` features ([`merged_id`] if 2 or more).
+fn group_id(first: u64, n: usize) -> u64 {
+    if n > 1 { merged_id(first) } else { first }
+}
+
+/// Grouping key: attributes and sort order.
+fn group_key(f: &TileFeature) -> Vec<u8> {
+    let mut k = f.sort_key.to_le_bytes().to_vec();
+    encode_attrs(&mut k, f.attrs.iter().map(|(k, v)| (k.as_str(), v)));
+    k
+}
+
+/// Groups `ty` features by attributes and merges each group with `merge`, placing the result at
+/// the first member's position. A group is removed if `merge` returns `None` (e.g. all too small).
+fn merge_groups(
+    features: &mut Vec<TileFeature>,
+    ty: GeometryType,
+    mut merge: impl FnMut(Vec<TileGeometry>) -> Option<TileGeometry>,
+) {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_key: HashMap<Vec<u8>, usize> = HashMap::default();
+    let mut group_of = vec![usize::MAX; features.len()];
+    for (i, f) in features.iter().enumerate() {
+        if f.geometry.geometry_type() != ty {
+            continue;
+        }
+        let g = *by_key.entry(group_key(f)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+        group_of[i] = g;
+    }
+    if groups.is_empty() {
+        return;
+    }
+    let old = std::mem::take(features);
+    let mut slots: Vec<Option<TileFeature>> = old.into_iter().map(Some).collect();
+    let mut merged: Vec<Option<TileFeature>> = groups
+        .iter()
+        .map(|members| {
+            let first = slots[members[0]].as_ref().unwrap();
+            let mut out = TileFeature {
+                id: group_id(first.id, members.len()),
+                sort_key: first.sort_key,
+                attrs: first.attrs.clone(),
+                geometry: TileGeometry::Point(Vec::new()),
+            };
+            let geoms = members
+                .iter()
+                .map(|&i| {
+                    std::mem::replace(
+                        &mut slots[i].as_mut().unwrap().geometry,
+                        TileGeometry::Point(Vec::new()),
+                    )
+                })
+                .collect();
+            out.geometry = merge(geoms)?;
+            Some(out)
+        })
+        .collect();
+    for (i, slot) in slots.into_iter().enumerate() {
+        let g = group_of[i];
+        if g == usize::MAX {
+            features.extend(slot);
+        } else if groups[g][0] == i {
+            features.extend(merged[g].take());
+        }
+    }
+}
+
+pub fn line_length(l: &[IPoint]) -> f64 {
+    l.windows(2)
+        .map(|w| {
+            let dx = (w[1][0] - w[0][0]) as f64;
+            let dy = (w[1][1] - w[0][1]) as f64;
+            (dx * dx + dy * dy).sqrt()
+        })
+        .sum()
+}
+
+/// Joins lines only at endpoints where exactly 2 lines meet (never at junctions of 3 or more).
+pub fn join_lines(lines: Vec<Vec<IPoint>>) -> Vec<Vec<IPoint>> {
+    let lines: Vec<Vec<IPoint>> = lines.into_iter().filter(|l| l.len() >= 2).collect();
+    let mut ends: HashMap<IPoint, Vec<usize>> = HashMap::default();
+    for (i, l) in lines.iter().enumerate() {
+        ends.entry(l[0]).or_default().push(i);
+        ends.entry(l[l.len() - 1]).or_default().push(i);
+    }
+    let mut used = vec![false; lines.len()];
+    let mut out = Vec::new();
+    let extend = |chain: &mut Vec<IPoint>, used: &mut Vec<bool>| loop {
+        let end = chain[chain.len() - 1];
+        let at = &ends[&end];
+        if at.len() != 2 {
+            break;
+        }
+        let Some(&j) = at.iter().find(|&&j| !used[j]) else {
+            break;
+        };
+        used[j] = true;
+        let l = &lines[j];
+        if l[0] == end {
+            chain.extend_from_slice(&l[1..]);
+        } else {
+            chain.extend(l[..l.len() - 1].iter().rev());
+        }
+    };
+    for i in 0..lines.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let mut chain = lines[i].clone();
+        extend(&mut chain, &mut used);
+        chain.reverse();
+        extend(&mut chain, &mut used);
+        chain.reverse();
+        out.push(chain);
+    }
+    out
+}
+
+/// Computes chains joining directed lines (e.g. one-way roads) preserving direction: line j
+/// follows line i only if i ends where j starts and exactly one line ends and one starts there
+/// (no joining at opposite-direction meetings, junctions of 3+, or immediate U-turns). Returns
+/// chains of line indices, ordered by their first line.
+fn directed_chains(lines: &[&[IPoint]]) -> Vec<Vec<usize>> {
+    let mut starts: HashMap<IPoint, Vec<usize>> = HashMap::default();
+    let mut ends: HashMap<IPoint, Vec<usize>> = HashMap::default();
+    for (i, l) in lines.iter().enumerate() {
+        starts.entry(l[0]).or_default().push(i);
+        ends.entry(l[l.len() - 1]).or_default().push(i);
+    }
+    // At point p, line a ends and line b starts, and no other line starts or ends there. Do not
+    // join if b immediately doubles back (e.g. where both directions of a road overlap).
+    let link = |p: IPoint| -> Option<(usize, usize)> {
+        match (ends.get(&p)?.as_slice(), starts.get(&p)?.as_slice()) {
+            (&[a], &[b]) if a != b && lines[a][lines[a].len() - 2] != lines[b][1] => Some((a, b)),
+            _ => None,
+        }
+    };
+    let next = |i: usize| link(lines[i][lines[i].len() - 1]).map(|(_, b)| b);
+    let prev = |i: usize| link(lines[i][0]).map(|(a, _)| a);
+    let mut used = vec![false; lines.len()];
+    let mut out = Vec::new();
+    for i in 0..lines.len() {
+        if used[i] {
+            continue;
+        }
+        // Walk backwards as far as possible to find the head (start at i if it is a loop).
+        let mut head = i;
+        let mut steps = 0;
+        while let Some(p) = prev(head) {
+            if p == i || steps > lines.len() {
+                head = i;
+                break;
+            }
+            if used[p] {
+                break;
+            }
+            head = p;
+            steps += 1;
+        }
+        let mut chain = vec![head];
+        used[head] = true;
+        // A self-intersecting line may be cut there and reversed by a later undirected merge, so do
+        // not join a line that revisits a point (closing a loop exactly at the first point is
+        // fine).
+        let mut seen: HashSet<IPoint> = lines[head].iter().copied().collect();
+        let mut at = head;
+        while let Some(n) = next(at) {
+            let l = lines[n];
+            let closes = l[l.len() - 1] == lines[head][0];
+            let body = &l[1..l.len() - usize::from(closes)];
+            if used[n] || body.iter().any(|q| seen.contains(q)) {
+                break;
+            }
+            seen.extend(body.iter().copied());
+            used[n] = true;
+            chain.push(n);
+            at = n;
+            if closes {
+                break;
+            }
+        }
+        out.push(chain);
+    }
+    out
+}
+
+/// Joins directed lines (e.g. one-way roads) preserving direction. A line is joined to one
+/// starting at its end only if exactly one line ends and one starts there (no joining at
+/// opposite-direction meetings or junctions of 3+).
+pub fn join_directed(lines: Vec<Vec<IPoint>>) -> Vec<Vec<IPoint>> {
+    let lines: Vec<Vec<IPoint>> = lines.into_iter().filter(|l| l.len() >= 2).collect();
+    let refs: Vec<&[IPoint]> = lines.iter().map(|l| l.as_slice()).collect();
+    directed_chains(&refs)
+        .into_iter()
+        .map(|chain| concat_chain(chain.iter().map(|&i| refs[i])))
+        .collect()
+}
+
+fn concat_chain<'a>(parts: impl Iterator<Item = &'a [IPoint]>) -> Vec<IPoint> {
+    let mut out: Vec<IPoint> = Vec::new();
+    for l in parts {
+        let skip = usize::from(!out.is_empty());
+        out.extend_from_slice(&l[skip..]);
+    }
+    out
+}
+
+/// Joins line features for which `directed(feature)` is true, among those with the same attributes
+/// and sort_key, preserving direction by the rules of [`join_directed`]; each joined line becomes
+/// one feature (with the ID of its first part's feature, placed at the group's first position).
+/// Other features are left as is.
+///
+/// Returns, per output feature, whether it is a directed line. Putting each directed line in its
+/// own group in later undirected merges (e.g. [`merge_lines_loop`]) keeps directions from mixing.
+pub fn join_directed_features(
+    features: &mut Vec<TileFeature>,
+    directed: impl Fn(&TileFeature) -> bool,
+) -> Vec<bool> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_key: HashMap<(Vec<u8>, i64), usize> = HashMap::default();
+    let mut group_of = vec![usize::MAX; features.len()];
+    for (i, f) in features.iter().enumerate() {
+        if !matches!(f.geometry, TileGeometry::Line(_)) || !directed(f) {
+            continue;
+        }
+        let mut key = Vec::new();
+        encode_attrs(&mut key, f.attrs.iter().map(|(k, v)| (k.as_str(), v)));
+        let g = *by_key.entry((key, f.sort_key as i64)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+        group_of[i] = g;
+    }
+    if groups.is_empty() {
+        return vec![false; features.len()];
+    }
+    let mut joined: Vec<Vec<TileFeature>> = groups
+        .iter()
+        .map(|members| {
+            // (line, feature index)
+            let mut parts: Vec<(&[IPoint], usize)> = Vec::new();
+            for &i in members {
+                if let TileGeometry::Line(ls) = &features[i].geometry {
+                    parts.extend(
+                        ls.iter()
+                            .filter(|l| l.len() >= 2)
+                            .map(|l| (l.as_slice(), i)),
+                    );
+                }
+            }
+            let refs: Vec<&[IPoint]> = parts.iter().map(|p| p.0).collect();
+            directed_chains(&refs)
+                .into_iter()
+                .map(|chain| {
+                    let first = &features[parts[chain[0]].1];
+                    // Only lines joined from 2+ features get the merged feature ID.
+                    let from = parts[chain[0]].1;
+                    let joined = chain.iter().any(|&k| parts[k].1 != from);
+                    TileFeature {
+                        id: group_id(first.id, if joined { 2 } else { 1 }),
+                        sort_key: first.sort_key,
+                        attrs: first.attrs.clone(),
+                        geometry: TileGeometry::Line(vec![concat_chain(
+                            chain.iter().map(|&k| parts[k].0),
+                        )]),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut out = Vec::with_capacity(features.len());
+    let mut flags = Vec::with_capacity(features.len());
+    for (i, f) in std::mem::take(features).into_iter().enumerate() {
+        let g = group_of[i];
+        if g == usize::MAX {
+            out.push(f);
+            flags.push(false);
+        } else if groups[g][0] == i {
+            let fs = std::mem::take(&mut joined[g]);
+            flags.extend(std::iter::repeat_n(true, fs.len()));
+            out.extend(fs);
+        }
+    }
+    *features = out;
+    flags
+}
+
+/// Joins lines with identical attributes, simplifies them, and drops short ones.
+///
+/// Only isolated and dead-end lines (where an endpoint meets no other line of the layer) are
+/// dropped. Short sections between lines with other attributes (e.g. bridges) are kept so they do
+/// not leave gaps.
+pub fn merge_lines(features: &mut Vec<TileFeature>, opts: &LineMerge) {
+    let mut degree: HashMap<IPoint, u32> = HashMap::default();
+    if opts.min_length > 0.0 {
+        for f in features.iter() {
+            if let TileGeometry::Line(ls) = &f.geometry {
+                for l in ls.iter().filter(|l| l.len() >= 2) {
+                    *degree.entry(l[0]).or_default() += 1;
+                    *degree.entry(l[l.len() - 1]).or_default() += 1;
+                }
+            }
+        }
+    }
+    let connected = |p: &IPoint| degree.get(p).is_some_and(|&d| d >= 2);
+    merge_groups(features, GeometryType::Line, |geoms| {
+        let lines: Vec<Vec<IPoint>> = geoms
+            .into_iter()
+            .flat_map(|g| match g {
+                TileGeometry::Line(ls) => ls,
+                _ => Vec::new(),
+            })
+            .collect();
+        let mut out = Vec::new();
+        for l in join_lines(lines) {
+            let closed = l[0] == l[l.len() - 1];
+            let joined_both_ends = !closed && connected(&l[0]) && connected(&l[l.len() - 1]);
+            if !joined_both_ends && line_length(&l) < opts.min_length {
+                continue;
+            }
+            let l = if opts.tolerance > 0.0 && l.len() > 2 {
+                let pts: Vec<Point> = l.iter().map(|p| [p[0] as f64, p[1] as f64]).collect();
+                simplify(&pts, opts.tolerance)
+                    .iter()
+                    .map(|p| [p[0] as i32, p[1] as i32])
+                    .collect()
+            } else {
+                l
+            };
+            if l.len() >= 2 {
+                out.push(l);
+            }
+        }
+        (!out.is_empty()).then_some(TileGeometry::Line(out))
+    });
+}
+
+/// Joins lines with identical attributes only where exactly 2 ends meet (as [`merge_lines`]),
+/// simplifies, then drops lines shorter than `min_length(attrs)` even if connected to others, and
+/// removes detail beyond `buffer` outside the tile. A direct port of Planetiler's
+/// FeatureMerge.mergeLineStrings (Apache-2.0), as used by planetiler-openmaptiles' waterway layer.
+///
+/// Unlike [`merge_label_lines`], does not split 4-way junctions into 2 pairs or snap nearby ends.
+/// Length, tolerance and buffer are in extent units.
+pub fn merge_lines_drop_short(
+    features: &mut Vec<TileFeature>,
+    min_length: impl Fn(&[(String, Value)]) -> f64,
+    tolerance: f64,
+    buffer: f64,
+) {
+    merge_lines(
+        features,
+        &LineMerge {
+            min_length: 0.0,
+            tolerance,
+        },
+    );
+    features.retain_mut(|f| {
+        let TileGeometry::Line(ls) = &mut f.geometry else {
+            return true;
+        };
+        let limit = min_length(&f.attrs);
+        let kept: Vec<Vec<IPoint>> = std::mem::take(ls)
+            .into_iter()
+            .filter(|l| line_length(l) >= limit)
+            .flat_map(|l| {
+                if buffer.is_finite() {
+                    remove_detail_outside_tile(&l, buffer)
+                } else {
+                    vec![l]
+                }
+            })
+            .collect();
+        *ls = kept;
+        !ls.is_empty()
+    });
+}
+
+/// Merges polygons with identical attributes (removing overlaps and shared edges) and drops small
+/// polygons and holes.
+pub fn merge_polygons(features: &mut Vec<TileFeature>, opts: &PolygonMerge) {
+    merge_groups(features, GeometryType::Polygon, |geoms| {
+        let n = geoms.len();
+        let polys: Vec<Vec<Vec<IPoint>>> = geoms
+            .into_iter()
+            .flat_map(|g| match g {
+                TileGeometry::Polygon(ps) => ps,
+                _ => Vec::new(),
+            })
+            .collect();
+        // A single polygon was already fixed when sliced into tiles; nothing to merge.
+        let polys = if n > 1 {
+            fix_polygons(&polys).unwrap_or(polys)
+        } else {
+            polys
+        };
+        let out: Vec<Vec<Vec<IPoint>>> = polys
+            .into_iter()
+            .filter(|p| (ring_area2(&p[0]).abs() as f64) / 2.0 >= opts.min_area)
+            .map(|mut p| {
+                let mut i = 0;
+                p.retain(|r| {
+                    i += 1;
+                    i == 1 || (ring_area2(r).abs() as f64) / 2.0 >= opts.min_hole_area
+                });
+                p
+            })
+            .collect();
+        (!out.is_empty()).then_some(TileGeometry::Polygon(out))
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Multi-feature merging and nearby polygon merging (Planetiler's FeatureMerge.mergeMultiPolygon /
+// mergeNearbyPolygons)
+
+/// Combines `ty` features with identical attributes into one multi-feature without unioning
+/// (Planetiler's `FeatureMerge.mergeMultiPoint` / `mergeMultiPolygon`).
+///
+/// Overlaps and borders are kept. Groups by attributes only, ignoring sort_key. The result is
+/// placed at the group's first feature, keeping its sort_key, with that feature's [`merged_id`].
+pub fn merge_multi(features: &mut Vec<TileFeature>, ty: crate::GeometryType) {
+    merge_multi_where(features, |_, f| f.geometry.geometry_type() == ty);
+}
+
+/// [`merge_multi`] for points, lines and polygons alike, limited to features for which
+/// `mergeable(original index, feature)` is true (grouped by geometry type and attributes).
+pub fn merge_multi_where(
+    features: &mut Vec<TileFeature>,
+    mergeable: impl Fn(usize, &TileFeature) -> bool,
+) {
+    let mut first_of: HashMap<Vec<u8>, usize> = HashMap::default();
+    let mut out: Vec<TileFeature> = Vec::with_capacity(features.len());
+    for (i, f) in features.drain(..).enumerate() {
+        if !mergeable(i, &f) {
+            out.push(f);
+            continue;
+        }
+        // Value holds f64 and is not Hash; key on the geometry type plus the encoded attribute
+        // bytes.
+        let mut key = vec![f.geometry.geometry_type() as u8];
+        encode_attrs(&mut key, f.attrs.iter().map(|(k, v)| (k.as_str(), v)));
+        match first_of.get(&key) {
+            Some(&i) => {
+                out[i].id = merged_id(out[i].id);
+                match (&mut out[i].geometry, f.geometry) {
+                    (TileGeometry::Point(a), TileGeometry::Point(b)) => a.extend(b),
+                    (TileGeometry::Line(a), TileGeometry::Line(b)) => a.extend(b),
+                    (TileGeometry::Polygon(a), TileGeometry::Polygon(b)) => a.extend(b),
+                    _ => {}
+                }
+            }
+            None => {
+                first_of.insert(key, out.len());
+                out.push(f);
+            }
+        }
+    }
+    *features = out;
+}
+
+/// One polygon in tile coordinates (exterior and holes; rings are closed).
+type TilePolygon = Vec<Vec<[i32; 2]>>;
+
+/// Merges nearby polygons (an approximation of Planetiler's `FeatureMerge.mergeNearbyPolygons`).
+///
+/// Polygons with identical attributes within `dist` (extent units) of each other form clusters;
+/// clusters of 2+ are buffered by `dist`, unioned, and shrunk by the same amount (polygons less
+/// than `2 * dist` apart join). Then polygons with exterior area below `min_area` and holes below
+/// `min_hole_area` are dropped (extent units squared). Polygons far from others are unchanged.
+/// Groups by attributes only, ignoring sort_key.
+pub fn merge_nearby_polygons(
+    features: &mut Vec<TileFeature>,
+    min_area: f64,
+    min_hole_area: f64,
+    dist: f64,
+) {
+    merge_multi(features, GeometryType::Polygon);
+    features.retain_mut(|f| {
+        let TileGeometry::Polygon(polys) = &mut f.geometry else {
+            return true;
+        };
+        let polys = std::mem::take(polys);
+        let mut merged: Vec<TilePolygon> = Vec::with_capacity(polys.len());
+        for cluster in clusters_by_proximity(polys, dist) {
+            if cluster.len() > 1 && dist > 0.0 {
+                // Simplification and integer rounding can make edges cross, so re-fill to make them
+                // valid (Planetiler fixes every polygon with snapAndFixPolygon before encoding).
+                let shapes = grow_and_shrink(&cluster, dist);
+                merged.extend(fix_polygons(&shapes).unwrap_or(shapes));
+            } else {
+                merged.extend(cluster);
+            }
+        }
+        let out: Vec<TilePolygon> = merged
+            .into_iter()
+            .filter(|p| (ring_area2(&p[0]).abs() as f64) / 2.0 >= min_area)
+            .map(|mut p| {
+                let mut i = 0;
+                p.retain(|r| {
+                    i += 1;
+                    i == 1 || (ring_area2(r).abs() as f64) / 2.0 >= min_hole_area
+                });
+                p
+            })
+            .collect();
+        f.geometry = TileGeometry::Polygon(out);
+        !f.geometry.is_empty()
+    });
+}
+
+/// Clusters polygons within `dist` of each other (union-find; bboxes prune candidates before
+/// measuring distance).
+fn clusters_by_proximity(polys: Vec<TilePolygon>, dist: f64) -> Vec<Vec<TilePolygon>> {
+    let n = polys.len();
+    if n <= 1 {
+        return vec![polys];
+    }
+    let d = dist.ceil() as i32;
+    let bbox: Vec<[i32; 4]> = polys
+        .iter()
+        .map(|p| {
+            let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+            for q in p.iter().take(1).flatten() {
+                b = [
+                    b[0].min(q[0]),
+                    b[1].min(q[1]),
+                    b[2].max(q[0]),
+                    b[3].max(q[1]),
+                ];
+            }
+            b
+        })
+        .collect();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    // Sweep by min x and compare y only for overlapping x ranges.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| bbox[i][0]);
+    let mut active: Vec<usize> = Vec::new();
+    for &i in &order {
+        let b = bbox[i];
+        active.retain(|&j| bbox[j][2] + d >= b[0]);
+        for &j in &active {
+            let c = bbox[j];
+            if c[1] <= b[3] + d && b[1] <= c[3] + d {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj && polygons_within(&polys[i], &polys[j], dist) {
+                    parent[ri] = rj;
+                }
+            }
+        }
+        active.push(i);
+    }
+    let mut index: HashMap<usize, usize> = HashMap::default();
+    let mut out: Vec<Vec<TilePolygon>> = Vec::new();
+    for (i, p) in polys.into_iter().enumerate() {
+        let r = find(&mut parent, i);
+        let k = *index.entry(r).or_insert_with(|| {
+            out.push(Vec::new());
+            out.len() - 1
+        });
+        out[k].push(p);
+    }
+    out
+}
+
+/// Whether two polygons are within `dist` (also true if they overlap or one contains the other;
+/// JTS `isWithinDistance`).
+fn polygons_within(a: &TilePolygon, b: &TilePolygon, dist: f64) -> bool {
+    let (Some(oa), Some(ob)) = (a.first(), b.first()) else {
+        return false;
+    };
+    // One lies inside the other's exterior.
+    if oa.first().is_some_and(|p| point_in_ring(*p, ob))
+        || ob.first().is_some_and(|p| point_in_ring(*p, oa))
+    {
+        return true;
+    }
+    let d2 = dist * dist;
+    let bb = ring_bbox(ob);
+    let near = |s: [i32; 4], b: [i32; 4]| {
+        let gx = (b[0] - s[2]).max(s[0] - b[2]).max(0) as f64;
+        let gy = (b[1] - s[3]).max(s[1] - b[3]).max(0) as f64;
+        gx * gx + gy * gy <= d2
+    };
+    for ra in a {
+        for sa in ra.windows(2) {
+            let ba = seg_bbox(sa[0], sa[1]);
+            if !near(ba, bb) {
+                continue;
+            }
+            for rb in b {
+                for sb in rb.windows(2) {
+                    if near(ba, seg_bbox(sb[0], sb[1]))
+                        && seg_seg_dist2(sa[0], sa[1], sb[0], sb[1]) <= d2
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ring_bbox(r: &[IPoint]) -> [i32; 4] {
+    r.iter()
+        .fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, q| {
+            [
+                b[0].min(q[0]),
+                b[1].min(q[1]),
+                b[2].max(q[0]),
+                b[3].max(q[1]),
+            ]
+        })
+}
+
+fn seg_bbox(a: IPoint, b: IPoint) -> [i32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+    ]
+}
+
+/// Whether a point is inside a closed ring (boundary points are unspecified).
+fn point_in_ring(p: IPoint, ring: &[IPoint]) -> bool {
+    let (x, y) = (p[0] as f64, p[1] as f64);
+    let mut inside = false;
+    for w in ring.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let t = (y - a[1] as f64) / (b[1] - a[1]) as f64;
+            if x < a[0] as f64 + t * (b[0] - a[0]) as f64 {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Squared distance between two segments.
+fn seg_seg_dist2(a: IPoint, b: IPoint, c: IPoint, d: IPoint) -> f64 {
+    let cross = |o: IPoint, p: IPoint, q: IPoint| {
+        (p[0] - o[0]) as i64 * (q[1] - o[1]) as i64 - (p[1] - o[1]) as i64 * (q[0] - o[0]) as i64
+    };
+    let (d1, d2) = (cross(a, b, c), cross(a, b, d));
+    let (d3, d4) = (cross(c, d, a), cross(c, d, b));
+    if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
+        return 0.0;
+    }
+    let f = |p: IPoint| [p[0] as f64, p[1] as f64];
+    let (a, b, c, d) = (f(a), f(b), f(c), f(d));
+    point_seg_dist2(a, c, d)
+        .min(point_seg_dist2(b, c, d))
+        .min(point_seg_dist2(c, a, b))
+        .min(point_seg_dist2(d, a, b))
+}
+
+fn point_seg_dist2(p: Point, a: Point, b: Point) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p[0] - a[0] - dx * t).powi(2) + (p[1] - a[1] - dy * t).powi(2)
+}
+
+/// Simplification tolerance after [`grow_and_shrink`] (extent units; 0.1 px).
+const SIMPLIFY_AFTER_MERGE: f64 = 0.1 * crate::geom::PX;
+
+/// Integer scale for coordinates while growing and shrinking polygons (1/16 extent unit).
+const OUTLINE_SCALE: f64 = 16.0;
+
+/// Point count from which the union of grown polygons uses i_overlay's Frag intersection solver.
+/// Tuned against the default (Auto) per group size on Tokyo z13 buildings (Frag is ~10% slower for
+/// groups under 64 polygons).
+const FRAG_MIN_POINTS: usize = 600;
+
+/// Minimum interior angle kept as a mitre; i_overlay cuts off sharper corners.
+const MITER_MIN_ANGLE: f64 = std::f64::consts::PI / 8.0;
+
+/// Grows a convex ring without holes (closed) outward by `dist` with mitre corners. Returns `None`
+/// (leave it to i_overlay) if it is not convex, has sharp corners, or has very slight turns. The
+/// returned ring is open with positive area.
+fn grow_convex_ring(ring: &[IPoint], dist: f64) -> Option<Vec<[f64; 2]>> {
+    // Remove consecutive duplicates (and the closing point).
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+    for q in &ring[..ring.len().checked_sub(1)?] {
+        let q = [q[0] as f64, q[1] as f64];
+        if pts.last() != Some(&q) {
+            pts.push(q);
+        }
+    }
+    while pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    let n = pts.len();
+    if n < 3 {
+        return None;
+    }
+    if ring_area2(ring) < 0 {
+        pts.reverse();
+    }
+    // Outward unit normals of edges (to the right of travel for positive area).
+    let normals: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dy);
+            [dy / len, -dx / len]
+        })
+        .collect();
+    // i_overlay does not mitre turns under 5° (it connects the adjacent edge ends directly), so
+    // leave those to it. Sharp corners (interior angle < MITER_MIN_ANGLE) are cut off too, so leave
+    // them as well.
+    let min_turn = 5f64.to_radians() + 1e-3;
+    let max_turn = std::f64::consts::PI - MITER_MIN_ANGLE - 1e-3;
+    let mut total = 0.0;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (a, b) = (normals[(i + n - 1) % n], normals[i]);
+        let cross = a[0] * b[1] - a[1] * b[0];
+        let dot = a[0] * b[0] + a[1] * b[1];
+        let turn = cross.atan2(dot);
+        if !(min_turn..=max_turn).contains(&turn) {
+            return None;
+        }
+        total += turn;
+        let k = dist / (1.0 + dot);
+        out.push([pts[i][0] + (a[0] + b[0]) * k, pts[i][1] + (a[1] + b[1]) * k]);
+    }
+    // Total turning must be 2π (excludes shapes that wind twice, like stars).
+    ((total - 2.0 * std::f64::consts::PI).abs() < 1e-6).then_some(out)
+}
+
+/// Offsets an open ring by `dist` to the left of travel. Exteriors (`outer`) are oriented to
+/// positive area and holes to negative first, so exteriors shrink and holes grow. Computes the same
+/// shape as i_overlay's outline (mitre, sharp corners cut at MITER_MIN_ANGLE) as intersections of
+/// the offset edge lines. Short edges that collapse while offsetting are removed in collapse order,
+/// joining their neighbors. Returns `None` when this method cannot handle the ring (it vanishes,
+/// inverts, ...). Does not check edges crossing each other ([`shrink_shape`] does).
+fn offset_ring(ring: &[[f64; 2]], dist: f64, outer: bool) -> Option<Vec<[f64; 2]>> {
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+    for &q in ring {
+        if pts.last() != Some(&q) {
+            pts.push(q);
+        }
+    }
+    while pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    let n = pts.len();
+    if n < 3 {
+        return None;
+    }
+    let area2: f64 = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    if area2 == 0.0 {
+        return None;
+    }
+    if (area2 < 0.0) == outer {
+        pts.reverse();
+    }
+    // Edge i is pts[i] -> pts[i+1]; u is its direction, nrm the inward unit normal (left of
+    // travel).
+    let mut u = Vec::with_capacity(n);
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy);
+        u.push([dx / len, dy / len]);
+    }
+    let nrm: Vec<[f64; 2]> = u.iter().map(|d| [-d[1], d[0]]).collect();
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
+    // Sharp reflex corners (right turns) turning more than π - MITER_MIN_ANGLE (dot of directions
+    // below -cos).
+    let sharp = -MITER_MIN_ANGLE.cos();
+    let clip = 1.0 / (MITER_MIN_ANGLE / 2.0).tan();
+    // Join between edge i and edge j (the next remaining edge): (end of i, start of j) at offset t.
+    let join = |i: usize, j: usize, t: f64| -> Option<([f64; 2], [f64; 2])> {
+        let adjacent = (i + 1) % n == j;
+        let c = cross(u[i], u[j]);
+        let oi = [pts[i][0] + nrm[i][0] * t, pts[i][1] + nrm[i][1] * t];
+        let oj = [pts[j][0] + nrm[j][0] * t, pts[j][1] + nrm[j][1] * t];
+        if c < 0.0 && !adjacent {
+            return None;
+        }
+        if c < 0.0 && dot(u[i], u[j]) < sharp {
+            // Sharp reflex corner: cut the mitre at clip * t from the corner.
+            let p = pts[j];
+            let a = [p[0] + nrm[i][0] * t, p[1] + nrm[i][1] * t];
+            let b = [p[0] + nrm[j][0] * t, p[1] + nrm[j][1] * t];
+            let e = clip * t;
+            return Some((
+                [a[0] + u[i][0] * e, a[1] + u[i][1] * e],
+                [b[0] - u[j][0] * e, b[1] - u[j][1] * e],
+            ));
+        }
+        if c.abs() < 1e-9 {
+            // Join parallel edges only if they point the same way on the same line (a collapsed
+            // edge between them left a flat wall).
+            let gap = [pts[j][0] - pts[i][0], pts[j][1] - pts[i][1]];
+            if dot(u[i], u[j]) < 0.0 || (!adjacent && cross(gap, u[i]).abs() > 1e-6) {
+                return None;
+            }
+            return Some((oj, oj));
+        }
+        let k = cross([oj[0] - oi[0], oj[1] - oi[1]], u[j]) / c;
+        let q = [oi[0] + u[i][0] * k, oi[1] + u[i][1] * k];
+        Some((q, q))
+    };
+    let mut act: Vec<usize> = (0..n).collect();
+    let (start, end) = loop {
+        let m = act.len();
+        if m < 3 {
+            return None;
+        }
+        let mut start = vec![[0.0; 2]; m];
+        let mut end = vec![[0.0; 2]; m];
+        let mut start0 = vec![[0.0; 2]; m];
+        let mut end0 = vec![[0.0; 2]; m];
+        for k in 0..m {
+            let p = (k + m - 1) % m;
+            let (e, s) = join(act[p], act[k], dist)?;
+            let (e0, s0) = join(act[p], act[k], 0.0)?;
+            (end[p], start[k], end0[p], start0[k]) = (e, s, e0, s0);
+        }
+        // Remove the edge that collapses first among those reversed at the final offset.
+        let mut first: Option<(f64, usize)> = None;
+        for k in 0..m {
+            let d = u[act[k]];
+            let l1 = dot([end[k][0] - start[k][0], end[k][1] - start[k][1]], d);
+            if l1 > 0.0 {
+                continue;
+            }
+            let l0 = dot([end0[k][0] - start0[k][0], end0[k][1] - start0[k][1]], d);
+            let at = if l0 > l1 { l0 / (l0 - l1) } else { 0.0 };
+            if first.is_none_or(|(t, _)| at < t) {
+                first = Some((at, k));
+            }
+        }
+        match first {
+            Some((_, k)) => {
+                act.remove(k);
+            }
+            None => break (start, end),
+        }
+    };
+    let m = act.len();
+    let mut out = Vec::with_capacity(m + 4);
+    for (k, &s) in start.iter().enumerate() {
+        let e = end[(k + m - 1) % m];
+        if e != s {
+            out.push(e);
+        }
+        out.push(s);
+    }
+    let len = out.len();
+    let area: f64 = (0..len).map(|i| cross(out[i], out[(i + 1) % len])).sum();
+    ((area > 0.0) == outer && area != 0.0).then_some(out)
+}
+
+/// Shrinks a union result (exterior and holes, open rings) inward by `dist` (exterior shrinks,
+/// holes grow), ring by ring with [`offset_ring`]. Returns `None` (leave it to i_overlay) when this
+/// cannot handle it (a ring splits, rings cross, a hole leaves the exterior, ...). The returned
+/// exterior has positive area and holes negative.
+fn shrink_shape(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<[f64; 2]>>> {
+    // Brute-force edge crossing checks are too slow for large shapes; leave those to i_overlay.
+    const MAX_POINTS: usize = 200;
+    if shape.iter().map(Vec::len).sum::<usize>() > MAX_POINTS {
+        return None;
+    }
+    let rings: Vec<Vec<[f64; 2]>> = shape
+        .iter()
+        .enumerate()
+        .map(|(i, r)| offset_ring(r, dist, i == 0))
+        .collect::<Option<_>>()?;
+    // Offset edges must not cross (adjacent edges of the same ring share an end and are skipped).
+    let side = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let crosses = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| {
+        if a[0].max(b[0]) < c[0].min(d[0])
+            || c[0].max(d[0]) < a[0].min(b[0])
+            || a[1].max(b[1]) < c[1].min(d[1])
+            || c[1].max(d[1]) < a[1].min(b[1])
+        {
+            return false;
+        }
+        side(a, b, c) * side(a, b, d) <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0
+    };
+    for (ri, r) in rings.iter().enumerate() {
+        let len = r.len();
+        for i in 0..len {
+            let (a, b) = (r[i], r[(i + 1) % len]);
+            for j in i + 2..len {
+                if !(i == 0 && j == len - 1) && crosses(a, b, r[j], r[(j + 1) % len]) {
+                    return None;
+                }
+            }
+            for s in &rings[ri + 1..] {
+                let sl = s.len();
+                if (0..sl).any(|j| crosses(a, b, s[j], s[(j + 1) % sl])) {
+                    return None;
+                }
+            }
+        }
+    }
+    // Rings do not cross, so one point decides containment: holes are inside the exterior and not
+    // inside other holes.
+    for (k, h) in rings.iter().enumerate().skip(1) {
+        if !point_in_ring_f(h[0], &rings[0])
+            || point_in_ring_f(rings[0][0], h)
+            || rings[1..]
+                .iter()
+                .enumerate()
+                .any(|(l, o)| l + 1 != k && point_in_ring_f(h[0], o))
+        {
+            return None;
+        }
+    }
+    // Every part of the shrunk shape must be at least dist from the original boundary (true for
+    // mitre shrinking). Catches shapes that should split at a thin neck but were joined by removing
+    // collapsed edges.
+    let limit = dist * (1.0 - 1e-9) - 1e-9;
+    let limit2 = limit * limit;
+    let segs = |rs: &[Vec<[f64; 2]>]| -> Vec<([f64; 2], [f64; 2], [f64; 4])> {
+        rs.iter()
+            .flat_map(|r| {
+                let n = r.len();
+                (0..n).map(move |i| {
+                    let (a, b) = (r[i], r[(i + 1) % n]);
+                    (
+                        a,
+                        b,
+                        [
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[0].max(b[0]),
+                            a[1].max(b[1]),
+                        ],
+                    )
+                })
+            })
+            .collect()
+    };
+    let (outs, ins) = (segs(&rings), segs(shape));
+    for &(a, b, ob) in &outs {
+        for &(c, d, ib) in &ins {
+            if ob[2] + limit < ib[0]
+                || ib[2] + limit < ob[0]
+                || ob[3] + limit < ib[1]
+                || ib[3] + limit < ob[1]
+            {
+                continue;
+            }
+            if crosses(a, b, c, d)
+                || seg_dist2(a, c, d) < limit2
+                || seg_dist2(b, c, d) < limit2
+                || seg_dist2(c, a, b) < limit2
+                || seg_dist2(d, a, b) < limit2
+            {
+                return None;
+            }
+        }
+    }
+    Some(rings)
+}
+
+/// Squared distance from point p to segment ab.
+fn seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (ex, ey) = (a[0] + t * dx - p[0], a[1] + t * dy - p[1]);
+    ex * ex + ey * ey
+}
+
+/// Whether a point is inside an open ring (even-odd rule).
+fn point_in_ring_f(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    let n = ring.len();
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + n - 1) % n]);
+        if (a[1] > p[1]) != (b[1] > p[1])
+            && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Unions grown rings (exteriors of hole-free polygons; open, positive area, integers in
+/// 1/OUTLINE_SCALE units) without i_overlay. For small groups, i_overlay spends more time setting
+/// up than on the union itself (most z13 building groups are small). Cuts each edge at
+/// intersections and links the parts outside all other rings. Returns `None` (leave it to
+/// i_overlay) for too many points, self-intersecting rings, or edges that still overlap or vertices
+/// on edges after the slight growth. The result is rounded to 1/OUTLINE_SCALE units like
+/// i_overlay; exteriors have positive area, holes negative, and coordinates are divided by
+/// OUTLINE_SCALE.
+fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    const MAX_POINTS: usize = 256;
+    let total: usize = rings.iter().map(Vec::len).sum();
+    // Max coordinate such that orientation tests (products of differences) fit in i64 after scaling
+    // by PERTURB.
+    const MAX_COORD: i32 = 1 << 17;
+    if total > MAX_POINTS
+        || rings.iter().any(|r| r.len() < 3)
+        || rings
+            .iter()
+            .flatten()
+            .any(|q| q.x.abs() > MAX_COORD || q.y.abs() > MAX_COORD)
+    {
+        return None;
+    }
+    // Collinear edges and vertices on edges are common when growing adjacent buildings. Avoid them
+    // by scaling coordinates by PERTURB and growing each ring by a slightly different amount (8-120
+    // in 1/PERTURB units, under 0.002 px). Growing rather than shifting means exactly touching
+    // rings overlap and join.
+    const PERTURB: i64 = 4096;
+    let mut pts: Vec<Vec<[i64; 2]>> = Vec::with_capacity(rings.len());
+    for (k, r) in rings.iter().enumerate() {
+        let eps = (8 + (k * 37) % 449 / 4) as f64;
+        let n = r.len();
+        let unit = |a: IntPoint, b: IntPoint| {
+            let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+            let len = dx.hypot(dy);
+            // Outward direction for a positive-area ring (right of travel).
+            [dy / len, -dx / len]
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (a, b) = (unit(r[(i + n - 1) % n], r[i]), unit(r[i], r[(i + 1) % n]));
+            let dot = a[0] * b[0] + a[1] * b[1];
+            // Leave reversing corners to i_overlay (including NaN from zero-length edges).
+            if (1.0 + dot).partial_cmp(&0.05) != Some(std::cmp::Ordering::Greater) {
+                return None;
+            }
+            let k = eps / (1.0 + dot);
+            out.push([
+                r[i].x as i64 * PERTURB + ((a[0] + b[0]) * k).round() as i64,
+                r[i].y as i64 * PERTURB + ((a[1] + b[1]) * k).round() as i64,
+            ]);
+        }
+        pts.push(out);
+    }
+    let orient = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let mut bbox = Vec::with_capacity(pts.len());
+    for r in &pts {
+        let n = r.len();
+        let area2: i128 = (0..n)
+            .map(|i| orient(r[0], r[i], r[(i + 1) % n]) as i128)
+            .sum();
+        if area2 <= 0 {
+            return None;
+        }
+        let mut b = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+        for q in r {
+            b = [
+                b[0].min(q[0]),
+                b[1].min(q[1]),
+                b[2].max(q[0]),
+                b[3].max(q[1]),
+            ];
+        }
+        bbox.push(b);
+    }
+    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
+    // Vertices: the original points (point i of ring r is offs[r] + i) followed by intersections.
+    // Edge offs[r] + i runs from point i to the next.
+    let mut offs = Vec::with_capacity(pts.len());
+    let mut verts: Vec<[f64; 2]> = Vec::with_capacity(total * 2);
+    for r in &pts {
+        offs.push(verts.len());
+        verts.extend(r.iter().map(|q| [q[0] as f64, q[1] as f64]));
+    }
+    // Intersections: (edge, position along it, vertex, +1 if passing it enters another ring, -1 if
+    // it leaves).
+    let mut splits: Vec<(usize, f64, usize, i32)> = Vec::new();
+    for (r1, p1) in pts.iter().enumerate() {
+        let n1 = p1.len();
+        for (r2, p2) in pts.iter().enumerate().skip(r1) {
+            if r1 != r2 && apart(bbox[r1], bbox[r2]) {
+                continue;
+            }
+            let n2 = p2.len();
+            for i in 0..n1 {
+                let (a, b) = (p1[i], p1[(i + 1) % n1]);
+                let eb = [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[0].max(b[0]),
+                    a[1].max(b[1]),
+                ];
+                if r1 != r2 && apart(eb, bbox[r2]) {
+                    continue;
+                }
+                for j in if r1 == r2 { i + 1 } else { 0 }..n2 {
+                    let (c, d) = (p2[j], p2[(j + 1) % n2]);
+                    let fb = [
+                        c[0].min(d[0]),
+                        c[1].min(d[1]),
+                        c[0].max(d[0]),
+                        c[1].max(d[1]),
+                    ];
+                    if apart(eb, fb) {
+                        continue;
+                    }
+                    let (o1, o2) = (orient(a, b, c), orient(a, b, d));
+                    if r1 == r2 && (j == i + 1 || (i == 0 && j == n1 - 1)) {
+                        // Adjacent edges share one point; leave reversing or collinear
+                        // continuations to i_overlay.
+                        if (if j == i + 1 { o2 } else { o1 }) == 0 {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let (o3, o4) = (orient(c, d, a), orient(c, d, b));
+                    if o1 == 0 || o2 == 0 || o3 == 0 || o4 == 0 {
+                        return None;
+                    }
+                    if (o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0) {
+                        continue;
+                    }
+                    if r1 == r2 {
+                        return None;
+                    }
+                    let t = o3 as f64 / (o3 - o4) as f64;
+                    let u = o1 as f64 / (o1 - o2) as f64;
+                    let v = verts.len();
+                    verts.push([
+                        a[0] as f64 + t * (b[0] - a[0]) as f64,
+                        a[1] as f64 + t * (b[1] - a[1]) as f64,
+                    ]);
+                    // Rings have positive area, so crossing to the left of the other edge enters
+                    // the other ring.
+                    splits.push((offs[r1] + i, t, v, if o4 > 0 { 1 } else { -1 }));
+                    splits.push((offs[r2] + j, u, v, if o2 > 0 { 1 } else { -1 }));
+                }
+            }
+        }
+    }
+    splits.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
+    // How many other rings contain a point (integer test; vertices never lie on other rings'
+    // boundaries).
+    let depth = |r: usize, m: [i64; 2]| {
+        pts.iter()
+            .enumerate()
+            .filter(|&(s, q)| {
+                let b = bbox[s];
+                if s == r || m[0] < b[0] || m[0] > b[2] || m[1] < b[1] || m[1] > b[3] {
+                    return false;
+                }
+                let mut inside = false;
+                let n = q.len();
+                for i in 0..n {
+                    let (a, c) = (q[i], q[(i + n - 1) % n]);
+                    if (a[1] > m[1]) != (c[1] > m[1]) {
+                        // Whether m is left of edge c->a (when a.y > c.y).
+                        let o = orient(c, a, m);
+                        if (o > 0) == (a[1] > c[1]) {
+                            inside = !inside;
+                        }
+                    }
+                }
+                inside
+            })
+            .count() as i32
+    };
+    // Cut edges at intersections, keep only parts outside all other rings, and link start to end.
+    // The containment depth is computed at each ring's first point and updated at each
+    // intersection.
+    let mut next = vec![usize::MAX; verts.len()];
+    let mut kept = 0;
+    let mut k = 0;
+    for (r, p) in pts.iter().enumerate() {
+        let n = p.len();
+        let mut d = depth(r, p[0]);
+        for i in 0..n {
+            let e = offs[r] + i;
+            let mut u = e;
+            loop {
+                let (v, delta) = match splits.get(k) {
+                    Some(&(se, _, v, delta)) if se == e => {
+                        k += 1;
+                        (v, delta)
+                    }
+                    _ => (offs[r] + (i + 1) % n, 0),
+                };
+                if d == 0 {
+                    if next[u] != usize::MAX {
+                        return None;
+                    }
+                    next[u] = v;
+                    kept += 1;
+                }
+                d += delta;
+                u = v;
+                if delta == 0 {
+                    break;
+                }
+            }
+        }
+        if d != depth(r, p[0]) {
+            return None;
+        }
+    }
+    // b lies between a and c, and a -> b -> c is straight.
+    let straight = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
+        orient(a, b, c) == 0 && (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) > 0
+    };
+    let mut used = vec![false; verts.len()];
+    let mut outers: Vec<(f64, Vec<[f64; 2]>)> = Vec::new();
+    let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut walked = 0;
+    for start in 0..verts.len() {
+        if next[start] == usize::MAX || used[start] {
+            continue;
+        }
+        // Round to integers in 1/OUTLINE_SCALE units like i_overlay, removing duplicate and
+        // collinear points (this removes the tiny edges from the growth perturbation; without
+        // rounding i_overlay's outline can return odd shapes).
+        let mut ring: Vec<[i64; 2]> = Vec::new();
+        let mut v = start;
+        let mut len = 0;
+        while !used[v] {
+            used[v] = true;
+            len += 1;
+            let q = [
+                (verts[v][0] / PERTURB as f64).round() as i64,
+                (verts[v][1] / PERTURB as f64).round() as i64,
+            ];
+            ring.push(q);
+            // Remove points equal to the previous one or continuing straight. Keep reversals (thin
+            // slits whose width rounded to 0): slits are boundary too and open up when shrinking
+            // (as in JTS and i_overlay).
+            while ring.len() >= 2 && ring[ring.len() - 1] == ring[ring.len() - 2] {
+                ring.pop();
+            }
+            while ring.len() >= 3 {
+                let m = ring.len();
+                if !straight(ring[m - 3], ring[m - 2], ring[m - 1]) {
+                    break;
+                }
+                ring.remove(m - 2);
+            }
+            v = next[v];
+            if v == usize::MAX {
+                return None;
+            }
+        }
+        if v != start {
+            return None;
+        }
+        walked += len;
+        // Clean up around the start point the same way.
+        loop {
+            let m = ring.len();
+            if m < 3 {
+                break;
+            }
+            if ring[m - 1] == ring[0] || straight(ring[m - 2], ring[m - 1], ring[0]) {
+                ring.pop();
+            } else if straight(ring[m - 1], ring[0], ring[1]) {
+                ring.remove(0);
+            } else {
+                break;
+            }
+        }
+        if ring.len() < 3 {
+            continue;
+        }
+        let n = ring.len();
+        let area2: i128 = (0..n)
+            .map(|i| orient(ring[0], ring[i], ring[(i + 1) % n]) as i128)
+            .sum();
+        if area2 == 0 {
+            continue;
+        }
+        let area = area2 as f64;
+        let ring: Vec<[f64; 2]> = ring
+            .iter()
+            .map(|q| [q[0] as f64 / OUTLINE_SCALE, q[1] as f64 / OUTLINE_SCALE])
+            .collect();
+        if area > 0.0 {
+            outers.push((area, ring));
+        } else {
+            holes.push(ring);
+        }
+    }
+    if walked != kept {
+        return None;
+    }
+    // Each hole goes into the smallest exterior containing it.
+    let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(outers.len());
+    let mut order: Vec<usize> = (0..outers.len()).collect();
+    order.sort_by(|&a, &b| outers[a].0.total_cmp(&outers[b].0));
+    let mut slot = vec![0; outers.len()];
+    for (k, (_, ring)) in outers.iter().enumerate() {
+        slot[k] = shapes.len();
+        shapes.push(vec![ring.clone()]);
+    }
+    for h in holes {
+        let k = *order
+            .iter()
+            .find(|&&k| point_in_ring_f(h[0], &outers[k].1))?;
+        shapes[slot[k]].push(h);
+    }
+    Some(shapes)
+}
+
+fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
+    use i_overlay::core::fill_rule::FillRule;
+    use i_overlay::core::overlay::Overlay;
+    use i_overlay::core::solver::Solver;
+    use i_overlay::mesh::float::outline::offset::OutlineOffset;
+    use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+
+    // Keep mitre corners (Planetiler's JTS buffer is mitre too). Bevel is about 20% faster but
+    // trims building corners, adds vertices, and fills reflex corners between buildings, adding ~3%
+    // area.
+    let join = LineJoin::Miter(MITER_MIN_ANGLE);
+    // Fix the integer scale at 1/16 unit (by default i_overlay picks the largest i32 scale for the
+    // bbox). Output is rounded to integer extent units, so this is precise enough and ~15% faster
+    // due to fewer tiny intersections (z13 building merging is 90% of tile assembly CPU in a Japan
+    // OMT build).
+    let outline = |shapes: &Vec<Vec<Vec<[f64; 2]>>>, d: f64| {
+        let style = OutlineStyle::new(d).line_join(join.clone());
+        shapes
+            .outline_fixed_scale(&style, OUTLINE_SCALE)
+            .unwrap_or_else(|_| shapes.outline(&style))
+    };
+    // Grow: convex hole-free polygons (most buildings) just need their corners pushed out, so
+    // compute them here. i_overlay's outline resolves overlaps per contour and is slow for many
+    // small polygons.
+    let mut grown: Vec<Vec<IntPoint>> = Vec::new();
+    let mut rest: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let to_int = |q: [f64; 2]| {
+        IntPoint::new(
+            (q[0] * OUTLINE_SCALE).round() as i32,
+            (q[1] * OUTLINE_SCALE).round() as i32,
+        )
+    };
+    for p in polys {
+        if let [ring] = p.as_slice()
+            && let Some(g) = grow_convex_ring(ring, dist)
+        {
+            grown.push(g.into_iter().map(to_int).collect());
+            continue;
+        }
+        // i_overlay contours are open (first point not repeated). Pass exteriors positive and holes
+        // negative: tile polygons may be inconsistently oriented, and a reversed exterior would be
+        // treated as a hole and vanish.
+        rest.push(
+            p.iter()
+                .enumerate()
+                .filter(|(_, r)| r.len() >= 4)
+                .map(|(i, r)| {
+                    let pts = r[..r.len() - 1].iter().map(|q| [q[0] as f64, q[1] as f64]);
+                    if (ring_area2(r) > 0) == (i == 0) {
+                        pts.collect()
+                    } else {
+                        pts.rev().collect()
+                    }
+                })
+                .collect(),
+        );
+    }
+    if !rest.is_empty() {
+        grown.extend(
+            outline(&rest, dist)
+                .into_iter()
+                .flatten()
+                .map(|c| c.into_iter().map(to_int).collect()),
+        );
+    }
+    // Union the grown polygons. Groups with few points (99% of Hokkaido z13 buildings) use
+    // union_rings. For the rest, i_overlay's Frag solver is faster for groups with many points
+    // (dense blocks; ~10% less CPU on Tokyo z13 buildings, same output), the default for smaller
+    // ones.
+    let points: usize = grown.iter().map(Vec::len).sum();
+    let solver = if points >= FRAG_MIN_POINTS {
+        Solver::FRAG
+    } else {
+        Solver::AUTO
+    };
+    let grown: Vec<Vec<Vec<[f64; 2]>>> = match union_rings(&grown) {
+        Some(u) => u,
+        None => Overlay::new_custom(grown.len(), Default::default(), solver)
+            .simplify_source(&grown, FillRule::Positive)
+            .into_iter()
+            .map(|shape| {
+                shape
+                    .into_iter()
+                    .map(|c| {
+                        c.into_iter()
+                            .map(|q| [q.x as f64 / OUTLINE_SCALE, q.y as f64 / OUTLINE_SCALE])
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    // Shrink: per union result, intersect the offset edge lines (i_overlay's outline resolves
+    // overlaps per shape and is slow; this handles 70% of Hokkaido z13 buildings). Only shapes this
+    // cannot handle go to i_overlay.
+    let mut shrunk: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(grown.len());
+    let mut rest: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    for shape in grown {
+        match shrink_shape(&shape, dist) {
+            Some(s) => shrunk.push(s),
+            None => rest.push(shape),
+        }
+    }
+    if !rest.is_empty() {
+        shrunk.extend(outline(&rest, -dist));
+    }
+
+    shrunk
+        .into_iter()
+        .map(|shape| {
+            shape
+                .into_iter()
+                .filter(|c| c.len() >= 3)
+                .filter_map(|mut c| {
+                    // Growing and shrinking adds tiny vertices at corners; simplify at 0.1 px.
+                    c.push(c[0]);
+                    let c = simplify(&c, SIMPLIFY_AFTER_MERGE);
+                    (c.len() >= 4).then(|| {
+                        c.iter()
+                            .map(|q| [q[0].round() as i32, q[1].round() as i32])
+                            .collect::<Vec<[i32; 2]>>()
+                    })
+                })
+                .collect::<TilePolygon>()
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+// Label line merging (ported from planetiler-openmaptiles' transportation_name; BSD-3-Clause).
+
+/// Joins lines with identical attributes with [`crate::loopmerge::loop_line_merge`] (Planetiler's
+/// `FeatureMerge.mergeLineStrings`: collapses small loops such as dual carriageways, drops stubs,
+/// and joins straight continuations at junctions), drops lines shorter than `min_length(attrs)`,
+/// and removes detail beyond `buffer` outside the tile.
+///
+/// Groups by attributes only, ignoring sort_key. The result is placed at the group's first
+/// feature, keeping its sort_key, with [`merged_id`] when 2+ were merged. Length, tolerance and
+/// buffer are in extent units.
+pub fn merge_lines_loop(
+    features: &mut Vec<TileFeature>,
+    min_length: impl Fn(&[(String, Value)]) -> f64,
+    tolerance: f64,
+    buffer: f64,
+) {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_key: HashMap<Vec<u8>, usize> = HashMap::default();
+    let mut group_of = vec![usize::MAX; features.len()];
+    for (i, f) in features.iter().enumerate() {
+        if !matches!(f.geometry, TileGeometry::Line(_)) {
+            continue;
+        }
+        let mut key = Vec::new();
+        encode_attrs(&mut key, f.attrs.iter().map(|(k, v)| (k.as_str(), v)));
+        let g = *by_key.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+        group_of[i] = g;
+    }
+    if groups.is_empty() {
+        return;
+    }
+    let mut slots: Vec<Option<TileFeature>> =
+        std::mem::take(features).into_iter().map(Some).collect();
+    let mut merged: Vec<Option<TileFeature>> = groups
+        .iter()
+        .map(|members| {
+            let first = slots[members[0]].as_ref().unwrap();
+            let limit = min_length(&first.attrs);
+            // A single line with nothing to clip, drop or simplify is kept as is (same shortcut as
+            // the Java code).
+            if members.len() == 1 && buffer <= 0.0 && limit <= 0.0 && tolerance < 0.0 {
+                return slots[members[0]].take();
+            }
+            let (id, sort_key, attrs) = (
+                group_id(first.id, members.len()),
+                first.sort_key,
+                first.attrs.clone(),
+            );
+            let mut lines: Vec<Vec<IPoint>> = Vec::new();
+            for &i in members {
+                if let Some(TileFeature {
+                    geometry: TileGeometry::Line(ls),
+                    ..
+                }) = slots[i].as_mut()
+                {
+                    lines.append(ls);
+                }
+            }
+            let merged = crate::loopmerge::loop_line_merge(
+                lines,
+                &crate::loopmerge::LoopMerge {
+                    min_length: limit,
+                    loop_min_length: limit,
+                    // 0.5 px
+                    stub_min_length: limit.min(0.5 * crate::geom::PX),
+                    tolerance,
+                    merge_strokes: true,
+                },
+            );
+            let mut out = Vec::new();
+            for l in merged {
+                if buffer.is_finite() && buffer >= 0.0 {
+                    out.extend(remove_detail_outside_tile(&l, buffer));
+                } else {
+                    out.push(l);
+                }
+            }
+            (!out.is_empty()).then_some(TileFeature {
+                id,
+                sort_key,
+                attrs,
+                geometry: TileGeometry::Line(out),
+            })
+        })
+        .collect();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        let g = group_of[i];
+        if g == usize::MAX {
+            features.extend(slot.take());
+        } else if groups[g][0] == i {
+            features.extend(merged[g].take());
+        }
+    }
+}
+
+/// Merging for label lines. Joins lines with identical attributes (not at junctions of 3+), drops
+/// lines shorter than `min_length(attrs)`, simplifies, and removes detail beyond `buffer` outside
+/// the tile (Planetiler's FeatureMerge.mergeLineStrings).
+///
+/// Unlike core's `merge_lines`, joins across different sort_keys and also drops short lines
+/// connected to others (so names are not placed on lines too short to fit them). Length is
+/// measured on lines clipped with a wide buffer (at z6-11 as wide as MIN_LENGTH); only the part
+/// within a narrow buffer (8 px) is output. Length, tolerance and buffer are in extent units.
+pub fn merge_label_lines(
+    features: &mut Vec<TileFeature>,
+    min_length: impl Fn(&[(String, Value)]) -> f64,
+    tolerance: f64,
+    buffer: f64,
+    snap: i32,
+) {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_key: HashMap<Vec<u8>, usize> = HashMap::default();
+    let mut group_of = vec![usize::MAX; features.len()];
+    for (i, f) in features.iter().enumerate() {
+        if !matches!(f.geometry, TileGeometry::Line(_)) {
+            continue;
+        }
+        let mut key = Vec::new();
+        encode_attrs(&mut key, f.attrs.iter().map(|(k, v)| (k.as_str(), v)));
+        let g = *by_key.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+        group_of[i] = g;
+    }
+    if groups.is_empty() {
+        return;
+    }
+    let mut slots: Vec<Option<TileFeature>> =
+        std::mem::take(features).into_iter().map(Some).collect();
+    let mut merged: Vec<Option<TileFeature>> = groups
+        .iter()
+        .map(|members| {
+            let mut lines: Vec<Vec<IPoint>> = Vec::new();
+            for &i in members {
+                if let Some(TileFeature {
+                    geometry: TileGeometry::Line(ls),
+                    ..
+                }) = slots[i].as_mut()
+                {
+                    lines.append(ls);
+                }
+            }
+            let first = slots[members[0]].as_ref().unwrap();
+            let limit = min_length(&first.attrs);
+            let mut out = Vec::new();
+            for l in join_lines_collapsed(lines, snap) {
+                if line_length_hypot(&l) < limit {
+                    continue;
+                }
+                let l = if l.len() > 2 && tolerance > 0.0 {
+                    let pts: Vec<Point> = l.iter().map(|p| [p[0] as f64, p[1] as f64]).collect();
+                    simplify(&pts, tolerance)
+                        .iter()
+                        .map(|p| [p[0] as i32, p[1] as i32])
+                        .collect()
+                } else {
+                    l
+                };
+                out.extend(remove_detail_outside_tile(&l, buffer));
+            }
+            (!out.is_empty()).then(|| TileFeature {
+                id: group_id(first.id, members.len()),
+                sort_key: first.sort_key,
+                attrs: first.attrs.clone(),
+                geometry: TileGeometry::Line(out),
+            })
+        })
+        .collect();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        let g = group_of[i];
+        if g == usize::MAX {
+            features.extend(slot.take());
+        } else if groups[g][0] == i {
+            features.extend(merged[g].take());
+        }
+    }
+}
+
+/// Joins lines where 2 endpoints meet, never at junctions of 3+ (JTS LineMerger).
+///
+/// Planetiler keeps fine coordinates during post-processing, but here they are rounded to integer
+/// extent units, so at low zooms the endpoints of both directions of a road (e.g. around bridges)
+/// land on the same or adjacent points and look like junctions. To undo this:
+/// - where 4 ends meet and split into 2 straight pairs, each pair is joined
+/// - ends not joined at a single point are grouped with ends at nearby points within `snap`
+///   (Chebyshev distance) and joined by the same rules (2 ends join, 4 ends split into 2 pairs)
+pub fn join_lines_collapsed(lines: Vec<Vec<IPoint>>, snap: i32) -> Vec<Vec<IPoint>> {
+    let lines: Vec<Vec<IPoint>> = lines.into_iter().filter(|l| l.len() >= 2).collect();
+    let n_ends = lines.len() * 2;
+    // End: line index × 2 + (0: start, 1: end).
+    let point_of = |e: usize| {
+        let l = &lines[e / 2];
+        if e.is_multiple_of(2) {
+            l[0]
+        } else {
+            l[l.len() - 1]
+        }
+    };
+    // Unit direction from an end into its line, using a point at least 4 away to reduce rounding
+    // effects.
+    let dir_of = |e: usize| {
+        let l = &lines[e / 2];
+        let p = point_of(e);
+        let mut it: Box<dyn Iterator<Item = &IPoint>> = if e.is_multiple_of(2) {
+            Box::new(l.iter().skip(1))
+        } else {
+            Box::new(l.iter().rev().skip(1))
+        };
+        let mut q = p;
+        for &r in &mut it {
+            q = r;
+            if ((q[0] - p[0]) as f64).hypot((q[1] - p[1]) as f64) >= 4.0 {
+                break;
+            }
+        }
+        let (dx, dy) = ((q[0] - p[0]) as f64, (q[1] - p[1]) as f64);
+        let len = dx.hypot(dy);
+        if len > 0.0 {
+            [dx / len, dy / len]
+        } else {
+            [0.0, 0.0]
+        }
+    };
+    // End -> partner end it joins.
+    let mut partner = vec![usize::MAX; n_ends];
+    // Join a group of 2 ends, or split 4 ends into 2 straight pairs.
+    let pair_up = |ends: &[usize], partner: &mut Vec<usize>| match *ends {
+        [a, b] => {
+            partner[a] = b;
+            partner[b] = a;
+        }
+        [a, b, c, d] => {
+            // Smaller when the directions are opposite (continuing straight).
+            let straight = |x: usize, y: usize| {
+                let (u, v) = (dir_of(x), dir_of(y));
+                u[0] * v[0] + u[1] * v[1]
+            };
+            let best = [[(a, b), (c, d)], [(a, c), (b, d)], [(a, d), (b, c)]]
+                .into_iter()
+                .map(|pairs| {
+                    let worst = pairs
+                        .iter()
+                        .map(|&(x, y)| straight(x, y))
+                        .fold(f64::MIN, f64::max);
+                    (worst, pairs)
+                })
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            // If any pair turns by more than 45°, treat it as a normal junction and do not join.
+            if let Some((worst, pairs)) = best
+                && worst < -std::f64::consts::FRAC_1_SQRT_2
+            {
+                for (x, y) in pairs {
+                    if x / 2 != y / 2 {
+                        partner[x] = y;
+                        partner[y] = x;
+                    }
+                }
+            }
+        }
+        _ => {}
+    };
+    // First, ends meeting at the same point.
+    let mut at: HashMap<IPoint, Vec<usize>> = HashMap::default();
+    for e in 0..n_ends {
+        at.entry(point_of(e)).or_default().push(e);
+    }
+    for ends in at.values() {
+        pair_up(ends, &mut partner);
+    }
+    // Then group remaining ends with ends at nearby points within `snap` (split apart by rounding).
+    if snap > 0 {
+        let mut left: HashMap<IPoint, Vec<usize>> = HashMap::default();
+        for e in (0..n_ends).filter(|&e| partner[e] == usize::MAX) {
+            left.entry(point_of(e)).or_default().push(e);
+        }
+        let mut seen: HashSet<IPoint> = HashSet::default();
+        let mut keys: Vec<IPoint> = left.keys().copied().collect();
+        keys.sort();
+        for p in keys {
+            if !seen.insert(p) {
+                continue;
+            }
+            // Collect the group by walking neighbors from p.
+            let mut group = vec![p];
+            let mut i = 0;
+            while i < group.len() {
+                let q = group[i];
+                for dx in -snap..=snap {
+                    for dy in -snap..=snap {
+                        let r = [q[0] + dx, q[1] + dy];
+                        if left.contains_key(&r) && seen.insert(r) {
+                            group.push(r);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if group.len() > 1 {
+                let ends: Vec<usize> = group.iter().flat_map(|q| left[q].iter().copied()).collect();
+                pair_up(&ends, &mut partner);
+            }
+        }
+    }
+    let mut used = vec![false; lines.len()];
+    let mut out = Vec::new();
+    // Follow lines from end `start`.
+    let walk = |start: usize, used: &mut Vec<bool>| -> Vec<IPoint> {
+        let mut chain: Vec<IPoint> = Vec::new();
+        let mut e = start;
+        loop {
+            let i = e / 2;
+            if used[i] {
+                break;
+            }
+            used[i] = true;
+            let l = &lines[i];
+            // When joined at the same point, drop the duplicate point.
+            let skip = usize::from(chain.last() == Some(&point_of(e)));
+            if e.is_multiple_of(2) {
+                chain.extend_from_slice(&l[skip..]);
+            } else {
+                chain.extend(l.iter().rev().skip(skip));
+            }
+            // Continue to the partner of the opposite end.
+            match partner[e ^ 1] {
+                usize::MAX => break,
+                next => e = next,
+            }
+        }
+        chain
+    };
+    // Start from dead ends; remaining loops start anywhere.
+    for e in 0..n_ends {
+        if partner[e] == usize::MAX && !used[e / 2] {
+            out.push(walk(e, &mut used));
+        }
+    }
+    for i in 0..lines.len() {
+        if !used[i] {
+            out.push(walk(i * 2, &mut used));
+        }
+    }
+    out
+}
+
+/// Removes segments that do not touch the tile frame extended by `buffer`
+/// (FeatureMerge.removeDetailOutsideTile). The first segment after leaving the frame is kept.
+pub fn remove_detail_outside_tile(l: &[IPoint], buffer: f64) -> Vec<Vec<IPoint>> {
+    let (lo, hi) = (-buffer, EXTENT as f64 + buffer);
+    let inside = |a: IPoint, b: IPoint| {
+        let (x0, x1) = (a[0].min(b[0]) as f64, a[0].max(b[0]) as f64);
+        let (y0, y1) = (a[1].min(b[1]) as f64, a[1].max(b[1]) as f64);
+        x1 >= lo && x0 <= hi && y1 >= lo && y0 <= hi
+    };
+    let mut out = Vec::new();
+    let mut cur: Vec<IPoint> = Vec::new();
+    let mut was_in = false;
+    for w in l.windows(2) {
+        let now_in = inside(w[0], w[1]);
+        if now_in || was_in {
+            cur.push(w[0]);
+        } else if !cur.is_empty() {
+            // Two consecutive outside segments end the current part.
+            let done = std::mem::take(&mut cur);
+            if done.len() >= 2 {
+                out.push(done);
+            }
+        }
+        was_in = now_in;
+    }
+    if was_in && let Some(&last) = l.last() {
+        cur.push(last);
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+fn line_length_hypot(l: &[IPoint]) -> f64 {
+    l.windows(2)
+        .map(|w| ((w[1][0] - w[0][0]) as f64).hypot((w[1][1] - w[0][1]) as f64))
+        .sum()
+}
+
+/// Neighbors of a point (up to 2 are remembered; a 3rd makes it a node).
+#[derive(Default)]
+struct Neighbors {
+    a: Option<IPoint>,
+    b: Option<IPoint>,
+    many: bool,
+}
+
+impl Neighbors {
+    fn add(&mut self, q: IPoint) {
+        if self.a == Some(q) || self.b == Some(q) {
+            return;
+        }
+        if self.a.is_none() {
+            self.a = Some(q);
+        } else if self.b.is_none() {
+            self.b = Some(q);
+        } else {
+            self.many = true;
+        }
+    }
+
+    fn is_node(&self) -> bool {
+        self.many || self.b.is_none()
+    }
+}
+
+/// Ring points without the closing point and consecutive duplicates.
+fn open_ring(ring: &[IPoint]) -> Vec<IPoint> {
+    let mut pts = ring.to_vec();
+    pts.dedup();
+    while pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    pts
+}
+
+/// Simplifies a node-to-node chain, oriented from the smaller end point (for closed chains, the
+/// smaller of the 2nd and second-to-last points), so the same chain held in reverse by an adjacent
+/// polygon keeps the same points. With `ring`, keeps at least 2 interior points.
+fn simplify_chain(chain: &[IPoint], tolerance: f64, ring: bool, visvalingam: bool) -> Vec<IPoint> {
+    let n = chain.len();
+    let forward = match chain[0].cmp(&chain[n - 1]) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => n < 3 || chain[1] <= chain[n - 2],
+    };
+    let mut p: Vec<Point> = chain.iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
+    if !forward {
+        p.reverse();
+    }
+    let mut s = if visvalingam {
+        crate::geom::simplify_visvalingam(&p, tolerance, if ring { 4 } else { 2 })
+    } else if ring {
+        crate::geom::simplify_ring(&p, tolerance)
+    } else {
+        simplify(&p, tolerance)
+    };
+    if !forward {
+        s.reverse();
+    }
+    s.iter().map(|q| [q[0] as i32, q[1] as i32]).collect()
+}
+
+/// Simplifies one ring chain by chain between nodes; `None` if it collapses.
+fn simplify_shared_ring(
+    ring: &[IPoint],
+    nbrs: &HashMap<IPoint, Neighbors>,
+    tolerance: f64,
+    visvalingam: bool,
+) -> Option<Vec<IPoint>> {
+    let mut pts = open_ring(ring);
+    if pts.len() < 3 {
+        return None;
+    }
+    let is_node = |p: &IPoint| nbrs.get(p).is_none_or(Neighbors::is_node);
+    let nodes = pts.iter().filter(|p| is_node(p)).count();
+    // A ring without nodes (no shared border, or the whole ring is shared) starts at its smallest
+    // point.
+    let start = pts
+        .iter()
+        .position(is_node)
+        .unwrap_or_else(|| (0..pts.len()).min_by_key(|&i| pts[i]).unwrap());
+    pts.rotate_left(start);
+    pts.push(pts[0]);
+    let mut out = vec![pts[0]];
+    let mut a = 0;
+    for b in 1..pts.len() {
+        if b == pts.len() - 1 || is_node(&pts[b]) {
+            let s = simplify_chain(&pts[a..=b], tolerance, nodes <= 1, visvalingam);
+            out.extend_from_slice(&s[1..]);
+            a = b;
+        }
+    }
+    (out.len() >= 4 && ring_area2(&out) != 0).then_some(out)
+}
+
+/// Simplifies polygons keeping borders between adjacent polygons aligned (tippecanoe's
+/// `--detect-shared-borders`).
+///
+/// Ring points whose neighbor count is not 2 (where 3+ polygons meet, or ends of shared borders)
+/// are kept as nodes, and each node-to-node chain is simplified with Douglas-Peucker. A border
+/// shared by 2 polygons is the same chain of points, so simplifying it in a canonical direction
+/// keeps the same points and leaves no gaps or overlaps. More points remain than with per-polygon
+/// simplification (nodes are always kept). Twisted results are fixed and collapsed ones removed.
+/// `tolerance` is in extent units. With `visvalingam`, chains use Visvalingam-Whyatt.
+pub fn simplify_shared_borders(features: &mut Vec<TileFeature>, tolerance: f64, visvalingam: bool) {
+    if tolerance <= 0.0 {
+        return;
+    }
+    let mut nbrs: HashMap<IPoint, Neighbors> = HashMap::default();
+    for f in features.iter() {
+        let TileGeometry::Polygon(polys) = &f.geometry else {
+            continue;
+        };
+        for ring in polys.iter().flatten() {
+            let pts = open_ring(ring);
+            if pts.len() < 3 {
+                continue;
+            }
+            for (i, p) in pts.iter().enumerate() {
+                let e = nbrs.entry(*p).or_default();
+                e.add(pts[(i + pts.len() - 1) % pts.len()]);
+                e.add(pts[(i + 1) % pts.len()]);
+            }
+        }
+    }
+    for f in features.iter_mut() {
+        let TileGeometry::Polygon(polys) = &f.geometry else {
+            continue;
+        };
+        let mut out: Vec<Vec<Vec<IPoint>>> = Vec::with_capacity(polys.len());
+        for poly in polys {
+            let mut rings = Vec::with_capacity(poly.len());
+            for (i, ring) in poly.iter().enumerate() {
+                match simplify_shared_ring(ring, &nbrs, tolerance, visvalingam) {
+                    Some(r) => rings.push(r),
+                    None if i == 0 => break,
+                    None => {}
+                }
+            }
+            if !rings.is_empty() {
+                out.push(rings);
+            }
+        }
+        if let Some(fixed) = fix_polygons(&out) {
+            out = fixed;
+        }
+        f.geometry = TileGeometry::Polygon(out);
+    }
+    features.retain(|f| !f.geometry.is_empty());
+}
+
+/// Simplifies lines keeping points shared with other lines (or other parts of the same line)
+/// (tippecanoe's `--no-simplification-of-shared-nodes`).
+///
+/// Points occurring 2+ times and line endpoints are kept as nodes, and each node-to-node chain is
+/// simplified. Junction points survive, and shared sections are simplified in a canonical direction
+/// so overlapping lines keep the same points. `tolerance` is in extent units.
+pub fn simplify_shared_nodes(features: &mut Vec<TileFeature>, tolerance: f64, visvalingam: bool) {
+    if tolerance <= 0.0 {
+        return;
+    }
+    let mut count: HashMap<IPoint, u32> = HashMap::default();
+    for f in features.iter() {
+        if let TileGeometry::Line(lines) = &f.geometry {
+            for p in lines.iter().flatten() {
+                *count.entry(*p).or_default() += 1;
+            }
+        }
+    }
+    for f in features.iter_mut() {
+        let TileGeometry::Line(lines) = &mut f.geometry else {
+            continue;
+        };
+        for l in lines.iter_mut() {
+            if l.len() <= 2 {
+                continue;
+            }
+            let mut out = vec![l[0]];
+            let mut a = 0;
+            for b in 1..l.len() {
+                if b == l.len() - 1 || count.get(&l[b]).is_some_and(|&c| c >= 2) {
+                    let s = simplify_chain(&l[a..=b], tolerance, false, visvalingam);
+                    out.extend_from_slice(&s[1..]);
+                    a = b;
+                }
+            }
+            *l = out;
+        }
+        lines.retain(|l| l.len() >= 2 && l.iter().any(|p| *p != l[0]));
+    }
+    features.retain(|f| !f.geometry.is_empty());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feature::Value;
+
+    fn line(id: u64, class: &str, pts: &[IPoint]) -> TileFeature {
+        TileFeature {
+            id,
+            sort_key: 0,
+            attrs: vec![("class".into(), Value::from(class))],
+            geometry: TileGeometry::Line(vec![pts.to_vec()]),
+        }
+    }
+
+    fn square(x: i32, y: i32, s: i32) -> Vec<IPoint> {
+        vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s], [x, y]]
+    }
+
+    fn poly(id: u64, class: &str, rings: Vec<Vec<IPoint>>) -> TileFeature {
+        TileFeature {
+            id,
+            sort_key: 0,
+            attrs: vec![("class".into(), Value::from(class))],
+            geometry: TileGeometry::Polygon(vec![rings]),
+        }
+    }
+
+    #[test]
+    fn directed_lines_keep_their_direction() {
+        let j = join_directed(vec![
+            // 1 -> 2 -> 3 join (given out of order).
+            vec![[10, 0], [20, 0]],
+            vec![[0, 0], [10, 0]],
+            vec![[20, 0], [30, 0]],
+            // Lines meeting head-on are not joined.
+            vec![[40, 0], [30, 0]],
+        ]);
+        assert_eq!(
+            j,
+            vec![
+                vec![[0, 0], [10, 0], [20, 0], [30, 0]],
+                vec![[40, 0], [30, 0]]
+            ]
+        );
+        // Not joined at a fork (one line splitting into two).
+        let j = join_directed(vec![
+            vec![[0, 0], [10, 0]],
+            vec![[10, 0], [20, 0]],
+            vec![[10, 0], [10, 10]],
+        ]);
+        assert_eq!(j.len(), 3);
+        // A loop becomes one line.
+        let j = join_directed(vec![
+            vec![[0, 0], [10, 0]],
+            vec![[10, 0], [10, 10]],
+            vec![[10, 10], [0, 0]],
+        ]);
+        assert_eq!(j, vec![vec![[0, 0], [10, 0], [10, 10], [0, 0]]]);
+        // Not joined with a line that doubles back.
+        let j = join_directed(vec![vec![[0, 0], [10, 0]], vec![[10, 0], [0, 0]]]);
+        assert_eq!(j.len(), 2);
+        // Not joined with a line that revisits a point (a figure 6).
+        let j = join_directed(vec![
+            vec![[0, 0], [10, 0], [10, 10], [5, 10]],
+            vec![[5, 10], [10, 0], [20, 0]],
+        ]);
+        assert_eq!(j.len(), 2);
+    }
+
+    #[test]
+    fn directed_features_are_joined_per_attributes() {
+        let oneway = |f: &TileFeature| f.attrs.iter().any(|(k, _)| k == "oneway");
+        let with_oneway = |mut f: TileFeature| {
+            f.attrs.push(("oneway".into(), Value::Int(1)));
+            f
+        };
+        let mut fs = vec![
+            line(1, "a", &[[0, 0], [10, 0]]),
+            with_oneway(line(2, "a", &[[10, 0], [20, 0]])),
+            with_oneway(line(3, "b", &[[20, 0], [30, 0]])),
+            with_oneway(line(4, "a", &[[0, 10], [10, 0]])),
+            with_oneway(line(5, "a", &[[20, 0], [30, 10]])),
+        ];
+        let flags = join_directed_features(&mut fs, oneway);
+        assert_eq!(flags, vec![false, true, true]);
+        let ids: Vec<u64> = fs.iter().map(|f| f.id).collect();
+        // Group a at position 2 (4 -> 2 -> 5 as one line, ID of 4 with the type digit zeroed); b as
+        // is.
+        assert_eq!(ids, vec![1, merged_id(4), 3]);
+        assert_eq!(
+            fs[1].geometry,
+            TileGeometry::Line(vec![vec![[0, 10], [10, 0], [20, 0], [30, 10]]])
+        );
+    }
+
+    /// Features merged from 2+ get the ID with the type digit set to 0; single-member groups keep
+    /// their ID (Planetiler's makeMergedId).
+    #[test]
+    fn merged_features_get_ids_ending_in_zero() {
+        assert_eq!(merged_id(123_452), 123_450);
+        let mut fs = vec![
+            line(4_562, "a", &[[0, 0], [10, 0]]),
+            line(7_892, "a", &[[10, 0], [20, 0]]),
+            line(1_233, "b", &[[0, 5], [10, 5]]),
+        ];
+        merge_lines(
+            &mut fs,
+            &LineMerge {
+                min_length: 0.0,
+                tolerance: 0.0,
+            },
+        );
+        assert_eq!(
+            fs.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![4_560, 1_233]
+        );
+        let mut fs = vec![
+            poly(31, "a", vec![square(0, 0, 10)]),
+            poly(42, "a", vec![square(50, 0, 10)]),
+            poly(53, "b", vec![square(0, 50, 10)]),
+        ];
+        merge_multi(&mut fs, GeometryType::Polygon);
+        assert_eq!(fs.iter().map(|f| f.id).collect::<Vec<_>>(), vec![30, 53]);
+    }
+
+    #[test]
+    fn lines_are_joined_at_simple_ends() {
+        let mut fs = vec![
+            line(1, "a", &[[0, 0], [10, 0]]),
+            // Joined even when reversed.
+            line(2, "a", &[[20, 0], [10, 0]]),
+            line(3, "b", &[[20, 0], [30, 0]]),
+            line(4, "a", &[[20, 0], [20, 10]]),
+            // An isolated short line is dropped.
+            line(5, "a", &[[100, 100], [101, 100]]),
+        ];
+        let opts = LineMerge {
+            min_length: 5.0,
+            tolerance: 0.0,
+        };
+        merge_lines(&mut fs, &opts);
+        assert_eq!(fs.len(), 2);
+        assert_eq!(fs[0].id, merged_id(1));
+        assert_eq!(
+            fs[0].geometry,
+            TileGeometry::Line(vec![vec![[0, 0], [10, 0], [20, 0], [20, 10]]])
+        );
+        assert_eq!(fs[1].id, 3);
+    }
+
+    #[test]
+    fn short_links_between_other_lines_are_kept() {
+        let mut fs = vec![
+            line(1, "road", &[[0, 0], [100, 0]]),
+            // Short bridge: kept because both ends connect to roads with other attributes.
+            line(2, "bridge", &[[100, 0], [102, 0]]),
+            line(3, "road", &[[102, 0], [200, 0]]),
+            // Short dead-end stub: dropped.
+            line(4, "stub", &[[200, 0], [200, 2]]),
+        ];
+        merge_lines(
+            &mut fs,
+            &LineMerge {
+                min_length: 5.0,
+                tolerance: 0.0,
+            },
+        );
+        assert_eq!(
+            fs.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![merged_id(1), 2]
+        );
+    }
+
+    #[test]
+    fn three_way_junctions_are_not_joined() {
+        let lines = vec![
+            vec![[0, 0], [10, 0]],
+            vec![[10, 0], [20, 0]],
+            vec![[10, 0], [10, 10]],
+        ];
+        assert_eq!(join_lines(lines.clone()), lines);
+    }
+
+    #[test]
+    fn merged_lines_are_simplified() {
+        let mut fs = vec![
+            line(1, "a", &[[0, 0], [10, 1]]),
+            line(2, "a", &[[10, 1], [20, 0]]),
+        ];
+        merge_lines(
+            &mut fs,
+            &LineMerge {
+                min_length: 0.0,
+                tolerance: 2.0,
+            },
+        );
+        assert_eq!(
+            fs[0].geometry,
+            TileGeometry::Line(vec![vec![[0, 0], [20, 0]]])
+        );
+    }
+
+    #[test]
+    fn polygons_are_unioned() {
+        let mut fs = vec![
+            poly(1, "a", vec![square(0, 0, 10)]),
+            poly(2, "b", vec![square(100, 100, 10)]),
+            // Shares an edge with 1.
+            poly(3, "a", vec![square(10, 0, 10)]),
+            // Small polygon is dropped.
+            poly(4, "a", vec![square(50, 50, 2)]),
+            line(5, "a", &[[0, 0], [10, 0]]),
+        ];
+        merge_polygons(
+            &mut fs,
+            &PolygonMerge {
+                min_area: 10.0,
+                min_hole_area: 0.0,
+            },
+        );
+        assert_eq!(
+            fs.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![merged_id(1), 2, 5]
+        );
+        let TileGeometry::Polygon(ps) = &fs[0].geometry else {
+            panic!()
+        };
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ring_area2(&ps[0][0]).abs(), 2 * 200);
+        // One rectangle results: 4 vertices (5 when closed).
+        assert_eq!(ps[0][0].len(), 5);
+    }
+
+    #[test]
+    fn small_holes_are_filled() {
+        let mut fs = vec![
+            poly(1, "a", vec![square(0, 0, 100), square(10, 10, 2)]),
+            poly(2, "a", vec![square(200, 0, 100), square(210, 10, 20)]),
+        ];
+        merge_polygons(
+            &mut fs,
+            &PolygonMerge {
+                min_area: 0.0,
+                min_hole_area: 10.0,
+            },
+        );
+        let TileGeometry::Polygon(ps) = &fs[0].geometry else {
+            panic!()
+        };
+        assert_eq!(ps.len(), 2);
+        let holes: usize = ps.iter().map(|p| p.len() - 1).sum();
+        assert_eq!(holes, 1);
+    }
+
+    #[test]
+    fn drop_short_with_simple_join() {
+        // A cross with 4 ends at (100, 100): simple joining does not join, so all 4 short lines
+        // drop.
+        let cross = || {
+            vec![
+                line(1, "a", &[[50, 100], [100, 100]]),
+                line(2, "a", &[[100, 100], [150, 100]]),
+                line(3, "a", &[[100, 50], [100, 100]]),
+                line(4, "a", &[[100, 100], [100, 150]]),
+            ]
+        };
+        let mut fs = cross();
+        merge_lines_drop_short(&mut fs, |_| 80.0, 0.0, f64::INFINITY);
+        assert!(fs.is_empty());
+        // Collapsed joining pairs the straight continuations, leaving 2 lines.
+        let mut fs = cross();
+        merge_label_lines(&mut fs, |_| 80.0, 0.0, f64::INFINITY, 0);
+        let TileGeometry::Line(ls) = &fs[0].geometry else {
+            panic!()
+        };
+        assert_eq!(ls.len(), 2);
+
+        // Joined at a 2-end point; parts far from the tile are removed.
+        let mut fs = vec![
+            line(1, "a", &[[100, 100], [200, 100]]),
+            line(2, "a", &[[200, 100], [-9000, 100], [-9000, 9000]]),
+        ];
+        merge_lines_drop_short(&mut fs, |_| 150.0, 0.0, 64.0);
+        let TileGeometry::Line(ls) = &fs[0].geometry else {
+            panic!()
+        };
+        assert_eq!(ls, &vec![vec![[100, 100], [200, 100], [-9000, 100]]]);
+    }
+
+    #[test]
+    fn nearby_polygons_are_grouped_by_distance() {
+        let sq = |x, y, s| vec![square(x, y, s)];
+        // Two diagonally placed squares: bbox gap 6, but corner distance 6√2 ≈ 8.5.
+        assert!(!polygons_within(&sq(0, 0, 100), &sq(106, 106, 100), 8.0));
+        assert!(polygons_within(&sq(0, 0, 100), &sq(106, 106, 100), 9.0));
+        // Facing edges.
+        assert!(polygons_within(&sq(0, 0, 100), &sq(106, 50, 100), 6.0));
+        assert!(!polygons_within(&sq(0, 0, 100), &sq(106, 50, 100), 5.9));
+        // Containment and crossing exteriors.
+        assert!(polygons_within(&sq(0, 0, 100), &sq(40, 40, 10), 1.0));
+        assert!(polygons_within(&sq(40, 40, 10), &sq(0, 0, 100), 1.0));
+        assert!(polygons_within(
+            &vec![vec![[0, 40], [100, 40], [100, 60], [0, 60], [0, 40]]],
+            &vec![vec![[40, 0], [60, 0], [60, 100], [40, 100], [40, 0]]],
+            1.0
+        ));
+
+        // Polygons far from others are unchanged (the diagonal pair does not cluster).
+        let mut fs = vec![poly(1, "a", sq(0, 0, 100)), poly(2, "a", sq(106, 106, 100))];
+        merge_nearby_polygons(&mut fs, 1.0, 1.0, 8.0);
+        assert_eq!(
+            fs[0].geometry,
+            TileGeometry::Polygon(vec![sq(0, 0, 100), sq(106, 106, 100)])
+        );
+    }
+
+    #[test]
+    fn convex_rings_are_grown_with_mitre_corners() {
+        // A square's corners move √2 × dist at 45° (oriented to positive area).
+        let r = [[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]];
+        let mut g = grow_convex_ring(&r, 2.0).unwrap();
+        g.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            g,
+            vec![[-2.0, -2.0], [-2.0, 12.0], [12.0, -2.0], [12.0, 12.0]]
+        );
+        // Concave shapes, sharp corners and near-straight corners are left to i_overlay.
+        let l = [[0, 0], [10, 0], [10, 5], [5, 5], [5, 10], [0, 10], [0, 0]];
+        assert!(grow_convex_ring(&l, 2.0).is_none());
+        assert!(grow_convex_ring(&[[0, 0], [100, 10], [0, 20], [0, 0]], 2.0).is_none());
+        let nearly_straight = [[0, 0], [50, 1], [100, 0], [100, 100], [0, 100], [0, 0]];
+        assert!(grow_convex_ring(&nearly_straight, 2.0).is_none());
+    }
+
+    #[test]
+    fn shapes_are_shrunk_like_i_overlay() {
+        use i_overlay::mesh::float::outline::offset::OutlineOffset;
+        use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+        let area = |r: &[[f64; 2]]| {
+            (0..r.len())
+                .map(|i| {
+                    let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f64>()
+                / 2.0
+        };
+        let check = |shape: Vec<Vec<[f64; 2]>>, dist: f64| {
+            let fast = shrink_shape(&shape, dist)
+                .unwrap_or_else(|| panic!("should handle shape {shape:?}"));
+            let style = OutlineStyle::new(-dist).line_join(LineJoin::Miter(MITER_MIN_ANGLE));
+            // i_overlay's outline takes exteriors positive and holes negative (as union results
+            // are).
+            let oriented: Vec<Vec<[f64; 2]>> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    if (area(r) > 0.0) == (i == 0) {
+                        r.clone()
+                    } else {
+                        r.iter().rev().copied().collect()
+                    }
+                })
+                .collect();
+            let slow = vec![oriented]
+                .outline_fixed_scale(&style, OUTLINE_SCALE)
+                .unwrap();
+            assert_eq!(slow.len(), 1, "{shape:?}");
+            assert_eq!(fast.len(), slow[0].len());
+            for (f, s) in fast.iter().zip(&slow[0]) {
+                assert!((area(f) - area(s)).abs() < 0.2, "{f:?} {s:?}");
+            }
+            fast
+        };
+        // A square shrinks uniformly.
+        let sq = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]];
+        let mut r = check(sq.clone(), 1.0).remove(0);
+        r.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(r, vec![[1.0, 1.0], [1.0, 9.0], [9.0, 1.0], [9.0, 9.0]]);
+        // Reflex corners are mitred; a reversed ring gives the same result.
+        let l = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![l.clone()], 1.0);
+        check(vec![l.iter().rev().copied().collect()], 1.0);
+        // Short edges that collapse when shrinking (including ones whose neighbors become
+        // collinear).
+        let chamfer = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [10.0, 9.8],
+            [9.8, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![chamfer], 1.0);
+        let step = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [10.2, 4.2],
+            [10.0, 4.4],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![step], 1.0);
+        let notch = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [9.5, 4.0],
+            [9.5, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![notch], 1.0);
+        // Sharp reflex corners get a cut mitre.
+        let v = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.5, 10.0],
+            [5.0, 5.0],
+            [4.5, 10.0],
+            [0.0, 10.0],
+        ];
+        assert_eq!(check(vec![v], 0.5)[0].len(), 8);
+        // Holes grow.
+        let hole = vec![[8.0, 8.0], [8.0, 12.0], [12.0, 12.0], [12.0, 8.0]];
+        let window = vec![
+            vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+            hole.clone(),
+        ];
+        let w = check(window, 1.0);
+        assert_eq!((area(&w[0]), area(&w[1])), (324.0, -36.0));
+        // Left to i_overlay: reflex corners at the base of small bumps (neighbors of a collapsed
+        // edge joined by reflex corners), splitting at a neck, holes reaching the exterior,
+        // vanishing shapes.
+        let bump = vec![vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [10.5, 4.0],
+            [10.5, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ]];
+        assert!(shrink_shape(&bump, 1.0).is_none());
+        let dumbbell = vec![vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [20.0, 4.0],
+            [20.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 10.0],
+            [20.0, 10.0],
+            [20.0, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ]];
+        assert!(shrink_shape(&dumbbell, 1.0).is_none());
+        let thin_wall = vec![
+            sq[0].clone(),
+            vec![[1.5, 1.5], [1.5, 8.5], [8.5, 8.5], [8.5, 1.5]],
+        ];
+        assert!(shrink_shape(&thin_wall, 1.0).is_none());
+        assert!(shrink_shape(&sq, 6.0).is_none());
+    }
+
+    #[test]
+    fn rings_are_unioned_like_i_overlay() {
+        use i_overlay::core::fill_rule::FillRule;
+        use i_overlay::core::overlay::Overlay;
+        let ring = |pts: &[[i32; 2]]| -> Vec<IntPoint> {
+            pts.iter().map(|q| IntPoint::new(q[0], q[1])).collect()
+        };
+        let rect = |x: i32, y: i32, w: i32, h: i32| {
+            ring(&[[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
+        };
+        let area = |r: &[[f64; 2]]| {
+            (0..r.len())
+                .map(|i| {
+                    let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f64>()
+                / 2.0
+        };
+        // Per polygon (exterior area, hole areas), largest first.
+        let summary = |shapes: &[Vec<Vec<[f64; 2]>>]| {
+            let mut v: Vec<(i64, Vec<i64>)> = shapes
+                .iter()
+                .map(|s| {
+                    let a = |r: &Vec<[f64; 2]>| (area(r) * 256.0).round() as i64;
+                    (a(&s[0]), s[1..].iter().map(a).collect())
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let check = |rings: Vec<Vec<IntPoint>>| {
+            let fast =
+                union_rings(&rings).unwrap_or_else(|| panic!("should handle rings {rings:?}"));
+            let slow: Vec<Vec<Vec<[f64; 2]>>> = Overlay::new(16)
+                .simplify_source(&rings, FillRule::Positive)
+                .into_iter()
+                .map(|s| {
+                    s.into_iter()
+                        .map(|c| {
+                            c.into_iter()
+                                .map(|q| [q.x as f64 / OUTLINE_SCALE, q.y as f64 / OUTLINE_SCALE])
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            assert_eq!(summary(&fast), summary(&slow), "{rings:?}");
+            fast
+        };
+        // Two overlapping, two apart, and one contained.
+        assert_eq!(
+            check(vec![rect(0, 0, 100, 100), rect(50, 30, 100, 100)]).len(),
+            1
+        );
+        assert_eq!(
+            check(vec![rect(0, 0, 100, 100), rect(200, 0, 100, 100)]).len(),
+            2
+        );
+        assert_eq!(
+            check(vec![rect(0, 0, 100, 100), rect(20, 20, 10, 10)]).len(),
+            1
+        );
+        // Four rectangles enclosing a courtyard make a hole (including collinear edges).
+        let court = check(vec![
+            rect(0, 0, 100, 20),
+            rect(80, 0, 20, 100),
+            rect(0, 80, 100, 20),
+            rect(0, 0, 20, 100),
+        ]);
+        assert_eq!(court.len(), 1);
+        assert_eq!(court[0].len(), 2);
+        // Two exactly touching (shared edge) join; side by side with collinear top edges also
+        // become one.
+        assert_eq!(
+            check(vec![rect(0, 0, 100, 100), rect(100, 0, 100, 100)]).len(),
+            1
+        );
+        let row = check(vec![
+            rect(0, 0, 100, 100),
+            rect(90, 0, 100, 100),
+            rect(180, 0, 100, 100),
+        ]);
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0][0].len(), 4);
+        // Crossing diagonally.
+        check(vec![
+            ring(&[[0, 0], [100, 10], [90, 110], [-10, 100]]),
+            ring(&[[50, -20], [160, 40], [100, 150], [0, 60]]),
+        ]);
+        // Self-intersecting or reversed rings are left to i_overlay.
+        assert!(union_rings(&[ring(&[[0, 0], [100, 100], [100, 0], [0, 100]])]).is_none());
+        assert!(union_rings(&[ring(&[[0, 0], [0, 100], [100, 100], [100, 0]])]).is_none());
+    }
+
+    #[test]
+    fn close_buildings_are_joined() {
+        // Two squares 2 apart, grown and shrunk by 3, become one with sharp corners.
+        let sq = |x, y, s| vec![square(x, y, s)];
+        let mut fs = vec![poly(1, "a", sq(0, 0, 100)), poly(2, "a", sq(102, 0, 100))];
+        merge_nearby_polygons(&mut fs, 1.0, 1.0, 3.0);
+        let TileGeometry::Polygon(ps) = &fs[0].geometry else {
+            panic!()
+        };
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ring_area2(&ps[0][0]).abs(), 2 * 202 * 100);
+    }
+    #[test]
+    fn shared_nodes_stay() {
+        // Two lines cross at (50, 2), a point simplification would remove from either line.
+        let mut fs = vec![
+            line(1, "a", &[[0, 0], [25, 1], [50, 2], [75, 1], [100, 0]]),
+            line(2, "b", &[[50, -40], [51, -20], [50, 2], [49, 20], [50, 40]]),
+        ];
+        let mut plain = fs.clone();
+        simplify_shared_nodes(&mut fs, 8.0, false);
+        for f in &fs {
+            let TileGeometry::Line(ls) = &f.geometry else {
+                unreachable!()
+            };
+            assert!(ls[0].contains(&[50, 2]), "{:?}", ls[0]);
+            assert!(ls[0].len() < 5);
+        }
+        // Simplifying without shared nodes loses the crossing.
+        for f in plain.iter_mut() {
+            let TileGeometry::Line(ls) = &mut f.geometry else {
+                unreachable!()
+            };
+            let p: Vec<Point> = ls[0].iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
+            ls[0] = simplify(&p, 8.0)
+                .iter()
+                .map(|q| [q[0] as i32, q[1] as i32])
+                .collect();
+            assert!(!ls[0].contains(&[50, 2]));
+        }
+        // Visvalingam keeps the crossing too.
+        let mut v = vec![
+            line(1, "a", &[[0, 0], [25, 1], [50, 2], [75, 1], [100, 0]]),
+            line(2, "b", &[[50, -40], [51, -20], [50, 2], [49, 20], [50, 40]]),
+        ];
+        simplify_shared_nodes(&mut v, 8.0, true);
+        for f in &v {
+            let TileGeometry::Line(ls) = &f.geometry else {
+                unreachable!()
+            };
+            assert!(ls[0].contains(&[50, 2]));
+        }
+    }
+
+    #[test]
+    fn shared_borders_stay_shared() {
+        // Left and right polygons share a finely zigzagged border near x = 100.
+        let zig: Vec<IPoint> = (0..=40).map(|i| [100 + (i % 2) * 3, i * 5]).collect();
+        let mut left = vec![[0, 0]];
+        left.extend(zig.iter().copied());
+        left.extend([[0, 200], [0, 0]]);
+        let mut right: Vec<IPoint> = zig.iter().rev().copied().collect();
+        right.extend([[300, 0], [300, 300], [100, 300]]);
+        right.push(right[0]);
+        // Orient both polygons (positive exterior).
+        let fix = |r: Vec<IPoint>| {
+            if ring_area2(&r) < 0 {
+                r.into_iter().rev().collect()
+            } else {
+                r
+            }
+        };
+        let (left, right) = (fix(left), fix(right));
+        let area = |fs: &[TileFeature]| -> i64 {
+            fs.iter()
+                .map(|f| match &f.geometry {
+                    TileGeometry::Polygon(ps) => ps.iter().flatten().map(|r| ring_area2(r)).sum(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        let mut fs = vec![poly(1, "a", vec![left]), poly(2, "b", vec![right])];
+        let before = area(&fs);
+        simplify_shared_borders(&mut fs, 8.0, false);
+        assert_eq!(fs.len(), 2);
+        // The zigzag is removed.
+        for f in &fs {
+            let TileGeometry::Polygon(ps) = &f.geometry else {
+                unreachable!()
+            };
+            assert!(ps[0][0].len() < 10, "{:?}", ps[0][0]);
+        }
+        // No gaps or overlaps: the sum of areas equals the union's area and the original sum.
+        let union = match fix_polygons(&[
+            match &fs[0].geometry {
+                TileGeometry::Polygon(p) => p[0].clone(),
+                _ => unreachable!(),
+            },
+            match &fs[1].geometry {
+                TileGeometry::Polygon(p) => p[0].clone(),
+                _ => unreachable!(),
+            },
+        ]) {
+            Some(u) => u,
+            None => unreachable!(),
+        };
+        // One polygon without holes (gaps).
+        assert_eq!(union.len(), 1, "{union:?}");
+        assert_eq!(union[0].len(), 1, "{union:?}");
+        let union_area: i64 = union.iter().flatten().map(|r| ring_area2(r)).sum();
+        assert_eq!(union_area, area(&fs));
+        assert_eq!(area(&fs), before);
+    }
+}

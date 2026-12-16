@@ -1,0 +1,102 @@
+# yaml-language-server: $schema=../../planetore.schema.json
+# planetore openmaptiles-plugin: OpenMapTiles-compatible schema using the Rust plugin
+#
+#   cargo run --release -p planetore-cli -- build examples/openmaptiles-plugin/schema.yaml --download \
+#     --source osm=examples/minimal/data/hokkaido-latest.osm.pbf \
+#     -o examples/openmaptiles-plugin/data/openmaptiles.pmtiles
+#
+# --download fetches missing inputs (Natural Earth, water polygons, lake centerlines) from the urls
+# below into data/. Most layers come from the Rust plugin (planetore-openmaptiles, a port of
+# planetiler-openmaptiles); only the simple aeroway layer is written in YAML here.
+#
+# The OpenMapTiles schema is CC-BY 4.0. Maps using these tiles must credit
+# "© OpenMapTiles" and "© OpenStreetMap contributors".
+
+name: OpenMapTiles
+description: A tileset showcasing all layers in OpenMapTiles. https://openmaptiles.org
+attribution: '<a href="https://www.openmaptiles.org/" target="_blank">&copy; OpenMapTiles</a> <a href="https://www.openstreetmap.org/copyright" target="_blank">&copy; OpenStreetMap contributors</a>'
+minzoom: 0
+maxzoom: 14
+
+sources:
+  osm:
+    type: osm
+    path: data/hokkaido-latest.osm.pbf
+    # Fetched by `build --download` if missing
+    url: https://download.geofabrik.de/asia/japan/hokkaido-latest.osm.pbf
+  # One Shapefile per Natural Earth table (the file name is the table name)
+  natural_earth:
+    type: shapefile
+    path: data/natural_earth/*.shp
+    # `build --download` fetches missing tables (the same 22 as Planetiler's OpenMapTiles profile)
+    url:
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_boundary_lines_land.zip
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_1_states_provinces.zip
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_1_states_provinces_lines.zip
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_populated_places.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_antarctic_ice_shelves_polys.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_geography_marine_polys.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_glaciated_areas.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_lakes.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_ocean.zip
+      - https://naciscdn.org/naturalearth/50m/cultural/ne_50m_admin_0_boundary_lines_land.zip
+      - https://naciscdn.org/naturalearth/50m/cultural/ne_50m_urban_areas.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_antarctic_ice_shelves_polys.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_glaciated_areas.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_lakes.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_ocean.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_rivers_lake_centerlines.zip
+      - https://naciscdn.org/naturalearth/110m/cultural/ne_110m_admin_0_boundary_lines_land.zip
+      - https://naciscdn.org/naturalearth/110m/physical/ne_110m_glaciated_areas.zip
+      - https://naciscdn.org/naturalearth/110m/physical/ne_110m_lakes.zip
+      - https://naciscdn.org/naturalearth/110m/physical/ne_110m_ocean.zip
+      - https://naciscdn.org/naturalearth/110m/physical/ne_110m_rivers_lake_centerlines.zip
+  # https://osmdata.openstreetmap.de/data/water-polygons.html (split, WGS84)
+  water_polygons:
+    type: shapefile
+    path: data/water-polygons-split-4326/water_polygons.shp
+    # `build --download` fetches the zip (~900 MB) and unpacks it into data/ if missing
+    url: https://osmdata.openstreetmap.de/download/water-polygons-split-4326.zip
+  # Lake centerlines (openmaptiles/osm-lakelines as GeoParquet, published by Planetiler).
+  # Without them, lake names are emitted as points.
+  lake_centerlines:
+    path: data/lake_centerline.parquet
+    optional: true
+    url: https://planetiler.onthegomap.com/lake_centerline.parquet
+
+plugins:
+  - name: openmaptiles
+    # Read in this order: Natural Earth lakes first, so OSM lakes can be matched against them
+    sources: [natural_earth, water_polygons, lake_centerlines, osm]
+
+layers:
+  # Source: planetiler-openmaptiles layers/Aeroway.java, OpenMapTiles layers/aeroway
+  - id: aeroway
+    description: Aeroway polygons based on OpenStreetMap aeroways.
+    features:
+      - source: osm
+        geometry: polygon
+        include_when:
+          - aeroway: [aerodrome, heliport, runway, helipad, taxiway, apron]
+          - "area:aeroway": [aerodrome, heliport, runway, helipad, taxiway, apron]
+        min_zoom: 10
+        min_pixel_size: 2
+        attributes:
+          class:
+            coalesce: [{tag: aeroway}, {tag: "area:aeroway"}]
+          ref: {tag: ref}
+      - source: osm
+        geometry: line
+        include_when: {aeroway: [runway, taxiway]}
+        min_zoom: 10
+        attributes:
+          class: {tag: aeroway}
+          ref: {tag: ref}
+      - source: osm
+        geometry: point
+        include_when: {aeroway: gate}
+        min_zoom: 14
+        attributes:
+          class: {tag: aeroway}
+          ref: {tag: ref}

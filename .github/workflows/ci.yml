@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    # Blacksmith runner (GitHub's free minutes ran out); matches ubuntu-latest (24.04, 2 vCPU).
+    # actions/cache (also used by Swatinem/rust-cache) transparently uses Blacksmith's cache.
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      # This repository uses the SHA-256 object format, which needs v6.0.3 or later
+      - uses: actions/checkout@v7
+      # Installs the version from rust-toolchain.toml (with clippy and rustfmt)
+      - name: Install toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test --locked
+      # Without the default features (no WASM plugins, no object storage)
+      - name: no default features
+        run: |
+          cargo clippy --all-targets --locked -p planetore-cli --no-default-features -- -D warnings
+          cargo test --locked -p planetore-cli --no-default-features
+      # The optional Lindera engine (`segmenter: {engine: lindera}`)
+      - name: lindera feature
+        run: |
+          cargo clippy --all-targets --locked --features planetore-cli/lindera -- -D warnings
+          cargo test --locked -p planetore-text -p planetore-schema --features planetore-schema/lindera
+      # The WASM plugin example is outside the workspace (wasm32-unknown-unknown), so check it separately.
+      # tests/fixtures/wasm/roads.wasm is built from it (see tests/fixtures/README.md to rebuild).
+      - name: WASM plugin example
+        working-directory: examples/wasm-plugin
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo fmt --check
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+          cargo build --release --locked --target wasm32-unknown-unknown

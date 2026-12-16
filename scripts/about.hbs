@@ -1,0 +1,32 @@
+THIRD-PARTY LICENSES
+====================
+
+The planetore binary (and the container image, which contains it) is built from the Rust crates
+listed below, in addition to planetore's own code (LICENSE, NOTICE). This list covers the default
+features of planetore-cli.
+
+This file is generated from Cargo.lock by cargo-about (scripts/third-party-licenses.sh); do not edit
+it by hand.
+
+The binary also contains the Rust standard library, licensed under the MIT License or the Apache
+License 2.0 (https://github.com/rust-lang/rust/blob/master/COPYRIGHT).
+
+
+Overview
+--------
+{{#each overview}}
+{{{name}}} ({{id}}), crates: {{count}}
+{{/each}}
+
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}} ({{id}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

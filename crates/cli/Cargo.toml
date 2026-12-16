@@ -1,0 +1,54 @@
+[package]
+name = "planetore-cli"
+description = "planetore command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "planetore"
+path = "src/main.rs"
+
+[features]
+default = ["wasm", "cloud"]
+# WASM plugins (`wasm:` entries in the schema's plugins)
+wasm = ["dep:planetore-wasm"]
+# Outputs to object storage (`s3://`, `gs://`)
+cloud = ["dep:planetore-cloud"]
+# `segmenter: {engine: lindera}` (Lindera dictionaries: IPADIC, UniDic, ...)
+lindera = ["planetore-schema/lindera"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+ctrlc.workspace = true
+env_logger.workspace = true
+flate2.workspace = true
+libc.workspace = true
+log.workspace = true
+mimalloc.workspace = true
+planetore-cloud = { workspace = true, optional = true }
+planetore-core.workspace = true
+planetore-patch.workspace = true
+planetore-schema.workspace = true
+planetore-sources.workspace = true
+planetore-openmaptiles.workspace = true
+planetore-wasm = { workspace = true, optional = true }
+rayon.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+osmpbf.workspace = true
+encoding_rs.workspace = true
+rusqlite.workspace = true
+shapefile.workspace = true
+yaml_serde.workspace = true
+zip.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "planetore-patch"
+description = "planetore patches: delete features under a mask polygon after tiling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+planetore-core.workspace = true
+planetore-sources.workspace = true

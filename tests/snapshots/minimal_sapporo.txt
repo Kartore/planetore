@@ -1,0 +1,546 @@
+tiles=21 entries=21 contents=21 zoom=0..14 clustered=true
+bounds_e7=1413301137,430528387,1413606329,430811160 center_e7=1413453733,430669790 z13
+metadata={"attribution":"<a href=\"https://www.openstreetmap.org/copyright\" target=\"_blank\">&copy; OpenStreetMap contributors</a>","description":"Minimal schema with only OSM roads (highway=*)","format":"pbf","generator":"planetore VERSION","name":"planetore minimal","type":"baselayer","vector_layers":[{"description":"Roads. class is the highway tag value as is","fields":{"brunnel":"String","class":"String","layer":"Number","name":"String","oneway":"Boolean","ref":"String"},"id":"roads","maxzoom":14,"minzoom":5}],"version":"1"}
+
+5/28/11 layers=roads features=1 content#9392ad80c562ddd4 ["trunk":1]
+6/57/23 layers=roads features=1 content#927b918869ead9ff ["trunk":1]
+7/114/47 layers=roads features=7 content#26fc50e6b0abe785 ["primary":2 "trunk":5]
+7/114/46 layers=roads features=7 content#44213a17c7d6a39e ["primary":2 "trunk":5]
+8/228/94 layers=roads features=6 content#91632da388d2a932 ["primary":2 "trunk":4]
+8/228/93 layers=roads features=6 content#274cc9d29ee93799 ["primary":2 "trunk":4]
+9/457/188 layers=roads features=7 content#d40a9daf7e261af3 ["primary":2 "trunk":5]
+9/457/187 layers=roads features=7 content#938adf2c91a8b98e ["primary":2 "trunk":5]
+10/914/376 layers=roads features=10 content#e4c5cca261d6a7b8 ["primary":2 "tertiary":3 "trunk":5]
+10/914/375 layers=roads features=4 content#5144390899a0c256 ["primary":1 "tertiary":2 "trunk":1]
+11/1828/752 layers=roads features=10 content#ce77e98b365657e3 ["primary":2 "tertiary":3 "trunk":5]
+11/1828/751 layers=roads features=3 content#6db643107246a0ba ["tertiary":2 "trunk":1]
+12/3656/1504 layers=roads features=25 content#caca5f7aee610c3e ["primary":2 "residential":1 "tertiary":14 "trunk":5 "unclassified":3]
+12/3656/1503 layers=roads features=7 content#5d5dc4fb9245424e ["residential":1 "tertiary":4 "trunk":1 "unclassified":1]
+13/7312/3008 layers=roads features=31 content#5da1887023351b95 ["pedestrian":3 "primary":2 "residential":1 "service":4 "tertiary":13 "trunk":5 "unclassified":3]
+13/7312/3007 layers=roads features=8 content#ccc63049f9cea8cf ["residential":1 "service":1 "tertiary":4 "trunk":1 "unclassified":1]
+14/14624/6016 layers=roads features=295 content#d647e3a2d05794da ["footway":223 "pedestrian":2 "residential":6 "service":32 "steps":4 "tertiary":24 "trunk":1 "unclassified":3]
+14/14625/6017 layers=roads features=1 content#8319e3a9b10961fd ["tertiary":1]
+14/14625/6016 layers=roads features=519 content#666ded303f868bac ["footway":346 "path":1 "pedestrian":3 "primary":10 "residential":12 "service":39 "steps":12 "tertiary":71 "trunk":23 "unclassified":2]
+14/14625/6015 layers=roads features=107 content#c3a3790a9f13ac10 ["footway":75 "residential":2 "service":10 "steps":6 "tertiary":9 "trunk":4 "unclassified":1]
+14/14624/6015 layers=roads features=78 content#f52e0c335dabb093 ["footway":60 "residential":4 "service":4 "steps":5 "tertiary":5]
+
+# 14/14625/6016
+roads id=647471092 brunnel="bridge" class="footway" layer=1 | Line parts=1 pts=2 geom#a5607b53d667e79a
+roads id=647471102 class="steps" | Line parts=1 pts=7 geom#007c4df5e42fad09
+roads id=1155079812 class="service" oneway=true | Line parts=1 pts=29 geom#5e8cea5f256a119a
+roads id=1934180752 class="service" | Line parts=1 pts=2 geom#9057773364a9795e
+roads id=2105369132 brunnel="bridge" class="footway" layer=1 | Line parts=1 pts=3 geom#c62841b943550732
+roads id=2326154462 class="footway" | Line parts=1 pts=2 geom#263a6af8a6c75764
+roads id=2326154482 class="footway" | Line parts=1 pts=2 geom#99392f1d64bc8c6d
+roads id=2326169642 class="footway" | Line parts=1 pts=2 geom#80b1840586af4b16
+roads id=2326169652 class="footway" | Line parts=1 pts=5 geom#e61299753b2fccac
+roads id=2334541622 class="footway" | Line parts=1 pts=9 geom#aa1b00a29af0ffb3
+roads id=2334541632 class="footway" | Line parts=1 pts=5 geom#c9f8bd2ba9d5877b
+roads id=2334541642 class="footway" | Line parts=1 pts=2 geom#6434a2759873ad38
+roads id=2334541652 class="footway" | Line parts=1 pts=2 geom#56eda02620c8587e
+roads id=2334541662 class="footway" | Line parts=1 pts=2 geom#27acca7848483a65
+roads id=2334541672 class="footway" | Line parts=1 pts=2 geom#fab203b48e9ab13c
+roads id=2334541682 class="footway" | Line parts=1 pts=14 geom#11327c64cdbbf942
+roads id=2334541692 class="footway" | Line parts=1 pts=2 geom#9ea963081f831b5a
+roads id=2334541702 class="footway" | Line parts=1 pts=2 geom#f02ba41b15069a7d
+roads id=2334541712 class="footway" | Line parts=1 pts=2 geom#6ad1b9f5b21f0689
+roads id=2334541722 class="footway" | Line parts=1 pts=6 geom#4cdba56bb4fb584e
+roads id=2334541732 class="footway" | Line parts=1 pts=2 geom#3b52157f874e9e5e
+roads id=3281790902 class="footway" | Line parts=1 pts=2 geom#a9c02d449e7d3694
+roads id=3281790932 brunnel="bridge" class="footway" layer=1 | Line parts=1 pts=2 geom#7108e144f04fec54
+roads id=3281790942 brunnel="bridge" class="footway" layer=1 | Line parts=1 pts=2 geom#1f291a5643a28c65
+roads id=3281790962 class="footway" | Line parts=1 pts=2 geom#f3a056e813955508
+roads id=3281790982 class="footway" | Line parts=1 pts=2 geom#3e1e9ca2aa857a60
+roads id=3419287322 class="footway" | Line parts=1 pts=2 geom#1eef51badd43fe6b
+roads id=3419287332 class="footway" | Line parts=1 pts=2 geom#e880ff0c3635f180
+roads id=3419287532 class="service" oneway=true | Line parts=1 pts=3 geom#8b89688715e27ae3
+roads id=3419287542 class="service" oneway=true | Line parts=1 pts=2 geom#f9a238cab53379cc
+roads id=3419288162 class="footway" | Line parts=1 pts=2 geom#dc2d850a1bf83c51
+roads id=3419288232 class="footway" | Line parts=1 pts=2 geom#6ccb8dc419edbebc
+roads id=3419288242 class="footway" | Line parts=1 pts=2 geom#14f179efd38d49f0
+roads id=3419288282 class="footway" | Line parts=1 pts=2 geom#9733315fb8f7f246
+roads id=3770847322 class="pedestrian" name="北3条広場" | Line parts=1 pts=2 geom#369e41c625978799
+roads id=4316070372 class="footway" | Line parts=1 pts=3 geom#ba2f0a0ccfbb7d55
+roads id=4316288352 class="footway" | Line parts=1 pts=5 geom#5261a3ae2d6001ad
+roads id=4316288362 class="footway" | Line parts=1 pts=3 geom#307ca1b0b092f14d
+roads id=4316311322 class="footway" | Line parts=1 pts=2 geom#07659176bbfd502f
+roads id=4316326852 class="footway" | Line parts=1 pts=6 geom#5343416a8cd92b75
+roads id=4813717562 brunnel="tunnel" class="pedestrian" layer=-1 name="札幌地下歩行空間" | Line parts=1 pts=3 geom#b96e534d4132c187
+roads id=4813848782 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#62b0cd54db01833b
+roads id=4813848792 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#2d4ec3be9f932d5c
+roads id=4813848812 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=3 geom#097b66338d9dd132
+roads id=4813848852 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#4b4a5649afc63adf
+roads id=4813848862 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#8af1373d6e2e0124
+roads id=4813848872 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#a406d8579a951c81
+roads id=4813848882 brunnel="tunnel" class="footway" | Line parts=1 pts=3 geom#d58ff2722f163149
+roads id=4813848892 brunnel="tunnel" class="footway" | Line parts=1 pts=3 geom#7e4f4d518642f402
+roads id=4813848902 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=4 geom#9645cf882d73a2ca
+roads id=4813848922 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#4388b7f8a1591b4d
+roads id=4813848942 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#a924a6b2a665c25f
+roads id=4813885312 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#05ef13593260a396
+roads id=4813885322 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#2615754eaffe627c
+roads id=4813951512 brunnel="tunnel" class="footway" layer=-1 name="札幌北一条地下道" | Line parts=1 pts=2 geom#2e843c4efbd32b11
+roads id=4815588462 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#cbd186f609fa85bc
+roads id=4815588472 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#b5cb548d39ea42ff
+roads id=4815588482 brunnel="tunnel" class="footway" | Line parts=1 pts=4 geom#08fe8409572bb1fb
+roads id=4815588492 brunnel="tunnel" class="footway" | Line parts=1 pts=3 geom#6e2086a5be3b0029
+roads id=4815588502 brunnel="tunnel" class="footway" | Line parts=1 pts=3 geom#f1c438ce249b5201
+roads id=4815588512 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#98a76c8799b44932
+roads id=4815588522 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#2fd1a077b95fd530
+roads id=4815588532 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#bdfd1325f7e254d8
+roads id=4815588542 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#289600d3c1440b65
+roads id=4815588552 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#2ee8610915d127d6
+roads id=4815588562 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#24651f1c823c232d
+roads id=4815588572 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#ba2def6d10ef90cf
+roads id=4815588662 brunnel="tunnel" class="footway" | Line parts=1 pts=3 geom#b304140c317b2020
+roads id=4815588672 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#39900160e2431fdb
+roads id=4815588712 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#00fc931423c8dff5
+roads id=4815588722 brunnel="tunnel" class="footway" | Line parts=1 pts=2 geom#b6422086f2bcd43c
+roads id=4902558312 class="footway" | Line parts=1 pts=6 geom#4d1eee5d2fed1f56
+roads id=4902558342 class="footway" | Line parts=1 pts=4 geom#7198674185ed0603
+roads id=4902558352 class="footway" | Line parts=1 pts=2 geom#2ae489d2f91407d1
+roads id=4902558362 class="footway" | Line parts=1 pts=4 geom#8ceab6b8a347c714
+roads id=4902558372 class="footway" | Line parts=1 pts=3 geom#57efc68425d4415a
+roads id=4902558382 class="footway" | Line parts=1 pts=2 geom#2e122d968d7b1495
+roads id=4902558392 class="footway" | Line parts=1 pts=4 geom#87e41fe03890dd63
+roads id=4902558402 class="footway" | Line parts=1 pts=2 geom#7b4ae128641235b5
+roads id=4902558412 class="footway" | Line parts=1 pts=2 geom#1f31e9f9e8b0b995
+roads id=4902558422 class="footway" | Line parts=1 pts=4 geom#41c548830a76396a
+roads id=4902558432 class="footway" | Line parts=1 pts=2 geom#f4d26598856d54a1
+roads id=4902558442 class="footway" | Line parts=1 pts=3 geom#c56f2627eb7d2f5e
+roads id=4902558452 class="footway" | Line parts=1 pts=2 geom#a6ff3c972c6657c1
+roads id=4902558462 class="footway" | Line parts=1 pts=12 geom#fbb5d616d4fdbdc4
+roads id=4902558472 class="footway" | Line parts=1 pts=3 geom#0f15f6f8c570d3fc
+roads id=4902558482 class="footway" | Line parts=1 pts=2 geom#9d2283cc987cd94d
+roads id=4902558492 class="footway" | Line parts=1 pts=14 geom#f204b4b3feeacb27
+roads id=4918007202 class="footway" | Line parts=1 pts=5 geom#6973642e1988f54d
+roads id=4918007212 class="footway" | Line parts=1 pts=7 geom#530dc071df04cb18
+roads id=4918007222 class="footway" | Line parts=1 pts=5 geom#09ee9a9d2efe4b65
+roads id=4918007232 class="footway" | Line parts=1 pts=4 geom#f76e0a35a3b4d2d5
+roads id=4918007242 class="footway" | Line parts=1 pts=5 geom#8e6fd7e21a6b3df8
+roads id=4918007252 class="footway" | Line parts=1 pts=4 geom#8fa6f6042cc488e8
+roads id=5068494792 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=2 geom#a109db82c2ad9bb3
+roads id=5078657762 class="footway" | Line parts=1 pts=5 geom#a0c656caedb0074f
+roads id=5460045372 class="footway" | Line parts=1 pts=2 geom#3ebd5477c69ebd3d
+roads id=5460045392 class="footway" | Line parts=1 pts=8 geom#58dfbcf0e2644b36
+roads id=5460045402 class="footway" | Line parts=1 pts=2 geom#ac1b7c7f9ec65595
+roads id=5460045412 class="footway" | Line parts=1 pts=2 geom#75fe47be7dd9ae31
+roads id=5460045422 class="footway" | Line parts=1 pts=2 geom#1d2ad48ee21e4dc2
+roads id=5460045432 class="footway" | Line parts=1 pts=3 geom#c6ed071afdef090b
+roads id=5460045442 class="footway" | Line parts=1 pts=2 geom#f27ce32b4465210c
+roads id=5460045452 class="footway" | Line parts=1 pts=2 geom#d9dddb2bb29ac55e
+roads id=5460045462 class="footway" | Line parts=1 pts=2 geom#7da6daf570c628fb
+roads id=5460045472 class="footway" | Line parts=1 pts=2 geom#e62911bb3bbc39e5
+roads id=5460045482 class="footway" | Line parts=1 pts=2 geom#727250314738711a
+roads id=5460045492 brunnel="bridge" class="footway" layer=1 | Line parts=1 pts=2 geom#99da5bf4ab3bcccf
+roads id=5460045502 class="footway" | Line parts=1 pts=2 geom#7b9a2dd58233a4af
+roads id=5460045512 class="footway" | Line parts=1 pts=3 geom#4fdf5bf61fcb43da
+roads id=5460045522 class="footway" | Line parts=1 pts=2 geom#b1afd24aefb640ac
+roads id=5460076462 class="footway" | Line parts=1 pts=2 geom#21fd3f837dd9f7e7
+roads id=5460076482 brunnel="bridge" class="footway" layer=1 | Line parts=1 pts=2 geom#e3eead244782efa7
+roads id=5460076492 class="footway" | Line parts=1 pts=2 geom#91412ae24f77ad8e
+roads id=5460076502 class="footway" | Line parts=1 pts=2 geom#11dcac2a09540505
+roads id=5460076512 class="footway" | Line parts=1 pts=3 geom#daf1b7df551afed9
+roads id=5460076522 class="footway" | Line parts=1 pts=6 geom#d449e5663e392a88
+roads id=5460076532 class="footway" | Line parts=1 pts=6 geom#8fe987c08031776c
+roads id=5460076562 class="footway" | Line parts=1 pts=7 geom#27797426291d3979
+roads id=5460076572 class="footway" | Line parts=1 pts=2 geom#31f13ce088511ab9
+roads id=5460131252 class="footway" | Line parts=1 pts=2 geom#3d3d45f41c3e0b6a
+roads id=5460131262 class="footway" | Line parts=1 pts=2 geom#715b2221cdec4a80
+roads id=5460131272 class="footway" | Line parts=1 pts=2 geom#9daa6a8bf99e1896
+roads id=5460131282 class="footway" | Line parts=1 pts=9 geom#5630972366e3a1b3
+roads id=5460131292 class="footway" | Line parts=1 pts=2 geom#4df1b313b0da9595
+roads id=5460131302 class="footway" | Line parts=1 pts=2 geom#03be81010cbe779a
+roads id=5460131312 class="footway" | Line parts=1 pts=2 geom#96fe015b19fc0637
+roads id=5460131322 class="footway" | Line parts=1 pts=2 geom#3ab92399dc12ace9
+roads id=5460131332 class="footway" | Line parts=1 pts=3 geom#37256b56b36d0e39
+roads id=5460131342 class="footway" | Line parts=1 pts=2 geom#e88e9271f112de59
+roads id=5460131352 class="footway" | Line parts=1 pts=2 geom#0843ccc17c9d5066
+roads id=5460131362 class="footway" | Line parts=1 pts=4 geom#15acbdbc83a31380
+roads id=5460131372 class="footway" | Line parts=1 pts=2 geom#a36fcaaec4d8ea31
+roads id=5460131382 class="footway" | Line parts=1 pts=4 geom#855109b0c572424f
+roads id=5460131392 class="footway" | Line parts=1 pts=2 geom#cd8e3859b43e8764
+roads id=5460131402 class="footway" | Line parts=1 pts=2 geom#284e5e812b0df7b1
+roads id=5460131412 class="footway" | Line parts=1 pts=2 geom#95c7505299638ced
+roads id=5460131422 class="footway" | Line parts=1 pts=2 geom#f89b7d5c741918b0
+roads id=5460131432 class="footway" | Line parts=1 pts=2 geom#225ce126fe066c2f
+roads id=5460131442 class="footway" | Line parts=1 pts=2 geom#2f34b740098c4cbd
+roads id=5460159202 class="footway" | Line parts=1 pts=2 geom#d8611b45a352bae6
+roads id=5460159232 class="footway" | Line parts=1 pts=2 geom#cf925d50df7161f8
+roads id=5460248062 class="footway" | Line parts=1 pts=11 geom#0dfcac392bf2a0a1
+roads id=5460248072 class="footway" | Line parts=1 pts=2 geom#9b9be6afea78bf0a
+roads id=5460248082 class="footway" | Line parts=1 pts=2 geom#9bbe2ea6e198c202
+roads id=5460248092 class="footway" | Line parts=1 pts=2 geom#d3143f4db8cdf12c
+roads id=5460248102 class="footway" | Line parts=1 pts=2 geom#2e6f126b8ebfd3e6
+roads id=5460248112 class="footway" | Line parts=1 pts=2 geom#e44f428c40585560
+roads id=5460248122 class="footway" | Line parts=1 pts=2 geom#244b2d20be8f8565
+roads id=5461131132 class="footway" | Line parts=1 pts=8 geom#0ae9de86c22ee79d
+roads id=5461131142 class="footway" | Line parts=1 pts=14 geom#bed78442f7d6e8a8
+roads id=5461131152 class="footway" | Line parts=1 pts=2 geom#712724f8f6f88ca2
+roads id=5461131162 class="footway" | Line parts=1 pts=2 geom#96c7a6811c1e1bdf
+roads id=5461131172 class="footway" | Line parts=1 pts=9 geom#8443a38df3d85b22
+roads id=5461131182 class="footway" | Line parts=1 pts=2 geom#83d6579daa691db0
+roads id=5461131192 class="footway" | Line parts=1 pts=4 geom#700d097f2ba10aa9
+roads id=5461131202 class="footway" | Line parts=1 pts=2 geom#6da35913451e74ce
+roads id=5461131212 class="footway" | Line parts=1 pts=2 geom#8287b5e0eb3f7501
+roads id=5461131222 class="footway" | Line parts=1 pts=2 geom#632401fb5784cff7
+roads id=5461131232 class="footway" | Line parts=1 pts=2 geom#3246377086872611
+roads id=5461180052 class="footway" | Line parts=1 pts=2 geom#2e2d67038db8abb2
+roads id=5461180072 class="footway" | Line parts=1 pts=3 geom#8893d0fb1c4441b8
+roads id=5461180092 class="footway" | Line parts=1 pts=3 geom#20914ec9bfb2547c
+roads id=5461180112 class="footway" | Line parts=1 pts=2 geom#ace1df9e951fa8a4
+roads id=5461180132 class="footway" | Line parts=1 pts=2 geom#b8215a3081e7c6e3
+roads id=5461180212 class="footway" | Line parts=1 pts=6 geom#b7fbaa93eb9a0e18
+roads id=5461180242 class="footway" | Line parts=1 pts=2 geom#1f447acbce01fd28
+roads id=5461180262 class="footway" | Line parts=1 pts=2 geom#06502ed62910f1d0
+roads id=5461180652 class="footway" | Line parts=1 pts=8 geom#060541893175c535
+roads id=5461193982 class="footway" | Line parts=1 pts=6 geom#cb81d4f89448a255
+roads id=5461234432 class="footway" | Line parts=1 pts=2 geom#9efe1657d1fa01b8
+roads id=5461234452 class="footway" | Line parts=1 pts=2 geom#791f469cf6c39196
+roads id=5461234462 class="footway" | Line parts=1 pts=2 geom#b737905246a93ba8
+roads id=5461234472 class="footway" | Line parts=1 pts=2 geom#b00f62a650f184c0
+roads id=5461234492 class="footway" | Line parts=1 pts=2 geom#d3d8ab0268642fa0
+roads id=5461234502 class="footway" | Line parts=1 pts=2 geom#3ad5148883a458f1
+roads id=5461234522 class="footway" | Line parts=1 pts=2 geom#b6bafce25e01c833
+roads id=5461234532 class="footway" | Line parts=1 pts=2 geom#b3fea984ecba3d6b
+roads id=6193014812 class="footway" | Line parts=1 pts=2 geom#f66aa5787a1a8a87
+roads id=6193014822 class="footway" | Line parts=1 pts=2 geom#5c32888475ad6c1a
+roads id=6193014832 class="footway" | Line parts=1 pts=2 geom#db600f8c6f303fda
+roads id=6193014842 class="footway" | Line parts=1 pts=2 geom#0938f6d4e52aae86
+roads id=6193165892 class="footway" | Line parts=1 pts=2 geom#e13336e22e7f2e44
+roads id=6193165912 class="footway" | Line parts=1 pts=2 geom#4d54654b085725bb
+roads id=6193218612 class="footway" | Line parts=2 pts=6 geom#8d91c1d67db51d83
+roads id=6193218622 class="footway" | Line parts=1 pts=2 geom#bfccb1460b73ba1d
+roads id=6193218632 class="footway" | Line parts=1 pts=2 geom#0bf55148729896a7
+roads id=6193218652 class="footway" | Line parts=1 pts=2 geom#3bfa0464b6297cde
+roads id=6258724742 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#3d78ac13b40e7be2
+roads id=6258724772 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#7a97d764ac2e96af
+roads id=6258724782 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#4b47c3df456e8e76
+roads id=6258724792 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#f5b1d9de69ecdbe4
+roads id=6417185242 class="footway" | Line parts=1 pts=11 geom#2510e47db9ab0a77
+roads id=6417185252 class="service" oneway=true | Line parts=1 pts=2 geom#f76fbd1f13ca13ba
+roads id=6417185262 class="service" oneway=true | Line parts=1 pts=6 geom#d7f97d75160be8da
+roads id=6417185272 class="service" oneway=true | Line parts=1 pts=2 geom#c31443e083b9e30d
+roads id=6417185292 class="footway" | Line parts=1 pts=2 geom#fdaa2cee2c3f93ee
+roads id=6417185302 class="footway" | Line parts=1 pts=2 geom#fe31a0700d786745
+roads id=6417190552 class="footway" | Line parts=1 pts=7 geom#cc9ffc9b06fe3f36
+roads id=6417190562 class="footway" | Line parts=1 pts=11 geom#8f8aebbb94e18dee
+roads id=6417190572 class="footway" | Line parts=1 pts=2 geom#3a8ed9df3bbe06f7
+roads id=6418955292 class="footway" | Line parts=1 pts=7 geom#f6bbe61f5bafbdad
+roads id=6418955302 class="footway" | Line parts=1 pts=2 geom#a9cfa31e5998c83e
+roads id=6418955312 class="footway" | Line parts=1 pts=2 geom#678521d1968cc157
+roads id=6418995182 class="footway" | Line parts=1 pts=10 geom#2391bb2a2b40dd77
+roads id=6418995282 class="footway" | Line parts=1 pts=2 geom#38ee298685125e01
+roads id=6418995312 class="footway" | Line parts=1 pts=2 geom#03e03d8f0f2ea019
+roads id=6419002812 class="footway" | Line parts=1 pts=2 geom#4be46cee2738a9b4
+roads id=6419002822 class="footway" | Line parts=1 pts=15 geom#3557e92cf5367c11
+roads id=6419002832 class="footway" | Line parts=1 pts=2 geom#75f32b1396b578aa
+roads id=6465984042 class="footway" | Line parts=1 pts=8 geom#58fccd8860487bdf
+roads id=6465984052 class="footway" | Line parts=1 pts=2 geom#c8cb7c54a40d4ea4
+roads id=6465984062 class="footway" | Line parts=1 pts=2 geom#55ad3424bca05ccd
+roads id=6465984072 class="footway" | Line parts=1 pts=2 geom#a672ebdfbae8e75d
+roads id=6465984082 class="footway" | Line parts=1 pts=2 geom#70dbeb99583a7f2c
+roads id=6503662822 class="footway" | Line parts=1 pts=18 geom#2c523deb47f4ee43
+roads id=6503662852 class="footway" | Line parts=1 pts=2 geom#09dc1561acf5f680
+roads id=6503662872 class="footway" | Line parts=1 pts=2 geom#0efbf09c5b061e80
+roads id=6508131582 class="footway" | Line parts=1 pts=2 geom#9de8aa8ddf098e97
+roads id=6508131592 class="footway" | Line parts=1 pts=2 geom#b10f6f2b3d0b576c
+roads id=6508131602 class="footway" | Line parts=1 pts=2 geom#dce2a65ee70ba3f9
+roads id=6513939752 class="footway" | Line parts=1 pts=10 geom#891106b99eb1ab37
+roads id=6513939782 class="footway" | Line parts=1 pts=2 geom#fa20234a5af452cd
+roads id=6513939802 class="footway" | Line parts=1 pts=2 geom#6146cba4104b5a55
+roads id=6513939822 class="footway" | Line parts=1 pts=2 geom#3bc7c54e8be89812
+roads id=6513939852 class="footway" | Line parts=1 pts=2 geom#51c38a6ab9631050
+roads id=6525241042 class="footway" | Line parts=1 pts=9 geom#e39e8f6ca15de5b0
+roads id=6525241052 class="footway" | Line parts=1 pts=2 geom#79e03d9300c1a622
+roads id=6525241062 class="footway" | Line parts=1 pts=2 geom#bd9f9723339cd5f4
+roads id=6525241072 class="footway" | Line parts=1 pts=2 geom#2d129256183bc19b
+roads id=6525241082 class="footway" | Line parts=1 pts=2 geom#727ff3a26b160963
+roads id=6878846002 class="path" | Line parts=1 pts=2 geom#9aa5837c6ba25d27
+roads id=6960347932 class="footway" | Line parts=1 pts=2 geom#ca62646e796d691d
+roads id=6960347942 class="footway" | Line parts=1 pts=2 geom#c6aa4e288024e95b
+roads id=6960347952 class="footway" | Line parts=1 pts=2 geom#7f59de00e7fb84f0
+roads id=6960347962 class="footway" | Line parts=1 pts=2 geom#bf69489b46841a7e
+roads id=6960347972 class="footway" | Line parts=1 pts=2 geom#a05c2fef0e0c12c3
+roads id=6960347982 class="footway" | Line parts=1 pts=2 geom#e1b29626714f1e8a
+roads id=6960347992 class="footway" | Line parts=1 pts=2 geom#e23af8abd8dbe4bd
+roads id=6960348002 class="footway" | Line parts=1 pts=2 geom#151e14acce9589d0
+roads id=6960348012 class="footway" | Line parts=1 pts=2 geom#b07e08212df02c84
+roads id=6960348022 class="footway" | Line parts=1 pts=2 geom#359dbd04da9f4cfd
+roads id=6960348032 class="footway" | Line parts=1 pts=2 geom#ae000cbba40ad169
+roads id=6960647732 class="footway" | Line parts=1 pts=2 geom#8c236eb5ec6d8530
+roads id=6960647742 class="footway" | Line parts=1 pts=2 geom#769f9c8a2f6c5c3b
+roads id=6960647752 class="footway" | Line parts=1 pts=2 geom#ac6aa87b977f9211
+roads id=7173726002 class="footway" | Line parts=2 pts=5 geom#f388b8833aec404c
+roads id=7173726032 class="steps" | Line parts=1 pts=2 geom#beab8e49509c9def
+roads id=7580148062 class="footway" | Line parts=1 pts=2 geom#3803b55ce364375a
+roads id=7580148092 class="footway" | Line parts=1 pts=2 geom#96064e13652ab8e7
+roads id=7580628022 class="footway" | Line parts=1 pts=2 geom#6f963a1abcbc611b
+roads id=7580628032 class="footway" | Line parts=1 pts=2 geom#070e9ecb1d3c15cf
+roads id=8452176892 class="service" | Line parts=1 pts=2 geom#a6e5c9fbae58cf8d
+roads id=8455001392 class="footway" | Line parts=1 pts=2 geom#6b8339c0a55bdb38
+roads id=8455001422 class="footway" | Line parts=1 pts=2 geom#92668a9934b763f4
+roads id=9410416402 class="steps" | Line parts=1 pts=9 geom#c476ebdc7dcf31a7
+roads id=9606255502 class="service" | Line parts=1 pts=3 geom#593aa1f9df6d095a
+roads id=9606255512 class="service" | Line parts=1 pts=2 geom#439aaf048dd17ec1
+roads id=9666120912 brunnel="bridge" class="footway" layer=1 | Line parts=1 pts=2 geom#c6b6867f6c36b7ba
+roads id=9666120922 class="footway" | Line parts=1 pts=3 geom#83381c5ddbe8b8e4
+roads id=9666120952 class="footway" | Line parts=1 pts=4 geom#7d000d873134d662
+roads id=9666120962 brunnel="bridge" class="footway" layer=1 | Line parts=1 pts=2 geom#422d9a3bb0495acf
+roads id=9669047912 class="footway" | Line parts=1 pts=2 geom#90f6db0fc5b36f6f
+roads id=9669047932 class="steps" | Line parts=1 pts=2 geom#7d9e1d9beafdd390
+roads id=9669047942 class="steps" | Line parts=1 pts=2 geom#52eb0e88aa23a30a
+roads id=9669047952 class="steps" | Line parts=1 pts=2 geom#3614f44d0183c5cf
+roads id=9672204182 class="service" oneway=true | Line parts=1 pts=2 geom#293e5000410396ac
+roads id=9672204192 brunnel="tunnel" class="service" layer=-1 oneway=true | Line parts=1 pts=2 geom#3107c1ed20b8523a
+roads id=9672204202 class="service" oneway=true | Line parts=1 pts=2 geom#2339c115fe8a0279
+roads id=9672204212 brunnel="tunnel" class="service" layer=-1 oneway=true | Line parts=1 pts=2 geom#ed6d6d55a7108b25
+roads id=9758802142 class="footway" | Line parts=1 pts=3 geom#9986ed8cf36ea671
+roads id=9853832262 class="footway" | Line parts=1 pts=3 geom#f452f04ec1125961
+roads id=9856795822 class="footway" | Line parts=1 pts=2 geom#e7227d23945a31c5
+roads id=9856795832 class="footway" | Line parts=1 pts=2 geom#298ce2adb7ddc109
+roads id=9856795852 class="footway" | Line parts=1 pts=2 geom#9635149de6658c28
+roads id=10637967872 class="steps" | Line parts=1 pts=2 geom#bff17bd3c7903014
+roads id=10637967882 class="footway" | Line parts=1 pts=2 geom#897bbdcfdb068bc4
+roads id=10664229512 class="footway" | Line parts=1 pts=5 geom#da515c4c86ccb744
+roads id=10685344642 class="footway" | Line parts=1 pts=2 geom#d6c681ce017ee098
+roads id=10685344652 class="footway" | Line parts=1 pts=3 geom#bb3aadeceb0e2104
+roads id=10798974072 class="steps" | Line parts=1 pts=7 geom#7a25a3d17b0ee3ef
+roads id=10798974082 class="steps" | Line parts=1 pts=4 geom#38bbdf0bc4fba820
+roads id=10798974092 class="footway" | Line parts=1 pts=2 geom#8620ffa1740bbe4d
+roads id=10798974102 class="footway" | Line parts=1 pts=3 geom#865da2f4a23de2c8
+roads id=10994734722 class="footway" | Line parts=1 pts=3 geom#7f9a4b1152d7129f
+roads id=10994734732 class="footway" | Line parts=1 pts=3 geom#e6e64d50e1be92ac
+roads id=11171282472 class="footway" | Line parts=1 pts=10 geom#21151858a5034b0d
+roads id=11171282502 class="footway" | Line parts=1 pts=2 geom#2613d77e7504a4f0
+roads id=11171282512 class="footway" | Line parts=1 pts=2 geom#74fbf35707650ae7
+roads id=11171282522 class="footway" | Line parts=1 pts=2 geom#8b5455ea96389a7b
+roads id=11308731402 class="service" | Line parts=1 pts=2 geom#d6bab0b915087870
+roads id=11308731412 class="service" | Line parts=1 pts=2 geom#f54c10786c287319
+roads id=11308731422 class="service" | Line parts=1 pts=2 geom#75d572d2e9425e03
+roads id=11308731432 class="service" | Line parts=1 pts=2 geom#1edcf3c9f42745fc
+roads id=11308731442 class="service" | Line parts=1 pts=2 geom#b6fa7911e9231b82
+roads id=11308731452 class="service" | Line parts=1 pts=2 geom#e021ea3d773d646a
+roads id=11308731462 class="service" | Line parts=1 pts=2 geom#240590db3bf3e333
+roads id=11308731472 class="service" | Line parts=1 pts=2 geom#458f0876f1077bf7
+roads id=11308731482 class="service" | Line parts=1 pts=2 geom#1e715c9640b03296
+roads id=11308731492 class="service" | Line parts=1 pts=2 geom#2a9ea175047e3a3e
+roads id=11308731502 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=3 geom#d486e8af45a43045
+roads id=11308731512 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=2 geom#98fb51596335c0a3
+roads id=11308731522 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=2 geom#a449b0e541083a37
+roads id=11308731532 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=2 geom#804a8842f7a5ca93
+roads id=11308731542 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=2 geom#a63fa6d17e02ac6a
+roads id=11308731552 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=2 geom#bd592ae5c18907b9
+roads id=11308731562 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=2 geom#455f877073a1ff7f
+roads id=11308731572 class="service" name="札幌ターミナル" oneway=true | Line parts=1 pts=2 geom#9ad18cae78ddb3d8
+roads id=11630340512 class="footway" | Line parts=1 pts=4 geom#af9cf3ae9861add1
+roads id=11630340522 class="footway" | Line parts=1 pts=2 geom#65ad7899d1c166b6
+roads id=12655064782 class="service" | Line parts=1 pts=2 geom#980fd4baba308850
+roads id=13061526102 class="footway" | Line parts=1 pts=2 geom#51fb05f8ce96188f
+roads id=13061526112 class="footway" | Line parts=1 pts=2 geom#167a1203bdd1231e
+roads id=13061526122 class="footway" | Line parts=1 pts=2 geom#e3332a7df8ed9032
+roads id=13332839752 class="footway" | Line parts=1 pts=2 geom#4b890d3f1a914560
+roads id=13332839762 class="footway" layer=1 | Line parts=1 pts=3 geom#2337d61e046e9dd9
+roads id=13332839772 class="steps" | Line parts=1 pts=2 geom#f05a0c750506576e
+roads id=13332839782 class="steps" | Line parts=1 pts=2 geom#2aaa6f15d99e1593
+roads id=13332839792 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#62c6ede3c6fee7ae
+roads id=13332839802 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#311ab3d2cddb825d
+roads id=13332839812 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#54e420a2161a5f94
+roads id=13332839822 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#8ee61bd919d8370e
+roads id=13332840082 class="footway" layer=1 | Line parts=1 pts=2 geom#77de71dc9c80318c
+roads id=13332840092 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#93bc4c34504eb51d
+roads id=13332840262 brunnel="tunnel" class="pedestrian" layer=-1 | Line parts=1 pts=2 geom#1adc49eb70804c2c
+roads id=13332840282 class="footway" | Line parts=1 pts=2 geom#698fb9952318391e
+roads id=13332840302 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#fc1fcabf58d98182
+roads id=13332840312 class="steps" | Line parts=1 pts=6 geom#ba9cb09d82558846
+roads id=13332840322 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#3f20791afe2fa967
+roads id=13332840342 class="footway" | Line parts=1 pts=2 geom#814e4f508b091beb
+roads id=13847864512 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#ee643d42b1255b10
+roads id=14535742602 class="footway" | Line parts=1 pts=2 geom#79fc5915733c391e
+roads id=14535749642 brunnel="tunnel" class="footway" layer=-1 | Line parts=1 pts=2 geom#66e0bc22dadba27f
+roads id=14535749652 class="footway" | Line parts=1 pts=2 geom#e834840efdbc7076
+roads id=14579919352 class="footway" | Line parts=1 pts=4 geom#8c7d139ae72a2a92
+roads id=14579919362 class="footway" | Line parts=1 pts=2 geom#314c33a5d418ddc1
+roads id=14579919372 class="footway" | Line parts=1 pts=5 geom#85398d71d3f144d7
+roads id=14579919382 class="footway" | Line parts=1 pts=2 geom#a05930af9a3d84a0
+roads id=14580111492 class="footway" | Line parts=1 pts=2 geom#8f977150b34eff0a
+roads id=14580111502 class="footway" | Line parts=1 pts=2 geom#6856e62157e920bd
+roads id=14580111512 class="footway" | Line parts=1 pts=4 geom#a3c203a4175657e4
+roads id=14580111522 class="footway" | Line parts=1 pts=2 geom#59caf5040e6c709f
+roads id=14585112482 class="footway" | Line parts=1 pts=2 geom#793b9bfb13e152a6
+roads id=14585112572 class="footway" | Line parts=1 pts=2 geom#f0610e3270ec1cc6
+roads id=14677386482 class="footway" | Line parts=1 pts=7 geom#68a56ba598519f81
+roads id=14677386492 class="footway" | Line parts=1 pts=2 geom#01066db2c4dd82be
+roads id=14788107992 class="footway" | Line parts=1 pts=2 geom#b17e5845b6586aef
+roads id=14788108002 class="footway" | Line parts=1 pts=2 geom#c5a4e4606f950ad5
+roads id=14788108012 class="footway" | Line parts=1 pts=2 geom#a8dd0ddcf984199a
+roads id=14788108022 class="footway" | Line parts=1 pts=5 geom#e248d4e0600d2461
+roads id=14788108032 class="footway" | Line parts=1 pts=2 geom#a42f536b34591b58
+roads id=14788108042 class="footway" | Line parts=1 pts=2 geom#72bd8738807cd883
+roads id=14788108052 class="footway" | Line parts=1 pts=3 geom#249076919c113b90
+roads id=14788108062 class="footway" | Line parts=1 pts=2 geom#3fd19be5721d02f0
+roads id=14788108072 class="footway" | Line parts=1 pts=2 geom#87b809524cbda610
+roads id=14788108082 class="footway" | Line parts=1 pts=2 geom#fcf41e9a9752fbd9
+roads id=14788108092 class="footway" | Line parts=1 pts=4 geom#c40e67f6b9bb5d7c
+roads id=14788108102 class="footway" | Line parts=1 pts=2 geom#fb976e647c95cff1
+roads id=14976776472 class="footway" | Line parts=1 pts=5 geom#c0f769dd28d00b08
+roads id=14976776482 class="footway" | Line parts=1 pts=2 geom#af3816f44f911df4
+roads id=15115012672 class="service" oneway=true | Line parts=1 pts=4 geom#4b4ba8e52aa4af44
+roads id=15115012682 class="service" oneway=true | Line parts=1 pts=2 geom#4be5c79788e8305d
+roads id=15239833802 class="footway" | Line parts=1 pts=3 geom#438b974b8394e872
+roads id=15242966932 class="footway" | Line parts=1 pts=4 geom#0f33574a1b313256
+roads id=15254669262 class="footway" | Line parts=1 pts=2 geom#f9ca9b9941eeeb3a
+roads id=15525716672 class="footway" | Line parts=1 pts=2 geom#8454115700a19349
+roads id=15651805932 class="footway" | Line parts=1 pts=2 geom#d8f85376c86d1046
+roads id=15651805942 class="footway" | Line parts=1 pts=2 geom#83d00ae91530bc70
+roads id=15651805952 class="footway" | Line parts=1 pts=6 geom#3fa9a1bb771abe56
+roads id=15706773172 class="footway" | Line parts=1 pts=3 geom#fd065abb30bee183
+roads id=15706773182 class="footway" | Line parts=1 pts=2 geom#d7ca3e1c18a72979
+roads id=15716194012 class="service" oneway=true | Line parts=1 pts=2 geom#a9f8af157d6563a2
+roads id=15724363452 class="service" | Line parts=1 pts=2 geom#c83045ad1f650119
+roads id=15739349312 class="footway" | Line parts=1 pts=2 geom#b9afcb0dddda9a97
+roads id=15739349322 class="footway" | Line parts=1 pts=2 geom#daf78f30d8622c06
+roads id=15739407292 class="footway" layer=-1 | Line parts=1 pts=2 geom#15924608718cbe5a
+roads id=15739407302 class="footway" layer=-1 | Line parts=1 pts=2 geom#e02a7e11db1db9d0
+roads id=15747061452 class="service" | Line parts=1 pts=2 geom#169068082fc2daed
+roads id=15747061482 class="footway" | Line parts=1 pts=2 geom#3623be731a4bd78f
+roads id=15747061502 class="footway" | Line parts=1 pts=4 geom#e3234bedec8c55d4
+roads id=15747061512 class="footway" | Line parts=1 pts=2 geom#fd6d624ebec9684b
+roads id=15752523272 class="footway" | Line parts=1 pts=2 geom#aa3272d2f26a7943
+roads id=15752523282 class="footway" | Line parts=1 pts=2 geom#28183cfa00ca81f0
+roads id=15752523292 class="footway" | Line parts=1 pts=2 geom#620b5c98cbd6e2d8
+roads id=15752523302 class="footway" | Line parts=1 pts=2 geom#aa0ddc96e3d381ff
+roads id=15760686182 class="footway" | Line parts=1 pts=4 geom#c1a5ee89c8238071
+roads id=15760686192 class="footway" | Line parts=1 pts=2 geom#f209da643fea3026
+roads id=15760686202 class="footway" | Line parts=1 pts=2 geom#cb89a129fc34a3e5
+roads id=15760686212 class="footway" | Line parts=1 pts=5 geom#aa6a48a7c3738ed4
+roads id=15760686222 class="footway" | Line parts=1 pts=2 geom#907ba834df94e77a
+roads id=15760686232 class="footway" | Line parts=1 pts=2 geom#de35292f7232a375
+roads id=15760686242 class="footway" | Line parts=1 pts=4 geom#2bfd32af8c90d2d2
+roads id=15760686252 class="footway" | Line parts=1 pts=2 geom#65a3448bd95782a0
+roads id=15766508312 class="footway" | Line parts=1 pts=3 geom#1f91bb29c4fe1398
+roads id=15766508322 class="footway" | Line parts=1 pts=2 geom#bbb2c8957395dd7f
+roads id=15770489402 class="footway" | Line parts=1 pts=2 geom#4bf769725eba9b9c
+roads id=15770489412 class="footway" | Line parts=1 pts=3 geom#471dab82515c0796
+roads id=15770489422 class="footway" | Line parts=1 pts=3 geom#d2e3fa86dbc3a47e
+roads id=15770489432 class="footway" | Line parts=1 pts=3 geom#69b3134be8badcff
+roads id=15770489442 class="footway" | Line parts=1 pts=2 geom#9bd5204d3e5131f9
+roads id=15770489452 class="footway" | Line parts=1 pts=2 geom#52dcafe65160ec8b
+roads id=383145412 class="unclassified" name="高架側道3号線" | Line parts=1 pts=5 geom#bd8aea9ede57c7d7
+roads id=390273782 class="residential" | Line parts=1 pts=2 geom#b525b9f3579965ab
+roads id=955166902 class="residential" oneway=true | Line parts=1 pts=2 geom#72784a1901a80e6f
+roads id=955166922 class="residential" | Line parts=1 pts=2 geom#1b918fb31b07a49e
+roads id=1715821192 class="residential" | Line parts=1 pts=2 geom#5d33f812175ebd4d
+roads id=1897794182 class="unclassified" oneway=false | Line parts=1 pts=2 geom#d8dabb35b94ab2d6
+roads id=1904436812 class="residential" oneway=true | Line parts=1 pts=2 geom#b9d589daa3ad9485
+roads id=3770847292 class="residential" oneway=true | Line parts=1 pts=2 geom#5de110305ea36a99
+roads id=6474154872 class="residential" | Line parts=1 pts=2 geom#900a817fe97020cf
+roads id=9857898642 class="residential" | Line parts=1 pts=2 geom#88ef0adba11613a8
+roads id=9857898652 class="residential" | Line parts=1 pts=2 geom#57a64a70015ddb82
+roads id=10997636702 class="residential" | Line parts=1 pts=2 geom#c18ceb16132f99da
+roads id=11309061922 class="residential" oneway=true | Line parts=1 pts=2 geom#1aacb520c4f105f7
+roads id=11309061942 class="residential" oneway=true | Line parts=1 pts=2 geom#5e384eb8303ba339
+roads id=308778732 class="tertiary" | Line parts=1 pts=4 geom#6c81af0781657967
+roads id=363314772 class="tertiary" | Line parts=1 pts=2 geom#fcc13a428800b681
+roads id=370371292 class="tertiary" oneway=true | Line parts=1 pts=2 geom#1aaffefc3c2f610c
+roads id=373737832 class="tertiary" name="北2条通" | Line parts=1 pts=2 geom#ab5856aa28efd036
+roads id=390273402 class="tertiary" oneway=true | Line parts=1 pts=2 geom#2b46b7db7514d71a
+roads id=955166832 class="tertiary" name="創成トンネル" oneway=true | Line parts=1 pts=3 geom#aa07c7b7837ec625
+roads id=955166842 class="tertiary" name="創成トンネル" oneway=true | Line parts=1 pts=3 geom#fa388f899851133d
+roads id=955166882 brunnel="tunnel" class="tertiary" layer=-1 name="創成トンネル" oneway=true | Line parts=1 pts=2 geom#8315fb2243b7cae9
+roads id=955166912 brunnel="tunnel" class="tertiary" layer=-1 name="創成トンネル" oneway=true | Line parts=1 pts=2 geom#2c1cffec2383855b
+roads id=955166932 brunnel="tunnel" class="tertiary" layer=-1 name="創成トンネル" oneway=true | Line parts=1 pts=2 geom#ea8d7f13df9a8cf5
+roads id=955166962 brunnel="tunnel" class="tertiary" layer=-1 name="創成トンネル" oneway=true | Line parts=1 pts=2 geom#f8dbbd610ce0056b
+roads id=1542881372 class="tertiary" | Line parts=1 pts=2 geom#d482eea6d4b23a92
+roads id=1557839672 class="tertiary" oneway=true | Line parts=1 pts=2 geom#05cc73e9369476b9
+roads id=1557868792 class="tertiary" oneway=true | Line parts=1 pts=5 geom#151d07407ba1a873
+roads id=2198568252 class="tertiary" name="北4条通" | Line parts=1 pts=2 geom#ff3ee8b6f9a4f54f
+roads id=2198568262 class="tertiary" | Line parts=1 pts=2 geom#55188e3131a0ad85
+roads id=2198589142 class="tertiary" oneway=true | Line parts=1 pts=3 geom#e38d17110dffe870
+roads id=2198589282 class="tertiary" oneway=true | Line parts=1 pts=2 geom#2ef7c3e1f08e543a
+roads id=2198589322 class="tertiary" oneway=true | Line parts=1 pts=2 geom#370c3b60597d0abc
+roads id=2203284462 class="tertiary" | Line parts=1 pts=2 geom#fa44b36a55396db4
+roads id=2203328162 class="tertiary" oneway=true | Line parts=1 pts=2 geom#115190d4593a11c1
+roads id=2203328192 class="tertiary" oneway=true | Line parts=1 pts=2 geom#f53c64a654d7c3eb
+roads id=2203328352 class="tertiary" name="北3条通" | Line parts=1 pts=2 geom#1c4bd5e361bf7082
+roads id=2209719072 class="tertiary" name="北3条通" | Line parts=1 pts=2 geom#c12a00b1a5de34d2
+roads id=2213386882 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#e338acfeadb9b35b
+roads id=2213386922 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#f4d2c18c822a5d52
+roads id=2326085012 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#6a22f10225ec4783
+roads id=2326085042 class="tertiary" | Line parts=1 pts=2 geom#cbbb651b250a1c7a
+roads id=4856056212 class="tertiary" name="北3条通" | Line parts=1 pts=2 geom#451fa10d7f2ee08c
+roads id=6794793392 class="tertiary" name="北3条通" | Line parts=1 pts=2 geom#281d7dae0950a161
+roads id=6794793512 brunnel="bridge" class="tertiary" layer=1 name="北三条橋" | Line parts=1 pts=2 geom#203f718158cf1f15
+roads id=8455001362 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#8c0ee69a57f94a2f
+roads id=8455001382 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#138595c9e21e4bfc
+roads id=8455001482 class="tertiary" | Line parts=1 pts=2 geom#e89973a5730b488f
+roads id=8455001492 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#6891521fa6e8c952
+roads id=8455001502 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#5bb3aa2fb34069fd
+roads id=8455001512 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#e8ffcb09b59dc126
+roads id=8455001552 brunnel="bridge" class="tertiary" layer=1 name="北四条橋" | Line parts=1 pts=2 geom#80d820fef5819659
+roads id=8455001562 class="tertiary" | Line parts=1 pts=2 geom#8a22da3f1d61d386
+roads id=8455001572 brunnel="bridge" class="tertiary" layer=1 name="北五条橋" | Line parts=1 pts=2 geom#d6e35f21a3eac073
+roads id=8455001582 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#79bcd2433e3bb98e
+roads id=9657654632 class="tertiary" | Line parts=1 pts=2 geom#1545084cd5cbb5f3
+roads id=9657654652 class="tertiary" name="北3条通" | Line parts=1 pts=2 geom#33098a748702a2a1
+roads id=9657654662 class="tertiary" oneway=true | Line parts=1 pts=2 geom#2a1cc702a39a498a
+roads id=9657654672 class="tertiary" name="北3条通" | Line parts=1 pts=2 geom#bb47f8d9d5b3171c
+roads id=10987600282 class="tertiary" | Line parts=1 pts=2 geom#38aea6ad950a2b93
+roads id=10987600292 class="tertiary" | Line parts=1 pts=2 geom#2575ac1687a4ca0a
+roads id=10987600302 class="tertiary" | Line parts=1 pts=2 geom#d97ea7db61c19049
+roads id=11102844102 class="tertiary" | Line parts=1 pts=2 geom#3abd418efc793e5f
+roads id=11175118652 class="tertiary" name="北4条通" | Line parts=1 pts=2 geom#7006e6254db39259
+roads id=11309062132 class="tertiary" | Line parts=1 pts=2 geom#a2a8c213b8e57b9a
+roads id=11309062142 class="tertiary" oneway=true | Line parts=1 pts=2 geom#ee906077d3dfc417
+roads id=11309062152 class="tertiary" name="北2条通" | Line parts=1 pts=2 geom#4832085a584bd812
+roads id=11315578562 class="tertiary" oneway=true | Line parts=1 pts=2 geom#403e41ece30fcd45
+roads id=11353773982 class="tertiary" | Line parts=1 pts=2 geom#17b6ce5b914fbee2
+roads id=11626740762 class="tertiary" oneway=true | Line parts=1 pts=4 geom#04cce1736ec482a7
+roads id=13505074472 class="tertiary" | Line parts=1 pts=2 geom#f8d8cd67c342172f
+roads id=13508650902 class="tertiary" name="北3条通" | Line parts=1 pts=2 geom#6735b43a14471774
+roads id=13508650912 class="tertiary" name="北3条通" | Line parts=1 pts=2 geom#eee8c9e44233b1b3
+roads id=13508650922 class="tertiary" name="北2条通" | Line parts=1 pts=2 geom#614459ce616c03f3
+roads id=13508650932 brunnel="bridge" class="tertiary" layer=1 name="北二条橋" | Line parts=1 pts=2 geom#34a113645bcbc74a
+roads id=14153253302 class="tertiary" name="北5条手稲通" | Line parts=1 pts=2 geom#6a5880fcea95547f
+roads id=14153253332 class="tertiary" | Line parts=1 pts=2 geom#99dabfd689bb033c
+roads id=14153253342 class="tertiary" | Line parts=1 pts=2 geom#5dfbb34d2f4a0455
+roads id=14153308262 class="tertiary" oneway=true | Line parts=1 pts=2 geom#a8c598a243d6b2d5
+roads id=14471115422 class="tertiary" oneway=true | Line parts=1 pts=2 geom#43f5d807cf38fbcf
+roads id=14481281532 class="tertiary" oneway=true | Line parts=1 pts=2 geom#bec1304be443223e
+roads id=14493906152 class="tertiary" oneway=true | Line parts=1 pts=2 geom#7bd473835fa33fa7
+roads id=14493906162 class="tertiary" | Line parts=1 pts=2 geom#22ded2b8ba163584
+roads id=14949771892 class="tertiary" | Line parts=1 pts=2 geom#2028f46ba32ca69d
+roads id=14949771902 class="tertiary" | Line parts=1 pts=2 geom#094abcbb1ec4c9d3
+roads id=308777622 class="primary" name="札幌停車場線" oneway=true ref="18" | Line parts=1 pts=2 geom#5708551c01f40970
+roads id=308777632 class="primary" name="札幌停車場線" oneway=true ref="18" | Line parts=1 pts=3 geom#f010a45cd0815927
+roads id=349177682 class="primary" name="真駒内篠路線" oneway=true ref="9900" | Line parts=1 pts=7 geom#c6817e528014a095
+roads id=2213386912 class="primary" name="札幌停車場線" oneway=true ref="18" | Line parts=1 pts=2 geom#87d6e5dca75bc071
+roads id=7862346912 class="primary" name="札幌停車場線" oneway=true ref="18" | Line parts=1 pts=2 geom#a0a251f36057936a
+roads id=7862346932 class="primary" name="札幌停車場線" oneway=true ref="18" | Line parts=1 pts=3 geom#8d13ac1b6c8d0ac2
+roads id=9657654642 class="primary" name="札幌停車場線" oneway=true ref="18" | Line parts=1 pts=2 geom#6e7b65d15f33e8fb
+roads id=11264660782 class="primary" name="真駒内篠路線" oneway=true ref="9900" | Line parts=1 pts=7 geom#8f26907df34fa7eb
+roads id=11309062172 class="primary" name="真駒内篠路線" oneway=true ref="9900" | Line parts=1 pts=3 geom#14dda0ad932cc052
+roads id=14153253312 class="primary" name="札幌停車場線" oneway=true ref="18" | Line parts=1 pts=2 geom#d7265a18ff4ff3ea
+roads id=308780882 class="trunk" name="北1条・雁来通" ref="12" | Line parts=1 pts=2 geom#5d4e54a819f14129
+roads id=315646842 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=3 geom#767f942bc80d607d
+roads id=2110882602 class="trunk" name="国道230号" oneway=true ref="230" | Line parts=1 pts=3 geom#580752692505a72f
+roads id=2198589252 class="trunk" name="北1条・雁来通" ref="12" | Line parts=1 pts=2 geom#ef49f607a7f97bdb
+roads id=4994574752 class="trunk" name="札幌駅前通" oneway=true ref="36" | Line parts=1 pts=5 geom#e65f8b02e8f6bcb0
+roads id=6794793432 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#228212035d637bc0
+roads id=6794793542 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=3 geom#d5f42caee1a41bb6
+roads id=7588157122 class="trunk" name="札幌駅前通" oneway=true ref="36" | Line parts=1 pts=2 geom#cf8b12d951ab7ae4
+roads id=8455001352 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#caee9b4eaf43b4c5
+roads id=8455001372 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#24639e027b87da5c
+roads id=8455001432 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#413a02178f2e49c2
+roads id=8455001462 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#95ee14510d43d622
+roads id=8455001472 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#a8a76e915eee8c76
+roads id=8455001522 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#ddbcb4b553b71630
+roads id=8455001532 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#cba3deb7a24e5294
+roads id=9666120932 class="trunk" name="北1条・雁来通" ref="12" | Line parts=1 pts=2 geom#dedc642ef1b7c86f
+roads id=9666120942 brunnel="bridge" class="trunk" layer=1 name="北1条・雁来通" ref="12" | Line parts=1 pts=2 geom#d28b9381d43e2bde
+roads id=10955259292 class="trunk" name="北1条・雁来通" ref="12" | Line parts=1 pts=2 geom#0c1d879a73aeff97
+roads id=11309061952 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=2 geom#7f6ff2ba457298b8
+roads id=11309062122 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=3 geom#74fa0d2c7868d848
+roads id=11309062162 class="trunk" name="創成川通" oneway=true ref="5" | Line parts=1 pts=3 geom#bfb130df5e2cb672
+roads id=11353774022 class="trunk" name="北1条・雁来通" ref="12" | Line parts=1 pts=2 geom#b8b345dc9506bc77
+roads id=14738868012 class="trunk" name="国道230号" oneway=true ref="230" | Line parts=1 pts=3 geom#b3575eed021dba70

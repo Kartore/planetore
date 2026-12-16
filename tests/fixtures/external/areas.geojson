@@ -1,0 +1,32 @@
+{
+"type": "FeatureCollection",
+"name": "areas",
+"features": [
+{"type": "Feature", "properties": {"code": "D01", "name": "テスト地区", "kind": "district", "rank": 1, "ratio": 0.75, "open": true, "note": null},
+ "geometry": {"type": "Polygon", "coordinates": [[[141.3462, 43.0628], [141.3571, 43.0628], [141.3571, 43.0694], [141.3462, 43.0694], [141.3462, 43.0628]]]}},
+{"type": "Feature", "properties": {"code": "A01", "name": "駅前広場", "kind": "park", "rank": 2, "ratio": 1.5, "open": true, "note": "穴あき"},
+ "geometry": {"type": "Polygon", "coordinates": [
+   [[141.3495, 43.0670], [141.3525, 43.0670], [141.3525, 43.0690], [141.3495, 43.0690], [141.3495, 43.0670]],
+   [[141.3505, 43.0677], [141.3505, 43.0683], [141.3515, 43.0683], [141.3515, 43.0677], [141.3505, 43.0677]]]}},
+{"type": "Feature", "properties": {"code": "A02", "name": "街区", "kind": "block", "rank": 3, "ratio": 2, "open": false, "note": null},
+ "geometry": {"type": "MultiPolygon", "coordinates": [
+   [[[141.3530, 43.0640], [141.3545, 43.0640], [141.3545, 43.0650], [141.3530, 43.0650], [141.3530, 43.0640]]],
+   [[[141.3550, 43.0640], [141.3565, 43.0640], [141.3565, 43.0650], [141.3550, 43.0650], [141.3550, 43.0640]]]]}},
+{"type": "Feature", "properties": {"code": "L01", "name": "散歩道", "kind": "path", "rank": 4, "ratio": 0.5, "open": true, "note": null},
+ "geometry": {"type": "LineString", "coordinates": [[141.3470, 43.0632], [141.3500, 43.0655], [141.3540, 43.0660], [141.3568, 43.0690]]}},
+{"type": "Feature", "properties": {"code": "L02", "name": null, "kind": "path", "rank": 5, "ratio": null, "open": false, "note": "2 本"},
+ "geometry": {"type": "MultiLineString", "coordinates": [
+   [[141.3465, 43.0665], [141.3490, 43.0665]],
+   [[141.3480, 43.0640], [141.3480, 43.0660], [141.3488, 43.0688]]]}},
+{"type": "Feature", "properties": {"code": "P01", "name": "案内所", "kind": "poi", "rank": 6, "ratio": 0.25, "open": true, "note": null},
+ "geometry": {"type": "Point", "coordinates": [141.3508, 43.0686]}},
+{"type": "Feature", "properties": {"code": "P02", "name": "ベンチ", "kind": "poi", "rank": 7, "ratio": 3.125, "open": false, "note": null},
+ "geometry": {"type": "MultiPoint", "coordinates": [[141.3475, 43.0645], [141.3555, 43.0675]]}},
+{"type": "Feature", "properties": {"code": "G01", "name": "集合", "kind": "mixed", "rank": 8, "ratio": 1, "open": true, "note": null},
+ "geometry": {"type": "GeometryCollection", "geometries": [
+   {"type": "Point", "coordinates": [141.3530, 43.0632]},
+   {"type": "Polygon", "coordinates": [[[141.3520, 43.0630], [141.3540, 43.0630], [141.3540, 43.0636], [141.3520, 43.0636], [141.3520, 43.0630]]]}]}},
+{"type": "Feature", "properties": {"code": "N01", "name": "位置なし", "kind": "none", "rank": 9, "ratio": 0, "open": false, "note": null},
+ "geometry": null}
+]
+}

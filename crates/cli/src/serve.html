@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>planetore serve</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+  <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+  <style>
+    html, body { margin: 0; height: 100%; }
+    #maps { display: flex; height: 100%; }
+    #maps > div { flex: 1; position: relative; }
+    #map2 { display: none; border-left: 2px solid #333; }
+    body.compare #map2 { display: block; }
+    .name {
+      position: absolute; bottom: 44px; z-index: 1; background: rgba(0, 0, 0, .65); color: #fff;
+      padding: 2px 8px; border-radius: 3px; font: 12px system-ui, sans-serif; display: none;
+    }
+    body.compare .name { display: block; }
+    #name1 { left: 8px; }
+    #name2 { right: 8px; }
+    #info {
+      position: absolute; top: 8px; left: 8px; z-index: 2; max-width: 380px; max-height: 80%;
+      overflow: auto; background: rgba(255, 255, 255, .92); padding: 6px 10px; border-radius: 4px;
+      font: 12px/1.5 system-ui, sans-serif;
+    }
+    #info pre { margin: 4px 0 0; white-space: pre-wrap; }
+    #layers label { display: inline-block; margin-right: 8px; }
+  </style>
+</head>
+<body>
+<div id="info">
+  <b>planetore serve</b> — z<span id="zoom"></span>
+  <label><input type="checkbox" id="bounds"> Tile bounds</label>
+  <label title="Reload tiles when the file is rebuilt"><input type="checkbox" id="live" checked> Auto reload</label>
+  <label id="label3d" title="Extrude polygons that have a height attribute (render_height, height, measuredHeight)" hidden><input type="checkbox" id="three"> 3D</label>
+  <span id="updated"></span>
+  <div id="layers"></div>
+  <pre id="props">Click a feature to show its attributes</pre>
+</div>
+<div id="maps">
+  <div id="map"><span class="name" id="name1"></span></div>
+  <div id="map2"><span class="name" id="name2"></span></div>
+</div>
+<script>
+  // One map; prefix is "" or "b/" for the comparison file
+  const maps = [];
+  const hidden = new Set();
+  const makeMap = (container, prefix, hash) => {
+    const map = new maplibregl.Map({ container, style: prefix + "style.json", hash });
+    map.addControl(new maplibregl.NavigationControl());
+    map.prefix = prefix;
+    // With the auto style (no --style), each source layer can be toggled. The toggles are rebuilt
+    // on every style reload, keeping hidden layers hidden.
+    map.on("style.load", () => {
+      map.styleReady = true;
+      const meta = map.getStyle().metadata || {};
+      if (meta["planetore:3d"]) document.getElementById("label3d").hidden = false;
+      for (const name of Object.keys(groupsOf(map))) setVisible(map, name, !hidden.has(name));
+      buildLayerBox();
+    });
+    maps.push(map);
+    return map;
+  };
+  const groupsOf = (map) => {
+    const groups = {};
+    for (const l of map.getStyle().layers) {
+      const g = l.metadata && l.metadata["planetore:layer"];
+      if (g) (groups[g] ||= []).push(l);
+    }
+    return groups;
+  };
+  // Extruded layers (planetore:3d) are shown only when "3D" is checked
+  const threeD = () => document.getElementById("three").checked;
+  const setVisible = (map, name, on) => {
+    for (const l of groupsOf(map)[name] || []) {
+      const show = on && (!(l.metadata && l.metadata["planetore:3d"]) || threeD());
+      map.setLayoutProperty(l.id, "visibility", show ? "visible" : "none");
+    }
+  };
+  const buildLayerBox = () => {
+    const names = new Set();
+    for (const m of maps) {
+      if (m.styleReady) Object.keys(groupsOf(m)).forEach((n) => names.add(n));
+    }
+    const box = document.getElementById("layers");
+    box.replaceChildren();
+    for (const name of [...names].sort()) {
+      const label = document.createElement("label");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = !hidden.has(name);
+      cb.onchange = () => {
+        cb.checked ? hidden.delete(name) : hidden.add(name);
+        maps.forEach((m) => setVisible(m, name, cb.checked));
+      };
+      label.append(cb, " " + name);
+      box.append(label);
+    }
+  };
+
+  const map = makeMap("map", "", true);
+  const zoom = document.getElementById("zoom");
+  const showZoom = () => { zoom.textContent = map.getZoom().toFixed(1); };
+  map.on("load", showZoom);
+  map.on("zoom", showZoom);
+
+  // With a comparison file, show a second map on the right with synchronized movement
+  fetch("info").then((r) => r.json()).then((info) => {
+    document.getElementById("name1").textContent = info.files[0];
+    if (!info.compare) return;
+    document.title = "planetore serve: " + info.files.join(" | ");
+    document.getElementById("name2").textContent = info.files[1];
+    document.body.classList.add("compare");
+    map.resize();
+    const map2 = makeMap("map2", "b/", false);
+    map2.jumpTo({ center: map.getCenter(), zoom: map.getZoom() });
+    let syncing = false;
+    const follow = (from, to) => from.on("move", () => {
+      if (syncing) return;
+      syncing = true;
+      to.jumpTo({
+        center: from.getCenter(), zoom: from.getZoom(),
+        bearing: from.getBearing(), pitch: from.getPitch(),
+      });
+      syncing = false;
+    });
+    follow(map, map2);
+    follow(map2, map);
+    map2.on("click", (e) => showProps(e.lngLat));
+    map2.showTileBoundaries = map.showTileBoundaries;
+  });
+
+  // Reload when the file is rebuilt (version changes): the whole style for the auto style, only
+  // the sources pointed at this server for a given style
+  const reload = (m, v) => {
+    const style = m.getStyle();
+    if (style.metadata && style.metadata["planetore:auto"]) {
+      m.styleReady = false;
+      m.setStyle(m.prefix + "style.json?v=" + v, { diff: false });
+    } else {
+      const here = location.origin + "/" + m.prefix + "tiles.json";
+      for (const [id, s] of Object.entries(style.sources)) {
+        if (s.type === "vector" && typeof s.url === "string" && s.url.startsWith(here)) {
+          m.getSource(id).setUrl(here + "?v=" + v);
+        }
+      }
+    }
+    document.getElementById("updated").textContent = "Updated " + new Date().toLocaleTimeString();
+  };
+  const versions = {};
+  const poll = async () => {
+    for (const m of maps) {
+      try {
+        const v = (await (await fetch(m.prefix + "version", { cache: "no-store" })).json()).version;
+        const live = document.getElementById("live").checked;
+        if (versions[m.prefix] !== undefined && v !== versions[m.prefix] && live) reload(m, v);
+        if (versions[m.prefix] === undefined || live) versions[m.prefix] = v;
+      } catch (e) {
+        // Wait while the server is down
+      }
+    }
+    setTimeout(poll, 1000);
+  };
+  poll();
+
+  document.getElementById("three").onchange = (e) => {
+    for (const m of maps) {
+      if (!m.styleReady) continue;
+      for (const name of Object.keys(groupsOf(m))) setVisible(m, name, !hidden.has(name));
+    }
+    map.easeTo({ pitch: e.target.checked ? 60 : 0 });
+  };
+  document.getElementById("bounds").onchange = (e) => {
+    maps.forEach((m) => { m.showTileBoundaries = e.target.checked; });
+  };
+  // Tile at the clicked point (up to the data's max zoom), usable as-is for inspect /
+  // compare --tile
+  let maxzoom = 14;
+  fetch("tiles.json").then((r) => r.json()).then((tj) => { maxzoom = tj.maxzoom; });
+  const tileAt = (lngLat, z) => {
+    const n = 2 ** z;
+    const lat = Math.max(-85.0511, Math.min(85.0511, lngLat.lat)) * Math.PI / 180;
+    const x = Math.min(n - 1, Math.floor((lngLat.lng + 180) / 360 * n));
+    const y = Math.min(n - 1, Math.floor((1 - Math.log(Math.tan(lat) + 1 / Math.cos(lat)) / Math.PI) / 2 * n));
+    return z + "/" + x + "/" + y;
+  };
+  // Attributes of features at the clicked point (from both maps when comparing)
+  const showProps = (lngLat) => {
+    const b = 4;
+    const parts = maps.map((m) => {
+      const p = m.project(lngLat);
+      const fs = m.queryRenderedFeatures([[p.x - b, p.y - b], [p.x + b, p.y + b]]);
+      const text = fs.length
+        ? fs.slice(0, 10).map((f) => f.sourceLayer + " " + (f.id ?? "") + "\n" +
+            JSON.stringify(f.properties, null, 1)).join("\n\n")
+        : "(no features)";
+      return maps.length > 1
+        ? "■ " + document.getElementById(m === map ? "name1" : "name2").textContent + "\n" + text
+        : text;
+    });
+    const tile = tileAt(lngLat, Math.max(0, Math.min(maxzoom, Math.floor(map.getZoom()))));
+    document.getElementById("props").textContent = "Tile " + tile + "\n\n" + parts.join("\n\n");
+  };
+  map.on("click", (e) => showProps(e.lngLat));
+</script>
+</body>
+</html>

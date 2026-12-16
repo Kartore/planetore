@@ -1,0 +1,28 @@
+[package]
+name = "planetore-schema"
+description = "planetore schema YAML loading and the schema-driven plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[features]
+# `segmenter: {engine: lindera}`
+lindera = ["planetore-text/lindera"]
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+planetore-core.workspace = true
+planetore-text = { workspace = true, features = ["sudachi"] }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yaml_serde.workspace = true
+json5.workspace = true
+schemars.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

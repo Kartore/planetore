@@ -1,0 +1,1805 @@
+//! The whole pipeline: read and featurize -> external sort -> tile assembly -> PMTiles.
+//!
+//! - Sources read and featurize in parallel and send records to the sorter thread. The sorter
+//!   sorts and writes full chunks on another thread, so reading never stalls.
+//! - Tile assembly overlaps reading the next batch of tiles with encoding the current one.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
+
+use crate::feature::{Feature, LayerData, LayerId, RelationInfo, SourceFeature, Value};
+use crate::fill::{FillIter, FillRect};
+use crate::geom::{Geometry, lonlat_to_world, world_to_lonlat};
+use crate::mask::TileMask;
+use crate::mvt;
+use crate::plugin::{FinishedFeature, LayerRegistry, Plugin, TilePatch};
+use crate::pmtiles::{TileCompression, TileType, WriterOptions, gzip_capped};
+use crate::progress::{Progress, Unit, human_bytes};
+use crate::record::{SortKey, decode_feature, decode_tagged_feature};
+use crate::render::Renderer;
+use crate::sorter::{RecordBuf, SortedIter, Sorter, SorterSink};
+use crate::stats::peak_rss_bytes;
+use crate::tileid::TileCoord;
+
+/// An input source. OSM PBF and external data both enter the pipeline through this.
+pub trait Source: Send + Sync {
+    fn name(&self) -> &str;
+    /// Reads features and passes them to workers created with `ctx.worker()`.
+    fn read(&self, ctx: &SourceContext<'_>) -> Result<()>;
+    /// The input's extent if it has one (the OSM PBF header bbox), as lon/lat
+    /// `[west, south, east, north]`. Used as the default output extent (same as Planetiler).
+    fn bounds(&self) -> Result<Option<[f64; 4]>> {
+        Ok(None)
+    }
+
+    /// Whether to filter features by `--bounds` while reading (external data; filtered to
+    /// [`SourceContext::read_bounds_world`]). `false` means no filtering (OSM; the PBF is expected
+    /// to be pre-extracted). Either way, features reaching in-range tiles are kept (like
+    /// Planetiler, edge tiles include parts outside the bounds).
+    fn clip_to_bounds(&self) -> bool {
+        true
+    }
+
+    /// For [`Self::clip_to_bounds`] sources, whether to read only features touching the bounds'
+    /// bbox (same as Planetiler; keeps out-of-range countries and lakes out of low-zoom tiles). If
+    /// `false`, reads out to the tiles touching the bounds at the lowest zoom the plugins request.
+    fn strict_bounds(&self) -> bool {
+        false
+    }
+
+    /// Extra output metadata entries (e.g. the OSM PBF replication timestamp); keys are used as is.
+    fn metadata(&self) -> Result<Vec<(String, serde_json::Value)>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Buffer (pixels) added to the read extent of external data, so features that reach neighboring
+/// tiles through their buffer are read too.
+const READ_MARGIN_PX: f64 = 64.0;
+
+#[derive(Debug, Clone)]
+pub struct BuildOptions {
+    pub min_zoom: u8,
+    pub max_zoom: u8,
+    /// Directory for external sort temp files (local NVMe expected).
+    pub tmp_dir: PathBuf,
+    /// Size of one external sort chunk (bytes).
+    pub sort_chunk_bytes: usize,
+    pub name: String,
+    pub description: String,
+    pub attribution: String,
+    /// Output extent as lon/lat `[west, south, east, north]`; `None` covers all features.
+    pub bounds: Option<[f64; 4]>,
+    /// `(k, n)`: build only part `k` (0-based) of `n` tile partitions, for splitting across
+    /// machines. Part files are combined with `pmtiles::merge_files`.
+    pub part: Option<(u32, u32)>,
+    /// Layers not to output (dropped after featurization and left out of the metadata).
+    pub skip_layers: Vec<LayerId>,
+    /// Interval for progress logging.
+    pub progress_interval: Duration,
+    /// Restricts output to tiles touching this polygon (world coordinates; Planetiler's
+    /// `--polygon`). The output extent becomes the intersection of `bounds` and the polygon's bbox.
+    pub polygon: Option<Geometry>,
+    /// Tile compression (MBTiles supports gzip only).
+    pub tile_compression: TileCompression,
+    /// Tile format (MVT or MLT; MLT is transcoded from the encoded MVT).
+    pub tile_type: TileType,
+    /// Max tile size (compressed bytes). Larger tiles are rebuilt after thinning features of
+    /// `drop_as_needed` layers (max-zoom tiles are not thinned).
+    pub max_tile_bytes: u64,
+    /// Max features per tile. Exceeding tiles are coalesced and thinned like oversized ones (`None`
+    /// disables counting).
+    pub max_tile_features: Option<usize>,
+    /// Fail if any tile still exceeds a limit after coalescing and thinning (default: write it and
+    /// log the count).
+    pub fail_on_oversize: bool,
+    /// Omit layers with no features from `vector_layers` (same as Planetiler; used by `tile`).
+    pub omit_empty_layers: bool,
+    /// Build marker stored in the metadata of `part` builds (hash of the schema and options), so
+    /// `merge` can detect part files from different builds.
+    pub build_id: Option<String>,
+    /// Commit that was built (metadata `planetore:githash`, like Planetiler's
+    /// `planetiler:githash`).
+    pub git_hash: Option<String>,
+    /// Log a hint suggesting `--keep-small` when many lines/polygons were dropped as too small
+    /// (used by `tile`).
+    pub hint_keep_small: bool,
+    /// Adds `tilestats` to the metadata (Mapbox tilestats format: per-layer feature count,
+    /// geometry, sample attribute values and ranges). Counts features in max-zoom tiles (a feature
+    /// spanning tiles counts once per tile).
+    pub tilestats: bool,
+    /// tilestats limits.
+    pub tilestats_limits: TilestatsLimits,
+}
+
+/// tilestats limits (defaults match tippecanoe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TilestatsLimits {
+    /// Max attributes listed (tippecanoe's `--tile-stats-attributes-limit`).
+    pub attributes: usize,
+    /// Max distinct values counted; `count` saturates here (`--tile-stats-sample-values-limit`).
+    pub sample_values: usize,
+    /// Max sample values listed (`--tile-stats-values-limit`).
+    pub values: usize,
+}
+
+impl Default for TilestatsLimits {
+    fn default() -> Self {
+        Self {
+            attributes: 1000,
+            sample_values: 1000,
+            values: 100,
+        }
+    }
+}
+
+impl BuildOptions {
+    /// Output extent in world coordinates `[min_x, min_y, max_x, max_y]` (intersection of `bounds`
+    /// and the `polygon` bbox).
+    pub fn world_bounds(&self) -> Option<[f64; 4]> {
+        let rect = self.bounds.map(|[w, s, e, n]| {
+            let a = lonlat_to_world(w, n);
+            let b = lonlat_to_world(e, s);
+            [a[0], a[1], b[0], b[1]]
+        });
+        let poly = self.polygon.as_ref().and_then(Geometry::bbox);
+        match (rect, poly) {
+            (Some(a), Some(b)) => Some([
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+                a[2].min(b[2]),
+                a[3].min(b[3]),
+            ]),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self {
+            min_zoom: 0,
+            max_zoom: 14,
+            tmp_dir: std::env::temp_dir(),
+            sort_chunk_bytes: 512 << 20,
+            name: "planetore".into(),
+            description: String::new(),
+            attribution: String::new(),
+            bounds: None,
+            part: None,
+            skip_layers: Vec::new(),
+            progress_interval: Duration::from_secs(10),
+            polygon: None,
+            tile_compression: TileCompression::Gzip,
+            tile_type: TileType::Mvt,
+            max_tile_bytes: LARGE_TILE_BYTES,
+            max_tile_features: None,
+            fail_on_oversize: false,
+            omit_empty_layers: false,
+            build_id: None,
+            git_hash: None,
+            hint_keep_small: false,
+            tilestats: false,
+            tilestats_limits: TilestatsLimits::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    source_features: AtomicU64,
+    features: AtomicU64,
+    records: AtomicU64,
+}
+
+/// Context passed to sources.
+pub struct SourceContext<'a> {
+    plugins: &'a [Arc<dyn Plugin>],
+    layers: &'a LayerRegistry,
+    renderer: Renderer,
+    sink: SorterSink,
+    counters: &'a Counters,
+    bounds: &'a Mutex<[f64; 4]>,
+    fills: &'a Mutex<Vec<FillRect>>,
+    /// Per layer, true if it is not output.
+    skip: &'a [bool],
+    progress: &'a Progress,
+    /// Read filter extents (source name -> world coordinates; only [`Source::clip_to_bounds`]
+    /// sources).
+    read_bounds: HashMap<String, [f64; 4]>,
+}
+
+impl<'a> SourceContext<'a> {
+    /// Progress (sources fill in bytes read and total when known).
+    pub fn progress(&self) -> &Progress {
+        self.progress
+    }
+
+    /// Extent to read for a source (world `[min_x, min_y, max_x, max_y]`), or `None` if unbounded:
+    /// the output extent widened to the tiles it touches at the source's lowest zoom
+    /// ([`Plugin::source_min_zoom`]). External data ([`Source::clip_to_bounds`] sources) may skip
+    /// features whose bbox misses it (they would be dropped before reaching plugins anyway).
+    pub fn read_bounds_world(&self, source: &str) -> Option<[f64; 4]> {
+        self.read_bounds.get(source).copied()
+    }
+
+    /// Lon/lat version of [`Self::read_bounds_world`].
+    pub fn read_bounds_lonlat(&self, source: &str) -> Option<[f64; 4]> {
+        let b = self.read_bounds_world(source)?;
+        let (west, north) = world_to_lonlat([b[0], b[1]]);
+        let (east, south) = world_to_lonlat([b[2], b[3]]);
+        Some([west, south, east, north])
+    }
+
+    /// Whether any plugin needs relation preprocessing.
+    pub fn wants_relations(&self) -> bool {
+        self.plugins.iter().any(|p| p.wants_relations())
+    }
+
+    pub fn preprocess_relation(&self, rel: &RelationInfo<'_>) {
+        for p in self.plugins {
+            if p.wants_relations() {
+                p.preprocess_relation(rel);
+            }
+        }
+    }
+
+    /// Creates a worker; one per thread.
+    pub fn worker(&self) -> FeatureWorker<'_> {
+        FeatureWorker {
+            ctx: self,
+            buf: RecordBuf::with_capacity(FLUSH_CAPACITY),
+            fills: Vec::new(),
+            features: Vec::new(),
+            tags: None,
+            bounds: EMPTY_BOUNDS,
+            source_features: 0,
+            out_features: 0,
+            records: 0,
+        }
+    }
+}
+
+const EMPTY_BOUNDS: [f64; 4] = [
+    f64::INFINITY,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NEG_INFINITY,
+];
+const FLUSH_BYTES: usize = 4 << 20;
+/// Initial sender buffer capacity. A flush can overshoot FLUSH_BYTES by the last feature, so
+/// reserve a bit more.
+const FLUSH_CAPACITY: usize = FLUSH_BYTES + FLUSH_BYTES / 4;
+
+/// Receives input features, featurizes them with plugins, cuts them into tiles and sends them to
+/// the sorter.
+pub struct FeatureWorker<'a> {
+    ctx: &'a SourceContext<'a>,
+    buf: RecordBuf,
+    /// Fully covered tile ranges (bypass the sort and are merged in during assembly).
+    fills: Vec<FillRect>,
+    features: Vec<Feature>,
+    /// For the source last seen, per layer: patch tags ([`Plugin::patch_targets`]) and the plugins
+    /// that check whole features ([`Plugin::patch_checks`]), as bits by plugin index.
+    tags: Option<(String, Vec<(u64, u64)>)>,
+    bounds: [f64; 4],
+    source_features: u64,
+    out_features: u64,
+    records: u64,
+}
+
+impl FeatureWorker<'_> {
+    pub fn process(&mut self, sf: &SourceFeature<'_>) {
+        self.source_features += 1;
+        // Drop external features outside the read extent before they reach plugins.
+        if let Some(r) = self.ctx.read_bounds.get(sf.source)
+            && let Some(b) = sf.geometry.bbox()
+            && (b[2] < r[0] || b[0] > r[2] || b[3] < r[1] || b[1] > r[3])
+        {
+            return;
+        }
+        for p in self.ctx.plugins {
+            p.process_feature(sf, &mut self.features);
+        }
+        self.emit(sf.source);
+    }
+
+    /// Emits features produced by [`Plugin::finish_source`] (already featurized).
+    pub fn process_finished(&mut self, f: FinishedFeature) {
+        self.features.push(f.feature);
+        self.emit(&f.source);
+    }
+
+    /// Patch tags and whole-feature checks of `source`'s features per layer.
+    fn tags(&mut self, source: &str) -> &[(u64, u64)] {
+        if self.tags.as_ref().is_none_or(|(s, _)| s != source) {
+            let bits = |want: &dyn Fn(&dyn Plugin) -> bool| {
+                self.ctx
+                    .plugins
+                    .iter()
+                    .take(64)
+                    .enumerate()
+                    .filter(|(_, p)| want(p.as_ref()))
+                    .fold(0u64, |t, (i, _)| t | 1 << i)
+            };
+            let tags = self
+                .ctx
+                .layers
+                .iter()
+                .map(|l| {
+                    (
+                        bits(&|p| p.patch_targets(source, l)),
+                        bits(&|p| p.patch_checks(source, l)),
+                    )
+                })
+                .collect();
+            self.tags = Some((source.to_string(), tags));
+        }
+        &self.tags.as_ref().unwrap().1
+    }
+
+    fn emit(&mut self, source: &str) {
+        let mut features = std::mem::take(&mut self.features);
+        for f in features.drain(..) {
+            if (f.layer as usize) >= self.ctx.layers.len()
+                || self.ctx.skip.get(f.layer as usize) == Some(&true)
+                || f.geometry.is_empty()
+            {
+                continue;
+            }
+            let (tag, checks) = self.tags(source)[f.layer as usize];
+            if checks != 0
+                && !self
+                    .ctx
+                    .plugins
+                    .iter()
+                    .take(64)
+                    .enumerate()
+                    .all(|(i, p)| checks & (1 << i) == 0 || p.patch_keep(&f))
+            {
+                continue;
+            }
+            let Some(mut b) = f.geometry.bbox() else {
+                continue;
+            };
+            if let Some(r) = &self.ctx.renderer.bounds {
+                // Drop features that reach no in-range tile before slicing; clamp the bbox to the
+                // output extent.
+                if !self.ctx.renderer.reaches(&f, &b) {
+                    continue;
+                }
+                b = [
+                    b[0].max(r[0]),
+                    b[1].max(r[1]),
+                    b[2].min(r[2]),
+                    b[3].min(r[3]),
+                ];
+            }
+            // Features outside the bounds that only reach edge tiles do not widen the output
+            // extent.
+            if b[0] <= b[2] && b[1] <= b[3] {
+                self.bounds[0] = self.bounds[0].min(b[0]);
+                self.bounds[1] = self.bounds[1].min(b[1]);
+                self.bounds[2] = self.bounds[2].max(b[2]);
+                self.bounds[3] = self.bounds[3].max(b[3]);
+            }
+            self.out_features += 1;
+            self.records +=
+                self.ctx
+                    .renderer
+                    .render_tagged(&f, &mut self.buf, Some(&mut self.fills), tag)
+                    as u64;
+        }
+        self.features = features;
+        if self.buf.bytes() >= FLUSH_BYTES {
+            self.ctx.sink.send(std::mem::replace(
+                &mut self.buf,
+                RecordBuf::with_capacity(FLUSH_CAPACITY),
+            ));
+        }
+    }
+}
+
+impl Drop for FeatureWorker<'_> {
+    fn drop(&mut self) {
+        self.ctx.sink.send(std::mem::take(&mut self.buf));
+        if !self.fills.is_empty() {
+            self.ctx.fills.lock().unwrap().append(&mut self.fills);
+        }
+        let c = self.ctx.counters;
+        c.source_features
+            .fetch_add(self.source_features, Ordering::Relaxed);
+        c.features.fetch_add(self.out_features, Ordering::Relaxed);
+        c.records.fetch_add(self.records, Ordering::Relaxed);
+        if self.bounds[0] <= self.bounds[2] {
+            let mut b = self.ctx.bounds.lock().unwrap();
+            b[0] = b[0].min(self.bounds[0]);
+            b[1] = b[1].min(self.bounds[1]);
+            b[2] = b[2].max(self.bounds[2]);
+            b[3] = b[3].max(self.bounds[3]);
+        }
+    }
+}
+
+/// Run statistics (for benchmarks).
+#[derive(Debug, Clone, Default)]
+pub struct BuildStats {
+    pub source_features: u64,
+    pub features: u64,
+    pub records: u64,
+    /// Number of fill ranges and total tiles they cover (not sorted).
+    pub fill_rects: u64,
+    pub fill_tiles: u64,
+    pub sort_bytes: u64,
+    pub sort_chunks: usize,
+    /// Size of the sort temp files (compressed).
+    pub sort_disk_bytes: u64,
+    pub tiles: u64,
+    pub tile_entries: u64,
+    pub tile_contents: u64,
+    pub output_bytes: u64,
+    pub read_time: Duration,
+    pub sort_time: Duration,
+    pub write_time: Duration,
+    /// From start to end of [`Pipeline::run`].
+    pub total_time: Duration,
+    /// Setup before run (loading schema, dictionaries, tables, ...), filled in by the caller. The
+    /// displayed total includes it.
+    pub setup_time: Duration,
+    pub peak_rss_bytes: Option<u64>,
+    /// CPU time per tile assembly stage (summed over threads).
+    pub assemble: AssembleTimes,
+    /// Largest tile per zoom (compressed bytes), in zoom order.
+    pub largest: Vec<(TileCoord, u64)>,
+    /// Number of tiles larger than [`LARGE_TILE_BYTES`].
+    pub large_tiles: u64,
+    /// Number of tiles thinned by `drop_as_needed`.
+    pub thinned_tiles: u64,
+    /// Number of tiles whose features were merged by `coalesce_as_needed`.
+    pub coalesced_tiles: u64,
+    /// Tiles still over a limit (size or feature count) after coalescing and thinning, and how many
+    /// of them are at max zoom.
+    pub over_limit_tiles: u64,
+    pub over_limit_at_max_zoom: u64,
+}
+
+/// Warn about tiles larger than this (compressed); the MapLibre / Mapbox guideline (500 KB).
+pub const LARGE_TILE_BYTES: u64 = 500 * 1024;
+
+/// CPU time per tile assembly stage (summed over threads), to find the hot spots.
+#[derive(Debug, Clone, Default)]
+pub struct AssembleTimes {
+    pub decode: Duration,
+    /// Layer name and layer post-processing time (in registration order).
+    pub layers: Vec<(String, Duration)>,
+    pub tile: Duration,
+    pub mvt: Duration,
+    /// MVT to MLT transcoding (with `tile_type: mlt`).
+    pub mlt: Duration,
+    pub gzip: Duration,
+}
+
+/// Counters accumulating [`AssembleTimes`] (nanoseconds).
+struct AssembleCounters {
+    decode: AtomicU64,
+    layers: Vec<AtomicU64>,
+    tile: AtomicU64,
+    mvt: AtomicU64,
+    mlt: AtomicU64,
+    gzip: AtomicU64,
+}
+
+impl AssembleCounters {
+    fn new(layers: usize) -> Self {
+        Self {
+            decode: AtomicU64::new(0),
+            layers: (0..layers).map(|_| AtomicU64::new(0)).collect(),
+            tile: AtomicU64::new(0),
+            mvt: AtomicU64::new(0),
+            mlt: AtomicU64::new(0),
+            gzip: AtomicU64::new(0),
+        }
+    }
+
+    /// Adds the time since the last lap and resets the lap start to now.
+    fn lap(c: &AtomicU64, t: &mut Instant) {
+        let now = Instant::now();
+        c.fetch_add((now - *t).as_nanos() as u64, Ordering::Relaxed);
+        *t = now;
+    }
+
+    fn times(&self, layers: &LayerRegistry) -> AssembleTimes {
+        let d = |c: &AtomicU64| Duration::from_nanos(c.load(Ordering::Relaxed));
+        AssembleTimes {
+            decode: d(&self.decode),
+            layers: layers
+                .iter()
+                .zip(&self.layers)
+                .map(|(l, c)| (l.name.clone(), d(c)))
+                .collect(),
+            tile: d(&self.tile),
+            mvt: d(&self.mvt),
+            mlt: d(&self.mlt),
+            gzip: d(&self.gzip),
+        }
+    }
+}
+
+impl std::fmt::Display for BuildStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mb = |b: u64| b as f64 / (1 << 20) as f64;
+        writeln!(f, "source features : {}", self.source_features)?;
+        writeln!(f, "tile features   : {}", self.features)?;
+        writeln!(
+            f,
+            "sort records    : {} ({:.1} MiB, {} chunk files, {:.1} MiB on disk)",
+            self.records,
+            mb(self.sort_bytes),
+            self.sort_chunks,
+            mb(self.sort_disk_bytes)
+        )?;
+        if self.fill_rects > 0 {
+            writeln!(
+                f,
+                "fill tiles      : {} in {} rectangles (not sorted)",
+                self.fill_tiles, self.fill_rects
+            )?;
+        }
+        writeln!(
+            f,
+            "tiles           : {} (entries {}, unique {})",
+            self.tiles, self.tile_entries, self.tile_contents
+        )?;
+        writeln!(f, "output          : {:.1} MiB", mb(self.output_bytes))?;
+        write!(f, "time            : ")?;
+        if !self.setup_time.is_zero() {
+            write!(f, "setup {:.1}s, ", self.setup_time.as_secs_f64())?;
+        }
+        writeln!(
+            f,
+            "read+featurize {:.1}s, sort {:.1}s, encode+write {:.1}s, total {:.1}s",
+            self.read_time.as_secs_f64(),
+            self.sort_time.as_secs_f64(),
+            self.write_time.as_secs_f64(),
+            (self.setup_time + self.total_time).as_secs_f64()
+        )?;
+        if let Some((t, bytes)) = self
+            .largest
+            .iter()
+            .max_by_key(|(t, b)| (*b, std::cmp::Reverse(t.z)))
+        {
+            writeln!(
+                f,
+                "largest tile    : {:.1} KiB at {}/{}/{} ({} over {} KiB)",
+                *bytes as f64 / 1024.0,
+                t.z,
+                t.x,
+                t.y,
+                self.large_tiles,
+                LARGE_TILE_BYTES / 1024
+            )?;
+        }
+        if self.thinned_tiles > 0 {
+            writeln!(
+                f,
+                "thinned tiles   : {} (drop_as_needed)",
+                self.thinned_tiles
+            )?;
+        }
+        if self.coalesced_tiles > 0 {
+            writeln!(
+                f,
+                "coalesced tiles : {} (coalesce_as_needed)",
+                self.coalesced_tiles
+            )?;
+        }
+        if self.over_limit_tiles > 0 {
+            writeln!(
+                f,
+                "over the limit  : {} tiles ({} at the max zoom)",
+                self.over_limit_tiles, self.over_limit_at_max_zoom
+            )?;
+        }
+        if let Some(rss) = self.peak_rss_bytes {
+            writeln!(f, "peak RSS        : {:.1} MiB", mb(rss))?;
+        }
+        let a = &self.assemble;
+        let layers: Duration = a.layers.iter().map(|(_, d)| *d).sum();
+        if !layers.is_zero() || !a.mvt.is_zero() {
+            writeln!(
+                f,
+                "encode CPU time : decode {:.1}s, layer postprocess {:.1}s, tile postprocess {:.1}s, mvt {:.1}s, {}gzip {:.1}s",
+                a.decode.as_secs_f64(),
+                layers.as_secs_f64(),
+                a.tile.as_secs_f64(),
+                a.mvt.as_secs_f64(),
+                if a.mlt.is_zero() {
+                    String::new()
+                } else {
+                    format!("mlt {:.1}s, ", a.mlt.as_secs_f64())
+                },
+                a.gzip.as_secs_f64()
+            )?;
+            let mut by_layer: Vec<&(String, Duration)> =
+                a.layers.iter().filter(|(_, d)| !d.is_zero()).collect();
+            by_layer.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let top: Vec<String> = by_layer
+                .iter()
+                .take(5)
+                .map(|(n, d)| format!("{n} {:.1}s", d.as_secs_f64()))
+                .collect();
+            if !top.is_empty() {
+                writeln!(f, "slowest layers  : {}", top.join(", "))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Pipeline {
+    pub options: BuildOptions,
+    pub layers: Arc<LayerRegistry>,
+    pub plugins: Vec<Arc<dyn Plugin>>,
+    /// Field name -> type of emitted features for `fields_from_data` layers (by layer index).
+    data_fields: Vec<Mutex<BTreeMap<String, &'static str>>>,
+    /// Layers that emitted features into some tile (by layer index).
+    seen_layers: Vec<AtomicBool>,
+    /// Number of thinned tiles.
+    thinned: AtomicU64,
+    /// Number of tiles whose features were coalesced.
+    coalesced: AtomicU64,
+    /// Tiles still over a limit, and how many of them are at max zoom.
+    over_limit: AtomicU64,
+    over_limit_at_max_zoom: AtomicU64,
+    /// MLT attributes (layer, name) mixing strings and numbers/booleans within one tile's layer.
+    /// MLT has one typed column per attribute, so such a tile stores it as a string column.
+    mlt_mixed: Mutex<BTreeSet<(LayerId, String)>>,
+    /// Per-layer stats for `tilestats` (by layer index).
+    tilestats: Vec<Mutex<LayerStats>>,
+}
+
+/// tilestats for one layer.
+#[derive(Default)]
+struct LayerStats {
+    count: u64,
+    /// Feature counts per geometry type (point, line, polygon).
+    geometry: [u64; 3],
+    attributes: BTreeMap<String, AttrStats>,
+}
+
+#[derive(Default)]
+struct AttrStats {
+    /// Value kinds seen (bit flags; 1: string, 2: number, 4: boolean).
+    kinds: u8,
+    /// Distinct values (up to `TilestatsLimits::sample_values`); numbers are stored as text.
+    values: BTreeSet<StatValue>,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+/// Value for ordering samples: booleans, numbers (numeric order), then strings (lexicographic).
+#[derive(Debug, Clone, PartialEq)]
+enum StatValue {
+    Bool(bool),
+    Number(f64),
+    String(String),
+}
+
+impl Eq for StatValue {}
+
+impl PartialOrd for StatValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StatValue {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use StatValue::*;
+        match (self, other) {
+            (Bool(a), Bool(b)) => a.cmp(b),
+            (Number(a), Number(b)) => a.total_cmp(b),
+            (String(a), String(b)) => a.cmp(b),
+            (Bool(_), _) | (Number(_), String(_)) => std::cmp::Ordering::Less,
+            _ => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+impl StatValue {
+    fn json(&self) -> serde_json::Value {
+        match self {
+            StatValue::Bool(b) => (*b).into(),
+            StatValue::Number(n) if n.fract() == 0.0 && n.abs() < 9e15 => (*n as i64).into(),
+            StatValue::Number(n) => (*n).into(),
+            StatValue::String(s) => s.clone().into(),
+        }
+    }
+}
+
+/// An encoded and compressed tile.
+enum Encoded {
+    /// Compressed bytes (`None` if there are no features).
+    Data(Option<Vec<u8>>),
+    /// Compression was stopped early; at least this many bytes (more than the cap).
+    AtLeast(usize),
+}
+
+impl Encoded {
+    fn size(&self) -> u64 {
+        match self {
+            Encoded::Data(d) => d.as_ref().map_or(0, |d| d.len()) as u64,
+            Encoded::AtLeast(n) => *n as u64,
+        }
+    }
+}
+
+/// A batch of tiles: records read in sort order, split per tile.
+#[derive(Default)]
+struct TileBatch {
+    /// (tile ID, record range)
+    tiles: Vec<(u64, usize, usize)>,
+    /// Whether each tile's records all come from fill ranges (parallel to `tiles`).
+    fill_only: Vec<bool>,
+    keys: Vec<SortKey>,
+    spans: Vec<(usize, usize)>,
+    data: Vec<u8>,
+}
+
+/// Assembly results of fill-only tiles (keyed by [`fill_cache_key`]).
+type FillCache = Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>;
+const FILL_CACHE_ENTRIES: usize = 4096;
+
+/// Zoom followed by the records (key without tile ID, and value).
+fn fill_cache_key(z: u8, batch: &TileBatch, range: (usize, usize)) -> Vec<u8> {
+    let mut k = vec![z];
+    for i in range.0..range.1 {
+        let key = &batch.keys[i];
+        let (s, e) = batch.spans[i];
+        k.extend_from_slice(&key.order.to_le_bytes());
+        k.extend_from_slice(&key.id.to_le_bytes());
+        k.extend_from_slice(&((e - s) as u64).to_le_bytes());
+        k.extend_from_slice(&batch.data[s..e]);
+    }
+    k
+}
+
+const BATCH_BYTES: usize = 32 << 20;
+const BATCH_TILES: usize = 4096;
+/// A dense tile (e.g. a low-zoom tile holding all features) alone exceeds [`BATCH_BYTES`], making
+/// one-tile batches that only one thread can assemble. While a batch has fewer tiles than
+/// threads, keep extending it up to this size.
+const BATCH_BYTES_MAX: usize = 2 * BATCH_BYTES;
+
+/// Whether to end the batch here (called before the next tile's first record).
+fn batch_is_full(tiles: usize, bytes: usize, threads: usize) -> bool {
+    tiles >= BATCH_TILES || (bytes >= BATCH_BYTES && (tiles >= threads || bytes >= BATCH_BYTES_MAX))
+}
+
+struct BatchReader {
+    iter: SortedIter,
+    /// Next record from the sort output (peeked to merge with fill ranges).
+    head: Option<(SortKey, Vec<u8>)>,
+    fills: FillIter,
+    pending: Option<(SortKey, Vec<u8>, bool)>,
+    value: Vec<u8>,
+    /// Number of assembling threads.
+    threads: usize,
+}
+
+impl BatchReader {
+    fn new(mut iter: SortedIter, fills: FillIter) -> Result<Self> {
+        let mut value = Vec::new();
+        let head = iter.next_into(&mut value)?.map(|k| (k, value));
+        Ok(Self {
+            iter,
+            head,
+            fills,
+            pending: None,
+            value: Vec::new(),
+            threads: rayon::current_num_threads(),
+        })
+    }
+
+    /// Takes the next record, merging the sort output and fill ranges in key order (value bytes
+    /// break ties).
+    fn next_record(&mut self) -> Result<Option<(SortKey, Vec<u8>, bool)>> {
+        let take_fill = match (&self.head, self.fills.peek()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some((hk, hv)), Some((fk, fv))) => (fk, fv) < (*hk, hv.as_slice()),
+        };
+        if take_fill {
+            let mut v = std::mem::take(&mut self.value);
+            let k = self.fills.next_into(&mut v).unwrap();
+            return Ok(Some((k, v, true)));
+        }
+        let Some((k, value)) = self.head.take() else {
+            return Ok(None);
+        };
+        let mut v = std::mem::take(&mut self.value);
+        self.head = self.iter.next_into(&mut v)?.map(|k| (k, v));
+        Ok(Some((k, value, false)))
+    }
+
+    fn next(&mut self) -> Result<TileBatch> {
+        let mut b = TileBatch::default();
+        loop {
+            let (key, value, fill) = match self.pending.take() {
+                Some(p) => p,
+                None => match self.next_record()? {
+                    Some(r) => r,
+                    None => break,
+                },
+            };
+            let new_tile = b.tiles.last().is_none_or(|t| t.0 != key.tile);
+            if new_tile && batch_is_full(b.tiles.len(), b.data.len(), self.threads) {
+                self.pending = Some((key, value, fill));
+                break;
+            }
+            if new_tile {
+                let i = b.keys.len();
+                b.tiles.push((key.tile, i, i));
+                b.fill_only.push(true);
+            }
+            if !fill {
+                *b.fill_only.last_mut().unwrap() = false;
+            }
+            let start = b.data.len();
+            b.data.extend_from_slice(&value);
+            b.spans.push((start, b.data.len()));
+            b.keys.push(key);
+            b.tiles.last_mut().unwrap().2 = b.keys.len();
+            self.value = value;
+        }
+        Ok(b)
+    }
+}
+
+impl Pipeline {
+    pub fn new(
+        options: BuildOptions,
+        layers: LayerRegistry,
+        plugins: Vec<Arc<dyn Plugin>>,
+    ) -> Self {
+        let data_fields = (0..layers.len()).map(|_| Mutex::default()).collect();
+        let seen_layers = (0..layers.len()).map(|_| AtomicBool::new(false)).collect();
+        let tilestats = (0..layers.len()).map(|_| Mutex::default()).collect();
+        Self {
+            options,
+            layers: Arc::new(layers),
+            plugins,
+            data_fields,
+            seen_layers,
+            thinned: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
+            over_limit: AtomicU64::new(0),
+            over_limit_at_max_zoom: AtomicU64::new(0),
+            mlt_mixed: Mutex::default(),
+            tilestats,
+        }
+    }
+
+    /// Assembles one tile: decode -> layer post-process -> tile post-process -> MVT ->
+    /// gzip.
+    fn assemble_tile(
+        &self,
+        tile: TileCoord,
+        batch: &TileBatch,
+        range: (usize, usize),
+        times: &AssembleCounters,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut t = Instant::now();
+        let mut layers: Vec<LayerData> = Vec::new();
+        let patches = self.patches(tile);
+        for i in range.0..range.1 {
+            let key = &batch.keys[i];
+            let (s, e) = batch.spans[i];
+            let value = &batch.data[s..e];
+            let decoded = if patches.is_empty() {
+                decode_feature(key, value).map(Some)
+            } else {
+                decode_tagged_feature(key, value).map(|(mut f, tag)| {
+                    let keep = tag == 0
+                        || patches
+                            .iter()
+                            .all(|(bit, p)| tag & bit == 0 || p.apply(&mut f));
+                    keep.then_some(f)
+                })
+            };
+            let Some(f) = decoded.with_context(|| format!("decode record in tile {tile}"))? else {
+                continue;
+            };
+            let layer = key.layer();
+            match layers.last_mut() {
+                Some(l) if l.layer == layer => l.features.push(f),
+                _ => layers.push(LayerData {
+                    layer,
+                    features: vec![f],
+                }),
+            }
+        }
+        AssembleCounters::lap(&times.decode, &mut t);
+        for l in layers.iter_mut() {
+            let info = self.layers.get(l.layer);
+            for p in &self.plugins {
+                p.postprocess_layer(tile, info, &mut l.features);
+            }
+            if let Some(c) = times.layers.get(l.layer as usize) {
+                AssembleCounters::lap(c, &mut t);
+            }
+        }
+        for p in &self.plugins {
+            p.postprocess_tile(tile, &mut layers);
+        }
+        AssembleCounters::lap(&times.tile, &mut t);
+        layers.sort_by_key(|l| l.layer);
+        // Over a limit: coalesce coalescible layers, thin droppable ones, and rebuild.
+        let droppable = |l: &LayerData| self.layers.get(l.layer).drop_as_needed;
+        let coalescible = |l: &LayerData| self.layers.get(l.layer).coalesce_as_needed;
+        let info = |l: &LayerData| self.layers.get(l.layer);
+        let may_thin = tile.z < self.options.max_zoom
+            && layers
+                .iter()
+                .any(|l| droppable(l) || info(l).coalesce_strategy.is_some());
+        let may_coalesce = layers.iter().any(coalescible);
+        // While thinning, stop compressing once the output exceeds 9x the limit: beyond that the
+        // keep ratio hits its 0.1 floor anyway, so dense low-zoom tiles never fully compress
+        // discarded output.
+        let max = self.options.max_tile_bytes;
+        let max_features = self.options.max_tile_features.unwrap_or(usize::MAX);
+        let count = |layers: &[LayerData]| layers.iter().map(|l| l.features.len()).sum::<usize>();
+        let over = |data: &Encoded, layers: &[LayerData]| {
+            data.size() > max || count(layers) > max_features
+        };
+        let cap = may_thin.then(|| usize::try_from(max.saturating_mul(9)).unwrap_or(usize::MAX));
+        let mut data = self.encode_layers(&layers, times, &mut t, cap)?;
+        if may_coalesce && over(&data, &layers) {
+            for l in layers.iter_mut().filter(|l| coalescible(l)) {
+                for ty in [
+                    crate::GeometryType::Point,
+                    crate::GeometryType::Line,
+                    crate::GeometryType::Polygon,
+                ] {
+                    crate::merge::merge_multi(&mut l.features, ty);
+                }
+            }
+            self.coalesced.fetch_add(1, Ordering::Relaxed);
+            data = self.encode_layers(&layers, times, &mut t, cap)?;
+        }
+        if may_thin && over(&data, &layers) {
+            let before = count(&layers);
+            let (mut coalesced_now, mut dropped_now) = (false, false);
+            for _ in 0..12 {
+                if !over(&data, &layers) {
+                    break;
+                }
+                let by_size = max as f64 / data.size() as f64;
+                let by_count = max_features as f64 / count(&layers) as f64;
+                let keep = (by_size.min(by_count) * 0.9).clamp(0.1, 0.9);
+                // Layers with a coalesce strategy are merged; other droppable layers are thinned.
+                let merged = crate::thin::coalesce_features(
+                    &mut layers,
+                    |l| info(l).coalesce_strategy,
+                    keep,
+                );
+                if merged > 0 {
+                    coalesced_now = true;
+                }
+                let dropped = crate::thin::drop_features(
+                    &mut layers,
+                    |l| {
+                        let i = info(l);
+                        (i.drop_as_needed && i.coalesce_strategy.is_none())
+                            .then_some(i.drop_strategy)
+                    },
+                    keep,
+                );
+                dropped_now |= dropped > 0;
+                if merged + dropped == 0 {
+                    break;
+                }
+                data = self.encode_layers(&layers, times, &mut t, cap)?;
+            }
+            let after = count(&layers);
+            if coalesced_now {
+                self.coalesced.fetch_add(1, Ordering::Relaxed);
+            }
+            if dropped_now || !coalesced_now {
+                self.thinned.fetch_add(1, Ordering::Relaxed);
+            }
+            log::debug!(
+                "tile {tile}: dropped {} of {before} features to fit {} KiB",
+                before - after,
+                self.options.max_tile_bytes / 1024
+            );
+        }
+        // If compression was stopped early (thinning could not get under the limit), compress
+        // fully.
+        let data = match data {
+            Encoded::Data(d) => d,
+            Encoded::AtLeast(_) => match self.encode_layers(&layers, times, &mut t, None)? {
+                Encoded::Data(d) => d,
+                Encoded::AtLeast(_) => unreachable!("encoded without a cap"),
+            },
+        };
+        let (bytes, n) = (data.as_ref().map_or(0, |d| d.len()) as u64, count(&layers));
+        if bytes > max || n > max_features {
+            self.over_limit.fetch_add(1, Ordering::Relaxed);
+            if tile.z >= self.options.max_zoom {
+                self.over_limit_at_max_zoom.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.options.fail_on_oversize {
+                bail!(
+                    "tile {tile} is over the limit after thinning ({:.1} KiB, {n} features; the limit is {} KiB{}); \
+                     mark more layers with drop_as_needed or coalesce_as_needed, raise the limit, or build to a higher max zoom",
+                    bytes as f64 / 1024.0,
+                    max / 1024,
+                    self.options
+                        .max_tile_features
+                        .map_or(String::new(), |m| format!(" and {m} features"))
+                );
+            }
+        }
+        self.collect_fields(&layers);
+        if self.options.tilestats && tile.z >= self.options.max_zoom {
+            self.collect_tilestats(&layers);
+        }
+        Ok(data)
+    }
+
+    /// Patches of the plugins that change `tile`, with the tag bit of each plugin.
+    fn patches(&self, tile: TileCoord) -> Vec<(u64, Box<dyn TilePatch + '_>)> {
+        self.plugins
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, p)| p.patch_touches(tile))
+            .filter_map(|(i, p)| p.patch_tile(tile).map(|t| (1u64 << i, t)))
+            .collect()
+    }
+
+    /// Encodes to MVT (then MLT if configured) and compresses (`Data(None)` without features).
+    /// With `cap`, stops once the compressed output exceeds it and returns `AtLeast`.
+    fn encode_layers(
+        &self,
+        layers: &[LayerData],
+        times: &AssembleCounters,
+        t: &mut Instant,
+        cap: Option<usize>,
+    ) -> Result<Encoded> {
+        let mvt = mvt::encode_tile_with_extent(layers.iter().map(|l| {
+            let info = self.layers.get(l.layer);
+            (info.name.as_str(), l.features.as_slice(), info.extent)
+        }));
+        AssembleCounters::lap(&times.mvt, t);
+        if mvt.is_empty() {
+            return Ok(Encoded::Data(None));
+        }
+        let data = match self.options.tile_type {
+            TileType::Mvt => mvt,
+            TileType::Mlt => {
+                self.note_mixed_types(layers);
+                let mlt = crate::mlt::from_mvt(&mvt)?;
+                AssembleCounters::lap(&times.mlt, t);
+                mlt
+            }
+        };
+        if self.options.tile_compression == TileCompression::None {
+            return Ok(Encoded::Data(Some(data)));
+        }
+        let cap = cap.unwrap_or(usize::MAX);
+        let gz = gzip_capped(&data, cap);
+        AssembleCounters::lap(&times.gzip, t);
+        Ok(match gz {
+            Ok(gz) => Encoded::Data(Some(gz)),
+            Err(n) => Encoded::AtLeast(n),
+        })
+    }
+
+    fn encode_batch(
+        &self,
+        batch: &TileBatch,
+        fill_cache: Option<&FillCache>,
+        times: &AssembleCounters,
+    ) -> Result<Vec<(TileCoord, Vec<u8>)>> {
+        let n = batch.tiles.len();
+        // Fill-only tiles with the same zoom and records assemble identically. Deduplicate within
+        // the batch (ocean batches are nearly all identical) and hit the cache once per batch.
+        let keys: Vec<Option<Vec<u8>>> = match fill_cache {
+            Some(_) => batch
+                .tiles
+                .par_iter()
+                .zip(batch.fill_only.par_iter())
+                .map(|(&(id, s, e), &fill_only)| {
+                    let tile = TileCoord::from_tile_id(id);
+                    // Patched tiles depend on their position.
+                    (fill_only && !self.plugins.iter().any(|p| p.patch_touches(tile)))
+                        .then(|| fill_cache_key(tile.z, batch, (s, e)))
+                })
+                .collect(),
+            None => vec![None; n],
+        };
+        // Tile -> group of identical content; and the first tile of each group.
+        let mut group: Vec<Option<usize>> = vec![None; n];
+        let mut first: Vec<usize> = Vec::new();
+        let mut index: crate::fasthash::HashMap<&[u8], usize> = Default::default();
+        for (i, k) in keys.iter().enumerate() {
+            if let Some(k) = k {
+                let g = *index.entry(k.as_slice()).or_insert_with(|| {
+                    first.push(i);
+                    first.len() - 1
+                });
+                group[i] = Some(g);
+            }
+        }
+        let mut done: Vec<Option<Option<Vec<u8>>>> = match fill_cache {
+            Some(cache) if !first.is_empty() => {
+                let c = cache.lock().unwrap();
+                first
+                    .iter()
+                    .map(|&i| c.get(keys[i].as_deref().unwrap()).cloned())
+                    .collect()
+            }
+            _ => vec![None; first.len()],
+        };
+        // Assemble non-fill tiles and the first tile of each uncached group.
+        let todo: Vec<usize> = (0..n)
+            .filter(|&i| match group[i] {
+                None => true,
+                Some(g) => first[g] == i && done[g].is_none(),
+            })
+            .collect();
+        let built: Result<Vec<Option<Vec<u8>>>> = todo
+            .par_iter()
+            // Heavy tiles (e.g. building-dense z13) are adjacent in Hilbert order, so let threads
+            // steal one tile at a time; the default splitting leaves one thread with a run of heavy
+            // tiles.
+            .with_max_len(1)
+            .map(|&i| {
+                let (id, s, e) = batch.tiles[i];
+                self.assemble_tile(TileCoord::from_tile_id(id), batch, (s, e), times)
+            })
+            .collect();
+        let mut data: Vec<Option<Vec<u8>>> = vec![None; n];
+        let mut new_entries = Vec::new();
+        for (&i, d) in todo.iter().zip(built?) {
+            match group[i] {
+                Some(g) => {
+                    new_entries.push((keys[i].clone().unwrap(), d.clone()));
+                    done[g] = Some(d);
+                }
+                None => data[i] = d,
+            }
+        }
+        if let Some(cache) = fill_cache
+            && !new_entries.is_empty()
+        {
+            let mut c = cache.lock().unwrap();
+            for (k, d) in new_entries {
+                if c.len() >= FILL_CACHE_ENTRIES {
+                    c.clear();
+                }
+                c.insert(k, d);
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        for (i, d) in data.into_iter().enumerate() {
+            let d = match group[i] {
+                Some(g) => done[g].clone().flatten(),
+                None => d,
+            };
+            if let Some(d) = d {
+                out.push((TileCoord::from_tile_id(batch.tiles[i].0), d));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn run(&self, sources: &[&dyn Source], output: &Path) -> Result<BuildStats> {
+        // Check before reading: writing happens only after reading, hours later for planet.
+        crate::output::check_replaceable(output)?;
+        let progress = Progress::new();
+        let counters = Counters::default();
+        let tiles_written = AtomicU64::new(0);
+        let extra = || {
+            let mut s = String::new();
+            let tiles = tiles_written.load(Ordering::Relaxed);
+            if tiles > 0 {
+                s += &format!(" | tiles {tiles}");
+            } else {
+                s += &format!(
+                    " | features {}, records {}",
+                    counters.features.load(Ordering::Relaxed),
+                    counters.records.load(Ordering::Relaxed)
+                );
+            }
+            if let Some(rss) = crate::stats::current_rss_bytes() {
+                s += &format!(", RSS {}", human_bytes(rss as f64));
+            }
+            s
+        };
+        progress.report_while(self.options.progress_interval, extra, || {
+            self.run_with(sources, output, &progress, &counters, &tiles_written)
+        })
+    }
+
+    fn run_with(
+        &self,
+        sources: &[&dyn Source],
+        output: &Path,
+        progress: &Progress,
+        counters: &Counters,
+        tiles_written: &AtomicU64,
+    ) -> Result<BuildStats> {
+        let t0 = Instant::now();
+        let o = &self.options;
+        let sorter = Sorter::new(&o.tmp_dir, o.sort_chunk_bytes)?;
+        // Report an unwritable output before spending time on reading and sorting.
+        crate::output::compression_for(output, Some(o.tile_compression), o.tile_compression)?;
+        let mut writer = crate::output::create(output, o.tile_type)?;
+        let bounds = Mutex::new(EMPTY_BOUNDS);
+        let fills = Mutex::new(Vec::new());
+        let skip = self.skipped();
+        let small_dropped = o
+            .hint_keep_small
+            .then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let mask = o.polygon.as_ref().map(|p| {
+            let m = TileMask::new(p, o.max_zoom);
+            log::info!(
+                "polygon covers {} tiles at z{}",
+                m.count(o.max_zoom),
+                o.max_zoom
+            );
+            Arc::new(m)
+        });
+        {
+            let mut ctx = SourceContext {
+                plugins: &self.plugins,
+                layers: &self.layers,
+                renderer: Renderer {
+                    min_zoom: o.min_zoom,
+                    max_zoom: o.max_zoom,
+                    bounds: o.world_bounds(),
+                    part: o.part,
+                    mask: mask.clone(),
+                    small_dropped: small_dropped.clone(),
+                },
+                sink: sorter.sink(),
+                counters,
+                bounds: &bounds,
+                fills: &fills,
+                skip: &skip,
+                progress,
+                read_bounds: HashMap::default(),
+            };
+            // Read extent for external data: widened to the tiles touching the bounds at the lowest
+            // zoom the plugins request; just the bounds' bbox if no plugin emits features from the
+            // source.
+            if let Some(r) = ctx.renderer.bounds {
+                for s in sources.iter().filter(|s| s.clip_to_bounds()) {
+                    if s.strict_bounds() {
+                        ctx.read_bounds.insert(s.name().to_string(), r);
+                        continue;
+                    }
+                    let z = self
+                        .plugins
+                        .iter()
+                        .filter_map(|p| p.source_min_zoom(s.name()))
+                        .min()
+                        .map(|z| z.max(o.min_zoom));
+                    let b = z
+                        .and_then(|z| ctx.renderer.reach(z, READ_MARGIN_PX))
+                        .unwrap_or(r);
+                    ctx.read_bounds.insert(s.name().to_string(), b);
+                }
+            }
+            for s in sources {
+                let ts = Instant::now();
+                log::info!("reading source '{}'", s.name());
+                progress.start(format!("reading '{}'", s.name()), 0, Unit::Count);
+                s.read(&ctx)
+                    .with_context(|| format!("read source '{}'", s.name()))?;
+                let mut finished = Vec::new();
+                for p in &self.plugins {
+                    p.finish_source(s.name(), &mut finished);
+                }
+                if !finished.is_empty() {
+                    log::info!(
+                        "source '{}': {} features from plugins after reading",
+                        s.name(),
+                        finished.len()
+                    );
+                    finished
+                        .into_par_iter()
+                        .for_each_init(|| ctx.worker(), |w, f| w.process_finished(f));
+                }
+                log::info!(
+                    "source '{}' done in {:.1}s",
+                    s.name(),
+                    ts.elapsed().as_secs_f64()
+                );
+            }
+            let mut finished = Vec::new();
+            for p in &self.plugins {
+                p.finish_all(&mut finished);
+            }
+            if !finished.is_empty() {
+                log::info!(
+                    "{} features from plugins after reading all sources",
+                    finished.len()
+                );
+                finished
+                    .into_par_iter()
+                    .for_each_init(|| ctx.worker(), |w, f| w.process_finished(f));
+            }
+        }
+        let read_time = t0.elapsed();
+        log::info!(
+            "featurized {} source features into {} features / {} records",
+            counters.source_features.load(Ordering::Relaxed),
+            counters.features.load(Ordering::Relaxed),
+            counters.records.load(Ordering::Relaxed)
+        );
+
+        let t1 = Instant::now();
+        progress.start("sort", 0, Unit::Count);
+        let runs = sorter.finish()?;
+        let runs_records = runs.records;
+        let (sort_bytes, sort_chunks, sort_disk_bytes) =
+            (runs.bytes, runs.chunk_count(), runs.disk_bytes);
+        let sort_time = t1.elapsed();
+        log::info!(
+            "sorted {} records ({:.1} MiB, {} chunk files, {:.1} MiB on disk) in {:.1}s",
+            runs.records,
+            sort_bytes as f64 / (1 << 20) as f64,
+            sort_chunks,
+            sort_disk_bytes as f64 / (1 << 20) as f64,
+            sort_time.as_secs_f64()
+        );
+
+        let t2 = Instant::now();
+        let fills = FillIter::new(fills.into_inner().unwrap(), o.part).with_mask(mask);
+        let (fill_rects, fill_tiles) = fills.counts();
+        if fill_rects > 0 {
+            log::info!("{fill_tiles} fill tiles in {fill_rects} rectangles (not sorted)");
+        }
+        let mut reader = BatchReader::new(runs.into_sorted_iter()?, fills)?;
+        let fill_cache: Option<FillCache> = (!self.plugins.is_empty()
+            && self.plugins.iter().all(|p| p.fill_tiles_ignore_position()))
+        .then(Default::default);
+        let times = AssembleCounters::new(self.layers.len());
+        progress.start("encode", runs_records + fill_tiles, Unit::Count);
+        let mut largest: Vec<Option<(TileCoord, u64)>> = Vec::new();
+        let mut large_tiles = 0u64;
+        let mut batch = reader.next()?;
+        while !batch.tiles.is_empty() {
+            let (encoded, next) = rayon::join(
+                || self.encode_batch(&batch, fill_cache.as_ref(), &times),
+                || reader.next(),
+            );
+            for (tile, data) in encoded? {
+                let bytes = data.len() as u64;
+                let z = tile.z as usize;
+                if largest.len() <= z {
+                    largest.resize(z + 1, None);
+                }
+                if largest[z].is_none_or(|(_, b)| bytes > b) {
+                    largest[z] = Some((tile, bytes));
+                }
+                if bytes > LARGE_TILE_BYTES {
+                    large_tiles += 1;
+                    log::debug!(
+                        "tile {}/{}/{} is {:.1} KiB",
+                        tile.z,
+                        tile.x,
+                        tile.y,
+                        bytes as f64 / 1024.0
+                    );
+                }
+                writer.add_tile(tile, &data)?;
+            }
+            progress.add(batch.keys.len() as u64);
+            tiles_written.store(writer.tile_count(), Ordering::Relaxed);
+            batch = next?;
+        }
+        let tiles = writer.tile_count();
+
+        let b = *bounds.lock().unwrap();
+        let (bounds_ll, center) = if b[0] <= b[2] {
+            let (min_lon, max_lat) = world_to_lonlat([b[0], b[1]]);
+            let (max_lon, min_lat) = world_to_lonlat([b[2], b[3]]);
+            let (clon, clat) = world_to_lonlat([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]);
+            let size = (b[2] - b[0]).max(b[3] - b[1]).max(1e-9);
+            let z = (1.0 / size)
+                .log2()
+                .floor()
+                .clamp(o.min_zoom as f64, o.max_zoom as f64) as u8;
+            ([min_lon, min_lat, max_lon, max_lat], (clon, clat, z))
+        } else {
+            ([-180.0, -85.0, 180.0, 85.0], (0.0, 0.0, o.min_zoom))
+        };
+        let mut metadata = self.metadata();
+        if let Some(m) = metadata.as_object_mut() {
+            for s in sources {
+                m.extend(
+                    s.metadata()
+                        .with_context(|| format!("metadata of source '{}'", s.name()))?,
+                );
+            }
+        }
+        let written = writer.finish(&WriterOptions {
+            min_zoom: o.min_zoom,
+            max_zoom: o.max_zoom,
+            bounds: bounds_ll,
+            center,
+            metadata,
+            tile_compression: o.tile_compression,
+            tile_type: o.tile_type,
+        })?;
+        let write_time = t2.elapsed();
+        let output_bytes = match written.bytes {
+            Some(b) => b,
+            None => std::fs::metadata(output)?.len(),
+        };
+        log::info!(
+            "wrote {} tiles ({} unique) to {} in {:.1}s",
+            tiles,
+            written.tile_contents,
+            output.display(),
+            write_time.as_secs_f64()
+        );
+        let largest: Vec<(TileCoord, u64)> = largest.into_iter().flatten().collect();
+        let mixed = std::mem::take(&mut *self.mlt_mixed.lock().unwrap());
+        if !mixed.is_empty() {
+            let names: Vec<String> = mixed
+                .iter()
+                .take(10)
+                .map(|(l, k)| format!("{}.{k}", self.layers.get(*l).name))
+                .collect();
+            log::warn!(
+                "{} attributes mix strings with numbers or booleans in one tile layer: {}{}. \
+                 MLT keeps one type per attribute in a tile layer, so in those tiles all their values are strings \
+                 (give each a single type: `type: string` on the attribute in the schema, `-T NAME:TYPE` with `tile`)",
+                mixed.len(),
+                names.join(", "),
+                if mixed.len() > names.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            );
+        }
+        if let Some(n) = &small_dropped {
+            let n = n.load(Ordering::Relaxed);
+            // Counts each dropped zoom per feature; stay quiet when only a few islands disappear.
+            if n > 0 && n >= counters.features.load(Ordering::Relaxed) / 10 {
+                log::info!(
+                    "{n} lines and polygons were left out of lower-zoom tiles as smaller than min_pixel_size; \
+                     --keep-small keeps a share of them as 1 px squares and short dashes, so that their spread \
+                     stays visible at low zooms"
+                );
+            }
+        }
+        let thinned_tiles = self.thinned.load(Ordering::Relaxed);
+        if thinned_tiles > 0 {
+            log::info!(
+                "dropped features from {thinned_tiles} tiles to fit {} KiB (drop_as_needed)",
+                o.max_tile_bytes / 1024
+            );
+        }
+        let coalesced_tiles = self.coalesced.load(Ordering::Relaxed);
+        if coalesced_tiles > 0 {
+            log::info!(
+                "coalesced features in {coalesced_tiles} tiles to fit the limit (coalesce_as_needed)"
+            );
+        }
+        let over_limit_tiles = self.over_limit.load(Ordering::Relaxed);
+        let over_limit_at_max_zoom = self.over_limit_at_max_zoom.load(Ordering::Relaxed);
+        if over_limit_tiles > 0
+            && (o.max_tile_features.is_some() || o.max_tile_bytes != LARGE_TILE_BYTES)
+        {
+            log::warn!(
+                "{over_limit_tiles} tiles ({over_limit_at_max_zoom} at the max zoom) are still over the limit of {} KiB{}",
+                o.max_tile_bytes / 1024,
+                o.max_tile_features
+                    .map_or(String::new(), |m| format!(" or {m} features"))
+            );
+        }
+        if large_tiles > 0 {
+            let (t, bytes) = largest.iter().max_by_key(|(_, b)| *b).unwrap();
+            log::warn!(
+                "{large_tiles} tiles are over {} KiB compressed (the largest is {}/{}/{}, {:.1} KiB); \
+                 viewers may be slow to draw them (see `planetore inspect --largest`)",
+                LARGE_TILE_BYTES / 1024,
+                t.z,
+                t.x,
+                t.y,
+                *bytes as f64 / 1024.0
+            );
+        }
+        Ok(BuildStats {
+            largest,
+            large_tiles,
+            thinned_tiles,
+            coalesced_tiles,
+            over_limit_tiles,
+            over_limit_at_max_zoom,
+            source_features: counters.source_features.load(Ordering::Relaxed),
+            features: counters.features.load(Ordering::Relaxed),
+            records: counters.records.load(Ordering::Relaxed),
+            fill_rects: fill_rects as u64,
+            fill_tiles,
+            sort_bytes,
+            sort_chunks,
+            sort_disk_bytes,
+            tiles,
+            tile_entries: written.tile_entries,
+            tile_contents: written.tile_contents,
+            output_bytes,
+            read_time,
+            sort_time,
+            write_time,
+            total_time: t0.elapsed(),
+            setup_time: Duration::ZERO,
+            peak_rss_bytes: peak_rss_bytes(),
+            assemble: times.times(&self.layers),
+        })
+    }
+
+    /// Collects field names and types for `fields_from_data` layers (String on type conflict).
+    fn collect_fields(&self, layers: &[LayerData]) {
+        for l in layers {
+            if l.features.is_empty() {
+                continue;
+            }
+            self.seen_layers[l.layer as usize].store(true, Ordering::Relaxed);
+            if !self.layers.get(l.layer).fields_from_data {
+                continue;
+            }
+            let mut seen: BTreeMap<&str, &'static str> = BTreeMap::new();
+            for f in &l.features {
+                for (k, v) in &f.attrs {
+                    let ty = field_type(v);
+                    seen.entry(k.as_str())
+                        .and_modify(|t| {
+                            if *t != ty {
+                                *t = "String"
+                            }
+                        })
+                        .or_insert(ty);
+                }
+            }
+            let mut all = self.data_fields[l.layer as usize].lock().unwrap();
+            for (k, ty) in seen {
+                match all.get_mut(k) {
+                    Some(t) if *t != ty => *t = "String",
+                    Some(_) => {}
+                    None => {
+                        all.insert(k.to_string(), ty);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Counts features, geometry types and attribute values per layer for tilestats.
+    fn collect_tilestats(&self, layers: &[LayerData]) {
+        for l in layers {
+            if l.features.is_empty() {
+                continue;
+            }
+            let mut st = self.tilestats[l.layer as usize].lock().unwrap();
+            st.count += l.features.len() as u64;
+            for f in &l.features {
+                st.geometry[f.geometry.geometry_type() as usize - 1] += 1;
+                for (k, v) in &f.attrs {
+                    if !st.attributes.contains_key(k.as_str())
+                        && st.attributes.len() >= self.options.tilestats_limits.attributes
+                    {
+                        continue;
+                    }
+                    let a = st.attributes.entry(k.clone()).or_default();
+                    let sv = match v {
+                        Value::String(s) => {
+                            a.kinds |= 1;
+                            StatValue::String(s.clone())
+                        }
+                        Value::Int(_) | Value::Double(_) => {
+                            let n = match v {
+                                Value::Int(i) => *i as f64,
+                                Value::Double(d) => *d,
+                                _ => unreachable!(),
+                            };
+                            a.kinds |= 2;
+                            a.min = Some(a.min.map_or(n, |m| m.min(n)));
+                            a.max = Some(a.max.map_or(n, |m| m.max(n)));
+                            StatValue::Number(n)
+                        }
+                        Value::Bool(b) => {
+                            a.kinds |= 4;
+                            StatValue::Bool(*b)
+                        }
+                    };
+                    if a.values.len() < self.options.tilestats_limits.sample_values {
+                        a.values.insert(sv);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The metadata `tilestats` (Mapbox tilestats format).
+    fn tilestats_json(&self, layer_ids: &[usize]) -> serde_json::Value {
+        let layers: Vec<serde_json::Value> = layer_ids
+            .iter()
+            .map(|&i| {
+                let st = self.tilestats[i].lock().unwrap();
+                let geometry = match st.geometry.iter().enumerate().max_by_key(|(_, n)| **n) {
+                    Some((_, 0)) | None => serde_json::Value::Null,
+                    Some((0, _)) => "Point".into(),
+                    Some((1, _)) => "LineString".into(),
+                    Some(_) => "Polygon".into(),
+                };
+                let attributes: Vec<serde_json::Value> = st
+                    .attributes
+                    .iter()
+                    .map(|(k, a)| {
+                        let ty = match a.kinds {
+                            1 => "string",
+                            2 => "number",
+                            4 => "boolean",
+                            _ => "mixed",
+                        };
+                        let mut j = serde_json::json!({
+                            "attribute": k,
+                            "count": a.values.len(),
+                            "type": ty,
+                            "values": a.values.iter().take(self.options.tilestats_limits.values).map(StatValue::json).collect::<Vec<_>>(),
+                        });
+                        if let (Some(min), Some(max)) = (a.min, a.max) {
+                            j["min"] = StatValue::Number(min).json();
+                            j["max"] = StatValue::Number(max).json();
+                        }
+                        j
+                    })
+                    .collect();
+                let mut j = serde_json::json!({
+                    "layer": self.layers.get(i as LayerId).name,
+                    "count": st.count,
+                    "attributeCount": attributes.len(),
+                    "attributes": attributes,
+                });
+                if !geometry.is_null() {
+                    j["geometry"] = geometry;
+                }
+                j
+            })
+            .collect();
+        serde_json::json!({"layerCount": layers.len(), "layers": layers})
+    }
+
+    /// Records attributes with inconsistent types for MLT ([`Self::mlt_mixed`]). Ints and doubles
+    /// both become f64, so they do not count as mixed.
+    fn note_mixed_types(&self, layers: &[LayerData]) {
+        let kind = |v: &Value| match v {
+            Value::String(_) => 1u8,
+            Value::Int(_) | Value::Double(_) => 2,
+            Value::Bool(_) => 4,
+        };
+        for l in layers {
+            let mut kinds: HashMap<&str, u8> = HashMap::new();
+            for f in &l.features {
+                for (k, v) in &f.attrs {
+                    *kinds.entry(k.as_str()).or_default() |= kind(v);
+                }
+            }
+            for (k, m) in kinds {
+                if m.count_ones() > 1 {
+                    let mut mixed = self.mlt_mixed.lock().unwrap();
+                    if !mixed.iter().any(|(id, n)| *id == l.layer && n == k) {
+                        mixed.insert((l.layer, k.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Per layer, true if it is not output.
+    fn skipped(&self) -> Vec<bool> {
+        (0..self.layers.len())
+            .map(|i| self.options.skip_layers.contains(&(i as LayerId)))
+            .collect()
+    }
+
+    /// PMTiles metadata (close to TileJSON).
+    pub fn metadata(&self) -> serde_json::Value {
+        let o = &self.options;
+        let skip = self.skipped();
+        // Use indices from before removing skipped layers (data_fields is indexed by layer).
+        let ids: Vec<usize> = (0..self.layers.len())
+            .filter(|&i| {
+                !skip[i] && (!o.omit_empty_layers || self.seen_layers[i].load(Ordering::Relaxed))
+            })
+            .collect();
+        let layers: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|&i| (i, self.layers.get(i as LayerId)))
+            .map(|(i, l)| {
+                let mut fields = l.fields.clone();
+                if l.fields_from_data {
+                    for (k, ty) in self.data_fields[i].lock().unwrap().iter() {
+                        fields.entry(k.clone()).or_insert_with(|| ty.to_string());
+                    }
+                }
+                serde_json::json!({
+                    "id": l.name,
+                    "description": l.description,
+                    "minzoom": l.min_zoom.max(o.min_zoom),
+                    "maxzoom": l.max_zoom.min(o.max_zoom),
+                    "fields": fields,
+                })
+            })
+            .collect();
+        let mut m = serde_json::json!({
+            "name": o.name,
+            "description": o.description,
+            "attribution": o.attribution,
+            "type": "baselayer",
+            "format": o.tile_type.mbtiles_format(),
+            "version": "1",
+            "generator": concat!("planetore ", env!("CARGO_PKG_VERSION")),
+            "vector_layers": layers,
+        });
+        if o.tilestats {
+            m["tilestats"] = self.tilestats_json(&ids);
+        }
+        if let Some(h) = &o.git_hash {
+            m[crate::pmtiles::GIT_HASH_KEY] = h.clone().into();
+        }
+        // Part files: which part (1-based) and which build.
+        if let Some((k, n)) = o.part {
+            m[crate::pmtiles::PART_KEY] = format!("{}/{n}", k + 1).into();
+            if let Some(id) = &o.build_id {
+                m[crate::pmtiles::BUILD_KEY] = id.clone().into();
+            }
+        }
+        m
+    }
+}
+
+/// Type name for `vector_layers` fields.
+fn field_type(v: &crate::feature::Value) -> &'static str {
+    use crate::feature::Value;
+    match v {
+        Value::String(_) => "String",
+        Value::Int(_) | Value::Double(_) => "Number",
+        Value::Bool(_) => "Boolean",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Batches end at 4,096 tiles or 32 MiB, but continue up to 64 MiB while there are fewer tiles
+    /// than threads (dense tiles).
+    #[test]
+    fn batches_keep_heavy_tiles_together() {
+        let mib = 1 << 20;
+        assert!(!batch_is_full(10, 31 * mib, 4));
+        assert!(batch_is_full(4096, mib, 4));
+        assert!(batch_is_full(4, 32 * mib, 4));
+        assert!(!batch_is_full(1, 40 * mib, 4));
+        assert!(!batch_is_full(3, 63 * mib, 4));
+        assert!(batch_is_full(1, 64 * mib, 4));
+        assert!(batch_is_full(2, 33 * mib, 1));
+    }
+}

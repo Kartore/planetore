@@ -1,0 +1,10 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {"name": "Border C"},
+      "geometry": {"type": "LineString", "coordinates": [[141.3502, 43.0652], [141.3518, 43.0656], [141.3536, 43.0650]]}
+    }
+  ]
+}

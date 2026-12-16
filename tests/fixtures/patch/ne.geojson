@@ -1,0 +1,101 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "kind": "region",
+        "name": "Region A"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              141.3,
+              43.03
+            ],
+            [
+              141.4,
+              43.03
+            ],
+            [
+              141.4,
+              43.1
+            ],
+            [
+              141.3,
+              43.1
+            ],
+            [
+              141.3,
+              43.03
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "kind": "border",
+        "name": "Border B"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            141.305,
+            43.066
+          ],
+          [
+            141.3505,
+            43.0661
+          ],
+          [
+            141.353,
+            43.0655
+          ],
+          [
+            141.395,
+            43.0663
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "kind": "region",
+        "name": "Region E"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              141.5,
+              43.2
+            ],
+            [
+              141.52,
+              43.2
+            ],
+            [
+              141.52,
+              43.215
+            ],
+            [
+              141.5,
+              43.215
+            ],
+            [
+              141.5,
+              43.2
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

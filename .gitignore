@@ -1,0 +1,8 @@
+/target
+*.pmtiles
+!tests/fixtures/*.pmtiles
+/examples/*/data/
+/tmp/
+/examples/wasm-plugin/target
+__pycache__/
+/THIRD-PARTY-LICENSES.txt

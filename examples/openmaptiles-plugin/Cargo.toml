@@ -1,0 +1,19 @@
+[package]
+name = "planetore-openmaptiles"
+description = "OpenMapTiles-compatible schema (a planetore plugin). Port of planetiler-openmaptiles (BSD-3-Clause)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+# Code ported from planetiler-openmaptiles (BSD-3-Clause) and Planetiler (Apache-2.0); the OpenMapTiles
+# schema's cartography is CC-BY-4.0. See LICENSE-planetiler-openmaptiles.md and NOTICE
+license = "Apache-2.0 AND BSD-3-Clause AND CC-BY-4.0"
+
+[dependencies]
+anyhow.workspace = true
+i_overlay.workspace = true
+log.workspace = true
+planetore-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

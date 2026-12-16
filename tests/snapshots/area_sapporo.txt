@@ -1,0 +1,173 @@
+tiles=74 entries=62 contents=52 zoom=0..14 clustered=true
+bounds_e7=1412900000,430000000,1414000000,430888636 center_e7=1413450000,430444479 z11
+metadata={"attribution":"© OpenStreetMap contributors","description":"","format":"pbf","generator":"planetore VERSION","name":"planetore area test","type":"baselayer","vector_layers":[{"description":"","fields":{"class":"String"},"id":"water","maxzoom":14,"minzoom":0},{"description":"","fields":{"class":"String"},"id":"area","maxzoom":14,"minzoom":10}],"version":"1"}
+
+4/14/5 layers=water features=1 content#7271ea2b8f685b22 ["ocean":1]
+5/28/11 layers=water features=1 content#486a5fc086473707 ["ocean":1]
+6/57/23 layers=water features=1 content#97cd25cf7ce4b709 ["ocean":1]
+7/114/47 layers=water features=1 content#eaa19ee8cbc9fefe ["ocean":1]
+7/114/46 layers=water features=1 content#50aa37cd9b41162e ["ocean":1]
+8/228/94 layers=water features=1 content#4808b2e5c49dca77 ["ocean":1]
+8/228/93 layers=water features=1 content#c5cfff998dfb3bb8 ["ocean":1]
+9/456/188 layers=water features=1 content#83daebfc462eb725 ["ocean":1]
+9/457/188 layers=water features=1 content#7d74baf17b38cc8b ["ocean":1]
+9/457/187 layers=water features=1 content#b686f54c8a25b96e ["ocean":1]
+9/456/187 layers=water features=1 content#8ccab1eabb7aed09 ["ocean":1]
+10/913/376 layers=water features=1 content#f9b6539a4e3e5ca9 ["ocean":1]
+10/914/376 layers=water,area features=4 content#896c9de38aa7d2af ["education":1 "garden":1 "ocean":1 "wood":1]
+10/914/375 layers=water,area features=2 content#ffc24f37ee12ec1d ["education":1 "ocean":1]
+10/913/375 layers=water,area features=2 content#e50fe5865801aad9 ["education":1 "ocean":1]
+11/1827/752 layers=water features=1 content#5c5a5d4d90b055ad ["ocean":1]
+11/1828/752 layers=water,area features=6 content#3ac65f535df29182 ["construction":1 "education":1 "garden":1 "ocean":1 "park":1 "wood":1]
+11/1828/751 layers=water,area features=3 content#bfa629d2045e51aa ["construction":1 "education":1 "ocean":1]
+11/1827/751 layers=water,area features=2 content#1f0549214a643f19 ["education":1 "ocean":1]
+12/3655/1505 layers=water features=1 content#87655a03f5592eee ["ocean":1]
+12/3655/1504 layers=water features=1 content#d347712dbabde9c8 ["ocean":1]
+12/3656/1504 layers=water,area features=16 content#797abb6ed3cedda8 ["brownfield":1 "construction":1 "education":1 "forest":1 "garden":1 "greenfield":1 "hospital":1 "ocean":1 "park":1 "parking":1 "residential":1 "social_facility":1 "theatre":1 "townhall":1 "water":1 "wood":1]
+12/3656/1505 layers=water features=1 content#0654f93da58a3e59 ["ocean":1]
+12/3656/1503 layers=water,area features=5 content#fc7136ab2000af2b ["construction":1 "education":1 "ocean":1 "parking":1 "residential":1]
+12/3655/1503 layers=water features=1 content#f5d89e7fae422fc8 ["ocean":1]
+13/7311/3010 layers=water features=1 content#546a5e746efd4e9d ["ocean":1]
+13/7311/3009 layers=water features=1 content#ac37a7d6f6cc1f8f ["ocean":1]
+13/7311/3008 layers=water features=1 content#ac37a7d6f6cc1f8f ["ocean":1]
+13/7312/3008 layers=water,area features=20 content#c06648cc0c1e62e3 ["adult_gaming_centre":1 "bicycle_parking":1 "brownfield":1 "construction":1 "education":1 "forest":1 "garden":1 "greenfield":1 "hospital":1 "ocean":1 "park":1 "parking":1 "police":1 "residential":1 "social_facility":1 "studio":1 "theatre":1 "townhall":1 "water":1 "wood":1]
+13/7313/3008 layers=water features=1 content#7d1021c7d4c51e0f ["ocean":1]
+13/7313/3009 layers=water features=1 content#1884293469324216 ["ocean":1]
+13/7312/3009 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+13/7312/3010 layers=water features=1 content#42051f4fc04c6525 ["ocean":1]
+13/7313/3010 layers=water features=1 content#3176394b07ef9153 ["ocean":1]
+13/7313/3007 layers=water features=1 content#f0f293349be1ffa7 ["ocean":1]
+13/7312/3007 layers=water,area features=7 content#ffde3991d22b5439 ["construction":1 "education":1 "ocean":1 "park":1 "parking":1 "residential":1 "water":1]
+13/7311/3007 layers=water features=1 content#390b05337b5deb3e ["ocean":1]
+14/14623/6020 layers=water features=1 content#d16cc0002ec22bb8 ["ocean":1]
+14/14622/6020 layers=water features=1 content#6c5bf8ff3e2ceda9 ["ocean":1]
+14/14622/6018 layers=water features=1 content#5704faaca035fb22 ["ocean":1]
+14/14622/6019 layers=water features=1 content#5704faaca035fb22 ["ocean":1]
+14/14623/6019 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14623/6018 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14623/6017 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14622/6017 layers=water features=1 content#5704faaca035fb22 ["ocean":1]
+14/14622/6016 layers=water features=1 content#5704faaca035fb22 ["ocean":1]
+14/14623/6016 layers=water features=1 content#aa2185aff53b3432 ["ocean":1]
+14/14624/6016 layers=water,area features=70 content#f6a85ec233156e62 ["bicycle_parking":2 "construction":2 "education":1 "forest":4 "garden":10 "grass":9 "ocean":1 "park":1 "parking":20 "parking_space":6 "police":3 "scrub":3 "social_facility":1 "studio":1 "townhall":3 "water":2 "wood":1]
+14/14624/6017 layers=water features=1 content#aa2185aff53b3432 ["ocean":1]
+14/14625/6017 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14625/6016 layers=water,area features=93 content#5047f48d6c3c4c60 ["adult_gaming_centre":2 "bar":1 "bicycle_parking":1 "brownfield":1 "construction":11 "garden":4 "grass":5 "grassland":6 "greenfield":2 "hospital":1 "ocean":1 "park":2 "parking":34 "place_of_worship":1 "police":2 "residential":1 "scrub":7 "studio":1 "theatre":1 "water":7 "wood":2]
+14/14626/6016 layers=water features=1 content#aa2185aff53b3432 ["ocean":1]
+14/14627/6016 layers=water features=1 content#3f02e448b64a4024 ["ocean":1]
+14/14627/6017 layers=water features=1 content#3f02e448b64a4024 ["ocean":1]
+14/14626/6017 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14626/6018 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14627/6018 layers=water features=1 content#3f02e448b64a4024 ["ocean":1]
+14/14627/6019 layers=water features=1 content#3f02e448b64a4024 ["ocean":1]
+14/14626/6019 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14625/6019 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14625/6018 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14624/6018 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14624/6019 layers=water features=1 content#a6725d7431bc41ed ["ocean":1]
+14/14624/6020 layers=water features=1 content#4b34bbd55784f3f5 ["ocean":1]
+14/14625/6020 layers=water features=1 content#f4b76b90e64a2a51 ["ocean":1]
+14/14626/6020 layers=water features=1 content#f4b76b90e64a2a51 ["ocean":1]
+14/14627/6020 layers=water features=1 content#89cde880b7900ea1 ["ocean":1]
+14/14627/6015 layers=water features=1 content#dd6f3b23f8795ef1 ["ocean":1]
+14/14626/6015 layers=water features=1 content#65ca43e72cdfbedf ["ocean":1]
+14/14625/6015 layers=water,area features=29 content#825314a774732f85 ["construction":3 "grassland":6 "ocean":1 "park":1 "parking":7 "scrub":5 "taxi":1 "water":2 "wood":3]
+14/14624/6014 layers=area features=1 content#2d3829450a79eca8 ["education":1]
+14/14624/6015 layers=water,area features=21 content#2a73a9d4b57c97e7 ["education":1 "forest":1 "ocean":1 "parking":12 "residential":1 "scrub":4 "taxi":1]
+14/14623/6015 layers=water features=1 content#65ca43e72cdfbedf ["ocean":1]
+14/14622/6015 layers=water features=1 content#fd09b2a801933150 ["ocean":1]
+
+# 14/14625/6016
+water id=10 class="ocean" | Polygon polys=1 rings=1 geom#feccffd73a974d6a
+area id=1155119222 class="adult_gaming_centre" | Polygon polys=1 rings=1 geom#2b362b3e4e1bc61a
+area id=1167775602 class="parking" | Polygon polys=1 rings=1 geom#e29f6b9a137f5d85
+area id=1167778832 class="parking" | Polygon polys=1 rings=1 geom#01f46e1fa10f6397
+area id=1547097802 class="parking" | Polygon polys=1 rings=1 geom#b79e51e3663c9b27
+area id=1555899322 class="theatre" | Polygon polys=1 rings=1 geom#e4cbce3435a58e9b
+area id=1555952832 class="adult_gaming_centre" | Polygon polys=1 rings=1 geom#37112387ba294446
+area id=1557811512 class="parking" | Polygon polys=1 rings=1 geom#56b8f7dce35e6e75
+area id=1557858832 class="police" | Polygon polys=1 rings=1 geom#ea3e4ec2a0a8dcd8
+area id=1897807432 class="parking" | Polygon polys=1 rings=1 geom#e427a655cc87de5d
+area id=1897816312 class="construction" | Polygon polys=1 rings=1 geom#6a967343dd9045eb
+area id=1904427472 class="construction" | Polygon polys=1 rings=1 geom#b4c08e003abb7900
+area id=1904436732 class="parking" | Polygon polys=1 rings=1 geom#668a58cd8393b47a
+area id=1914070602 class="parking" | Polygon polys=1 rings=1 geom#d82229da1297884d
+area id=1914070612 class="parking" | Polygon polys=1 rings=1 geom#af7907fce7cc6cdb
+area id=1914070642 class="parking" | Polygon polys=1 rings=1 geom#c43a4f794197bf6d
+area id=1914070652 class="construction" | Polygon polys=1 rings=1 geom#4d64819a3691cee3
+area id=1914101892 class="place_of_worship" | Polygon polys=1 rings=1 geom#825cb12e5de4508a
+area id=1914128632 class="brownfield" | Polygon polys=1 rings=1 geom#4a8dc8a0c53b0a96
+area id=1934203602 class="bar" | Polygon polys=1 rings=1 geom#a75a15e9e3217421
+area id=2103121952 class="police" | Polygon polys=1 rings=1 geom#5a84c1ee2ee30ba6
+area id=2105418312 class="parking" | Polygon polys=1 rings=1 geom#b67492b3282e35a2
+area id=3419285832 class="parking" | Polygon polys=1 rings=1 geom#0e31bb15985872d0
+area id=4902558302 class="park" | Polygon polys=1 rings=1 geom#e4790ba1bc807370
+area id=4989645352 class="parking" | Polygon polys=1 rings=1 geom#169957bedead6ace
+area id=5068469402 class="construction" | Polygon polys=1 rings=1 geom#ce771a5e5153d8a6
+area id=5461131112 class="parking" | Polygon polys=1 rings=1 geom#6ff4ac8913ea9534
+area id=6878841642 class="garden" | Polygon polys=1 rings=1 geom#ae9bb13160ac6242
+area id=6878842702 class="garden" | Polygon polys=1 rings=1 geom#ef28ec0c3747fb04
+area id=7173725972 class="scrub" | Polygon polys=2 rings=2 geom#fba8ee412e26b4e4
+area id=7835193142 class="construction" | Polygon polys=1 rings=1 geom#1dcc60d79cda2749
+area id=7835210362 class="parking" | Polygon polys=1 rings=1 geom#def5c6e6c83889b6
+area id=7835210372 class="parking" | Polygon polys=1 rings=1 geom#ccee5109de0a28b8
+area id=7835210382 class="parking" | Polygon polys=1 rings=1 geom#4acbbd0a0fa08dd5
+area id=8452176902 class="bicycle_parking" | Polygon polys=1 rings=1 geom#53e30f371334f136
+area id=9578997662 class="studio" | Polygon polys=1 rings=1 geom#6a1fa23c461d0e28
+area id=9590360062 class="grassland" | Polygon polys=1 rings=1 geom#5f3a66afdcf9566d
+area id=9590360072 class="grassland" | Polygon polys=1 rings=1 geom#824e01e1d7980f09
+area id=9590360252 class="grassland" | Polygon polys=1 rings=1 geom#7d818498055eddfe
+area id=9590360262 class="grassland" | Polygon polys=1 rings=1 geom#01f1e94880ccecd4
+area id=9590360272 class="grassland" | Polygon polys=1 rings=1 geom#dbf0f9459ac9dfbf
+area id=9590360282 class="grassland" | Polygon polys=1 rings=1 geom#a19894462c639114
+area id=9590360412 class="garden" | Polygon polys=1 rings=1 geom#63a9e7b5baa18128
+area id=9590360422 class="garden" | Polygon polys=1 rings=1 geom#b3e63c76acceb313
+area id=9738845582 class="parking" | Polygon polys=1 rings=1 geom#86474005f983880c
+area id=9758802022 class="grass" | Polygon polys=1 rings=1 geom#7d675d86292f0f24
+area id=9758802032 class="grass" | Polygon polys=1 rings=1 geom#c258c9c43474baa0
+area id=10341394402 class="parking" | Polygon polys=1 rings=1 geom#6c33b043d62244af
+area id=10341394432 class="parking" | Polygon polys=1 rings=1 geom#4987964ee790ccc7
+area id=10341826332 class="parking" | Polygon polys=1 rings=1 geom#cc24658838a883d9
+area id=10341826342 class="parking" | Polygon polys=1 rings=1 geom#acd4cf1f986d1592
+area id=10994734742 class="construction" | Polygon polys=1 rings=1 geom#376c597b81704a6e
+area id=10994734752 class="construction" | Polygon polys=1 rings=1 geom#56685f3ba384a2ee
+area id=11018913302 class="parking" | Polygon polys=1 rings=1 geom#c5c3179a7d60f264
+area id=11374719072 class="water" | Polygon polys=1 rings=1 geom#13834c2442e0646f
+area id=11374719082 class="water" | Polygon polys=1 rings=1 geom#31e4c0ec4dd53dee
+area id=11601026092 class="hospital" | Polygon polys=1 rings=1 geom#9b6302ad7e0c4450
+area id=11630378822 class="parking" | Polygon polys=1 rings=1 geom#5536906af580b8bd
+area id=11630397542 class="parking" | Polygon polys=1 rings=1 geom#8795e447f40d0332
+area id=13503189972 class="construction" | Polygon polys=1 rings=1 geom#5cafc607006dc714
+area id=13590267652 class="wood" | Polygon polys=1 rings=1 geom#bd231e05fb981fb1
+area id=13590267662 class="wood" | Polygon polys=1 rings=1 geom#4b9f046b27e2b392
+area id=13590267722 class="water" | Polygon polys=1 rings=1 geom#936d168b0d493f87
+area id=13590267752 class="water" | Polygon polys=1 rings=1 geom#6063e71b3f1926ec
+area id=13590331692 class="water" | Polygon polys=1 rings=1 geom#cb097a096f89bd79
+area id=13590331702 class="water" | Polygon polys=1 rings=1 geom#059f5bc9dd2c7cf1
+area id=13590331712 class="water" | Polygon polys=1 rings=1 geom#b0491dcb76f99ee9
+area id=14196354372 class="parking" | Polygon polys=1 rings=1 geom#04bd02faa1eda9e0
+area id=14196354382 class="parking" | Polygon polys=1 rings=1 geom#6270375dcceaf782
+area id=14335828842 class="park" | Polygon polys=1 rings=1 geom#4561cceac13e146b
+area id=14538475822 class="construction" | Polygon polys=1 rings=1 geom#6675764bb89cf6bd
+area id=14719809352 class="parking" | Polygon polys=1 rings=1 geom#3c7b6ee02cc5dcf6
+area id=14723458022 class="parking" | Polygon polys=1 rings=1 geom#7b8c3b2f21d10908
+area id=14733436032 class="grass" | Polygon polys=1 rings=1 geom#826df85cbfe2ca26
+area id=14733436042 class="grass" | Polygon polys=1 rings=1 geom#3deed73a7b588302
+area id=14733436052 class="grass" | Polygon polys=1 rings=1 geom#66e42167d6c865b2
+area id=14788157942 class="greenfield" | Polygon polys=1 rings=1 geom#39f20824530604f8
+area id=14788157952 class="greenfield" | Polygon polys=1 rings=1 geom#84fc9f5681137987
+area id=14885224712 class="residential" | Polygon polys=1 rings=1 geom#c9dc5d77a5432153
+area id=14973491832 class="parking" | Polygon polys=1 rings=1 geom#37500fafcf3f5a2b
+area id=14973491842 class="parking" | Polygon polys=1 rings=1 geom#2670b45d3b9a315b
+area id=14973741182 class="parking" | Polygon polys=1 rings=1 geom#0eea61cacdf3eba4
+area id=14979625232 class="construction" | Polygon polys=1 rings=1 geom#88ab06f38666b750
+area id=15104612102 class="parking" | Polygon polys=1 rings=1 geom#c734fa0408372925
+area id=15115032522 class="scrub" | Polygon polys=1 rings=1 geom#d32f48c02796c711
+area id=15115032532 class="scrub" | Polygon polys=1 rings=1 geom#dc837a023d08dcc1
+area id=15115032542 class="scrub" | Polygon polys=1 rings=1 geom#5cc6315bad4dea5c
+area id=15115032552 class="scrub" | Polygon polys=1 rings=1 geom#1045c2bedfb61cfb
+area id=15115032562 class="scrub" | Polygon polys=1 rings=1 geom#cafe7649df107200
+area id=15115032572 class="scrub" | Polygon polys=1 rings=1 geom#1c682396878e1279
+area id=15724355582 class="construction" | Polygon polys=1 rings=1 geom#86ba40831921e6f5
+area id=15747061462 class="parking" | Polygon polys=1 rings=1 geom#2249eb72efc1d29a
+area id=15747074152 class="parking" | Polygon polys=1 rings=1 geom#0633ce3989c01c0a

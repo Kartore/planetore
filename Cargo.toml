@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "examples/openmaptiles-plugin"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+repository = "https://github.com/kartore/planetore"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+foldhash = "0.2"
+planetore-cloud = { path = "crates/cloud" }
+planetore-core = { path = "crates/core" }
+planetore-patch = { path = "crates/patch" }
+planetore-schema = { path = "crates/schema" }
+planetore-sources = { path = "crates/sources" }
+planetore-text = { path = "crates/text", default-features = false }
+planetore-wasm = { path = "crates/wasm" }
+planetore-openmaptiles = { path = "examples/openmaptiles-plugin" }
+regex = "1.13"
+# Object storage (S3, GCS) for `s3://` and `gs://` outputs
+object_store = { version = "0.14", default-features = false, features = ["aws", "gcp"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1"
+# HTTP(S) for downloads and URL reads (already used by object_store; `blocking` added)
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "http2"] }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+ctrlc = { version = "3", features = ["termination"] }
+csv = "1"
+encoding_rs = "0.8"
+env_logger = "0.11"
+flate2 = { version = "1", features = ["zlib-rs"] }
+i_overlay = { version = "9.3", default-features = false }
+flatgeobuf = { version = "7", default-features = false }
+geozero = { version = "0.15", default-features = false, features = ["with-wkb"] }
+libc = "0.2"
+log = "0.4"
+memmap2 = "0.9"
+mimalloc = { version = "0.1", default-features = false }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+osmpbf = "0.3"
+# Arbitrary CRS projection (Rust port of proj4js), EPSG definitions as proj4 strings, WKT -> proj4
+proj4rs = { version = "0.3", default-features = false }
+crs-definitions = { version = "0.6", default-features = false, features = ["proj4"] }
+proj4wkt = "0.2"
+parquet = { version = "60", default-features = false, features = ["snap", "zstd", "flate2-rust_backend", "lz4"] }
+quick-xml = { version = "0.42", features = ["encoding"] }
+rayon = "1"
+shapefile = { version = "0.9", features = ["encoding_rs"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+yaml_serde = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+json5 = "1"
+# sudachi.rs (WorksApplications, Apache-2.0) is not on crates.io; this is an unmodified republish of the
+# v0.7.0 tag (verified identical to upstream except include_bytes! paths). Switch once upstream publishes.
+sudachi = { package = "suiko-sudachi", version = "=0.7.0" }
+# Morphological analyzer for `segmenter: {engine: lindera}` (optional feature; dictionaries are loaded at runtime)
+lindera = { version = "=7.3.0", default-features = false, features = ["mmap"] }
+# WebAssembly interpreter (pure Rust, no JIT)
+wasmi = { version = "2", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+# MapLibre Tile (MLT) encoding/decoding (Rust implementation from maplibre-tile-spec)
+mlt-core = "0.28"
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 4
+lto = "thin"
+
+[profile.dev.package."*"]
+opt-level = 2

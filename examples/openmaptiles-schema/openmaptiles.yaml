@@ -1,0 +1,1946 @@
+# yaml-language-server: $schema=../../planetore.schema.json
+# planetore openmaptiles-schema: the OpenMapTiles-compatible schema written in schema YAML only
+#
+#   cargo run --release -p planetore-cli -- build examples/openmaptiles-schema/openmaptiles.yaml --download \
+#     --source osm=examples/minimal/data/hokkaido-latest.osm.pbf \
+#     --bounds 139.3,41.3,146.0,45.6 -o examples/openmaptiles-schema/data/openmaptiles.pmtiles
+#
+# Produces the same 16 layers as the Rust plugin example (examples/openmaptiles-plugin) without
+# any plugin. What the plugin does after reading OSM (left/right countries of borders, motorway
+# junction class, long rivers, ids of Natural Earth lakes, stop representatives) is written as the
+# collect and defer rules at the end.
+#
+# The layers are based on layers/*.java of planetiler-openmaptiles (BSD-3-Clause,
+# LICENSE-planetiler-openmaptiles.md) and layers/ of OpenMapTiles
+# (https://github.com/openmaptiles/openmaptiles, CC-BY 4.0).
+# Maps using these tiles must credit "© OpenMapTiles" and "© OpenStreetMap contributors".
+name: OpenMapTiles
+description: A tileset showcasing all layers in OpenMapTiles. https://openmaptiles.org
+attribution: '<a href="https://www.openmaptiles.org/" target="_blank">&copy; OpenMapTiles</a> <a href="https://www.openstreetmap.org/copyright" target="_blank">&copy; OpenStreetMap contributors</a>'
+minzoom: 0
+maxzoom: 14
+
+sources:
+  osm:
+    type: osm
+    path: data/hokkaido-latest.osm.pbf
+    # Fetched by `build --download` if missing
+    url: https://download.geofabrik.de/asia/japan/hokkaido-latest.osm.pbf
+  # One Shapefile per Natural Earth table (the file name is the table name, $source_layer)
+  natural_earth:
+    type: shapefile
+    path: data/natural_earth/*.shp
+    # `build --download` fetches missing tables (the same 22 as Planetiler's OpenMapTiles profile)
+    url:
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_boundary_lines_land.zip
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_1_states_provinces.zip
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_1_states_provinces_lines.zip
+      - https://naciscdn.org/naturalearth/10m/cultural/ne_10m_populated_places.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_antarctic_ice_shelves_polys.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_geography_marine_polys.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_glaciated_areas.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_lakes.zip
+      - https://naciscdn.org/naturalearth/10m/physical/ne_10m_ocean.zip
+      - https://naciscdn.org/naturalearth/50m/cultural/ne_50m_admin_0_boundary_lines_land.zip
+      - https://naciscdn.org/naturalearth/50m/cultural/ne_50m_urban_areas.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_antarctic_ice_shelves_polys.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_glaciated_areas.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_lakes.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_ocean.zip
+      - https://naciscdn.org/naturalearth/50m/physical/ne_50m_rivers_lake_centerlines.zip
+      - https://naciscdn.org/naturalearth/110m/cultural/ne_110m_admin_0_boundary_lines_land.zip
+      - https://naciscdn.org/naturalearth/110m/physical/ne_110m_glaciated_areas.zip
+      - https://naciscdn.org/naturalearth/110m/physical/ne_110m_lakes.zip
+      - https://naciscdn.org/naturalearth/110m/physical/ne_110m_ocean.zip
+      - https://naciscdn.org/naturalearth/110m/physical/ne_110m_rivers_lake_centerlines.zip
+    # Only read features intersecting the extent's bbox (same as Planetiler and the plugin version;
+    # keeps out-of-extent borders and lakes off low zooms)
+    read_bounds: strict
+  # https://osmdata.openstreetmap.de/data/water-polygons.html (split, WGS84)
+  water_polygons:
+    type: shapefile
+    path: data/water-polygons-split-4326/water_polygons.shp
+    # `build --download` fetches the zip (~900 MB) and unpacks it into data/ if missing
+    url: https://osmdata.openstreetmap.de/download/water-polygons-split-4326.zip
+  # Lake centerlines (openmaptiles/osm-lakelines as GeoParquet, published by Planetiler).
+  # Without them, lake names are emitted as points.
+  lake_centerlines:
+    path: data/lake_centerline.parquet
+    optional: true
+    read_bounds: strict
+    url: https://planetiler.onthegomap.com/lake_centerline.parquet
+
+# Insert line-break candidates (U+200B) at word boundaries in Japanese labels (MapLibre wraps there).
+# `build --download` fetches the dictionary (SudachiDict core, Apache-2.0, 77 MB download) if missing;
+# without it nothing is segmented (same output as the plugin version)
+segmenter:
+  dictionary: data/sudachi/system.dic
+  download: sudachidict-core
+  optional: true
+  # Point labels only (road and river names along lines are not wrapped)
+  layers: [place, poi, water_name, mountain_peak, aerodrome_label, park]
+  attributes: [name, "name:ja", "name:nonlatin", name_en, name_de, name_int]
+  # Pairs of names and human-assigned readings (generate from this schema's OSM PBF with
+  # `planetore readings openmaptiles.yaml`). Missing files only produce a warning
+  readings: [data/readings.tsv]
+  # Romanize Japanese names into name:latin and name_int when there is no other Latin name
+  # (OMT's transliteration). Uncomment to enable
+  # romanize: {long_vowels: macron, layers: [place, poi, water_name, mountain_peak, aerodrome_label, park, transportation_name]}
+
+joins:
+  # Lake centerlines (osm-lakelines). OSM_ID is positive for ways, negative for relations;
+  # lines with the same ID are combined
+  water_name_lakelines: {source: lake_centerlines, key: OSM_ID, geometry: true}
+  # Named Natural Earth marine regions
+  water_name_marine: {source: natural_earth, layer: ne_10m_geography_marine_polys, key: name, geometry: true}
+  place_ne_countries: {source: natural_earth, layer: ne_10m_admin_0_countries, key: NAME, geometry: true}
+  place_ne_states: {source: natural_earth, layer: ne_10m_admin_1_states_provinces, key: adm1_code, geometry: true}
+  place_ne_cities: {source: natural_earth, layer: ne_10m_populated_places, key: NE_ID, geometry: true}
+  # Natural Earth lakes (matched with OSM lakes to set id; collect's lake_osm_id)
+  water_ne_10m_lakes: {source: natural_earth, layer: ne_10m_lakes, key: ne_id, geometry: true}
+  water_ne_50m_lakes: {source: natural_earth, layer: ne_50m_lakes, key: ne_id, geometry: true}
+  water_ne_110m_lakes: {source: natural_earth, layer: ne_110m_lakes, key: ne_id, geometry: true}
+
+# Named expressions (defs.NAME inside an expression is replaced by (expression))
+defs:
+  # Natural Earth scalerank of a place city: within 50 km, with the same wikidata or name
+  # (lowercased name / name:en, or name without accents)
+  ne_city_scalerank: >-
+    num(near('place_ne_cities', 50000, 'SCALERANK', 'WIKIDATAID', wikidata,
+    'NAME', lower(name), 'NAME', lower(tag('name:en')), 'NAMEALT', lower(name), 'NAMEALT', lower(tag('name:en')),
+    'MEGANAME', lower(name), 'MEGANAME', lower(tag('name:en')), 'NAME_EN', lower(name), 'NAME_EN', lower(tag('name:en')),
+    'NAMEASCII', lower(name), 'NAMEASCII', lower(tag('name:en')), 'NAME', strip_accents(name)))
+  # rank of city / town / village (+1 if scalerank is 5 or less)
+  city_rank: >-
+    if(in(place, 'city', 'town', 'village'),
+    if(defs.ne_city_scalerank <= 5, defs.ne_city_scalerank + 1, defs.ne_city_scalerank))
+  # Network type (network_type, North America only) of the road's first route (in sort order)
+  route_network: >-
+    if(rel_min('transportation_route', 'nt') == 0, 'us-interstate',
+    if(rel_min('transportation_route', 'nt') == 1, 'us-highway',
+    if(rel_min('transportation_route', 'nt') == 2, 'us-state',
+    if(rel_min('transportation_route', 'nt') == 3, 'ca-transcanada',
+    if(rel_min('transportation_route', 'nt') == 4, 'ca-provincial-arterial',
+    if(rel_min('transportation_route', 'nt') == 5, 'ca-provincial'))))))
+  # ref for transportation_name: ref of the first route with a network (in sort order), else the road's ref
+  road_ref: >-
+    if(has(rel_min('transportation_route', 'nt')), coalesce(rel_first('transportation_route', 'ref'), ref), ref)
+
+relations:
+  # Boundary relations collected in the first pass (admin_level 2-10, read rounded)
+  boundary_admin:
+    when:
+      type: boundary
+      boundary: administrative
+      admin_level: true
+      all_of:
+        - ${int(num(admin_level)) >= 2 and int(num(admin_level)) <= 10}
+    members: [way]
+    values:
+      level: ${int(num(admin_level))}
+      # Whether disputed (Boundary.java isDisputed)
+      disputed: >-
+        ${bool(disputed) or bool(dispute) or border_status == 'dispute'
+        or has(disputed_by) or has(claimed_by)}
+      name: {tag: name}
+      claimed_by: {tag: claimed_by}
+  # Countries (admin_level 2 with ISO3166-1:alpha3). Member ways are joined into country polygons
+  # (collect's countries)
+  boundary_country:
+    when:
+      type: boundary
+      boundary: administrative
+      "ISO3166-1:alpha3": true
+      all_of: ["${int(num(admin_level)) == 2}"]
+    members: [way]
+    values:
+      iso: {tag: "ISO3166-1:alpha3"}
+  # route=road / hiking (RouteRelation) with a network or a rank below 3 (osmc:symbol / colour)
+  transportation_route:
+    when:
+      route: [road, hiking]
+      any_of: [{network: true}, {"osmc:symbol": true}, {colour: true}]
+    members: [way]
+    # Sort order (RELATION_ORDERING): network type, network, ref length, ref (network and ref compare as
+    # strings: one character is prepended so they are not read as numbers). Ties by ID
+    sort_by: [nt, network_key, ref_length, ref_key]
+    values:
+      # Network type (RouteNetwork declaration order, North America only): 0 us-interstate, 1 us-highway,
+      # 2 us-state, 3 ca-transcanada, 4 ca-provincial-arterial, 5 ca-provincial
+      nt: "${if(network == 'US:I', 0, if(network == 'US:US', 1, if(utf16_len(network) == 5 and starts_with(network, 'US:'), 2, if(starts_with(network, 'CA:transcanada'), 3, if(network == 'CA:QC:A' or (network == 'CA:MB:PTH' and ref == '75') or (network == 'CA:AB:primary' and in(ref, '2', '3', '4')) or (network == 'CA:BC' and in(ref, '3', '5', '99')), 4, if(network == 'CA:ON:primary', if((utf16_len(ref) == 3 and starts_with(ref, '4')) or ref == 'QEW', 4, 5), if(starts_with(network, 'CA:') and utf16_len(split(network, ':', 1)) == 2, 5)))))))}"
+      ref: {tag: ref}
+      network_key: "${concat('n', network)}"
+      ref_length: ${coalesce(utf16_len(ref), 0)}
+      ref_key: "${concat('r', ref)}"
+      # 1: international / national / regional hiking network, 2: local network or with colour /
+      # symbol, 3: others
+      rank:
+        match:
+          - {when: {network: [iwn, nwn, rwn]}, value: 1}
+          - {when: [{network: lwn}, {"osmc:symbol": true}, {colour: true}], value: 2}
+        default: 3
+      # route_N_* of transportation_name (network|ref|name|colour; identical routes are listed once)
+      key: "${concat(network, '|', ref, '|', name, '|', coalesce(colour, tag('ref:colour')))}"
+
+  # Named rivers (waterway=river). Member ways with no role or main_stream (waterway z6-8)
+  waterway_river:
+    when: {waterway: river, all_of: ["${has(name)}"]}
+    members: [way]
+    roles: ["", main_stream]
+    name_tags: true
+
+  # Members with role=outline of type=building relations (get hide_3d at z14)
+  building_outline:
+    when: {type: building}
+    members: [way, relation]
+    roles: [outline]
+
+layers:
+  - id: water
+    description: Water polygons representing oceans and lakes.
+    # Union overlapping polygons with equal attributes. Min area 1 px² (1/16 at the max zoom); also merges
+    # at the max zoom. Tiles with a single feature are left alone (small polygons are not dropped)
+    merge_polygons:
+      max_zoom: 14
+      min_area: {13: 1, default: 0.0625}
+      min_features: 2
+    features:
+      # Natural Earth oceans (zooms split by table)
+      - source: natural_earth
+        geometry: polygon
+        include_when: {$source_layer: [ne_110m_ocean, ne_50m_ocean, ne_10m_ocean]}
+        min_zoom:
+          match:
+            - {when: {$source_layer: ne_110m_ocean}, value: 0}
+            - {when: {$source_layer: ne_50m_ocean}, value: 2}
+          default: 5
+        max_zoom: ${if($source_layer == 'ne_110m_ocean', 1, if($source_layer == 'ne_50m_ocean', 4, 5))}
+        attributes:
+          class: ocean
+      # Natural Earth lakes
+      - source: natural_earth
+        geometry: polygon
+        include_when: {$source_layer: [ne_110m_lakes, ne_50m_lakes, ne_10m_lakes]}
+        min_zoom:
+          match:
+            - {when: {$source_layer: ne_110m_lakes}, value: 0}
+            - {when: {$source_layer: ne_50m_lakes}, value: 2}
+          default: 4
+        max_zoom: ${if($source_layer == 'ne_110m_lakes', 1, if($source_layer == 'ne_50m_lakes', 3, 5))}
+        # id of the overlapping OSM lake (collect's lake_osm_id) is set after reading
+        defer: true
+        attributes:
+          class: lake
+          id: ${agg('lake_osm_id', ne_id)}
+      # Water polygons built from coastlines
+      - source: water_polygons
+        geometry: polygon
+        min_zoom: 6
+        attributes:
+          class: ocean
+      # OSM water areas (imposm3's osm_water_polygon table; natural=bay only goes to water_name)
+      - source: osm
+        geometry: polygon
+        include_when: &osm_water_polygon
+          - landuse: [reservoir, basin, salt_pond]
+          - leisure: swimming_pool
+          - natural: [water, spring]
+          - waterway: dock
+          - water: [river, stream, canal, ditch, drain, pond, basin, wastewater]
+        exclude_when: &osm_water_polygon_exclude
+          - covered: "yes"
+          - natural: bay
+        min_zoom: 6
+        min_pixel_size: {11: 2, default: 1}
+        attributes:
+          id: ${$id}
+          intermittent: ${int(bool(intermittent))}
+          brunnel:
+            value:
+              match:
+                - {when: "${bool(bridge)}", value: bridge}
+                - {when: "${bool(tunnel)}", value: tunnel}
+            min_zoom: 12
+          # FieldMappings.Class
+          class:
+            match:
+              - {when: {waterway: dock}, value: dock}
+              - {when: {water: [river, stream, canal, ditch, drain]}, value: river}
+              - {when: {water: [pond, basin, wastewater, salt_pond]}, value: pond}
+              - {when: {leisure: swimming_pool}, value: swimming_pool}
+            default: lake
+  - id: waterway
+    description: OpenStreetMap waterways for higher zoom levels (z9 and more) and Natural Earth rivers and lake centerlines for low zoom levels (z3 - z8).
+    # z6-8: drop ways whose river relation's total member length (collect's river_length) is too short
+    # (500 / 400 / 300 km)
+    filter:
+      - {min_zoom: 6, max_zoom: 6, keep: "${agg('river_length', _rel) >= 500000}"}
+      - {min_zoom: 7, max_zoom: 7, keep: "${agg('river_length', _rel) >= 400000}"}
+      - {min_zoom: 8, max_zoom: 8, keep: "${agg('river_length', _rel) >= 300000}"}
+    # z6-11: merge lines with equal attributes (name) (join: loop), drop short ones by length only (even
+    # if connected), and remove parts more than 4 px outside the tile (Java's FeatureMerge.mergeLineStrings
+    # and MIN_PIXEL_LENGTHS: 1 px at z6-8; 8 / 4 / 1 km in px at z9-11)
+    merge_lines:
+      min_zoom: 6
+      max_zoom: 11
+      drop_short: all
+      join: loop
+      min_length: {8: 1, 10: 26.165329093358647, 11: 13.082664546679323}
+      tolerance: 0.1
+      trim_buffer: 4
+      ignore_attrs: [_rel]
+    features:
+      # Natural Earth rivers
+      - source: natural_earth
+        geometry: line
+        include_when:
+          $source_layer: [ne_110m_rivers_lake_centerlines, ne_50m_rivers_lake_centerlines]
+          featurecla: River
+        min_zoom: ${if($source_layer == 'ne_110m_rivers_lake_centerlines', 3, 4)}
+        max_zoom: ${if($source_layer == 'ne_110m_rivers_lake_centerlines', 3, 5)}
+        attributes:
+          class: river
+      # z6-8: member ways of named river relations (waterway_river). One feature per relation, named after
+      # the relation
+      - source: osm
+        geometry: line
+        include_when: "${rel_count('waterway_river') > 0}"
+        for_each_relation: waterway_river
+        min_zoom: 6
+        max_zoom: 8
+        min_pixel_size: 0
+        names: {preset: openmaptiles, from_relation: waterway_river}
+        attributes:
+          class: river
+          _rel: "${rel_first('waterway_river', '$id')}"
+      # z9+: osm_waterway_linestring table; named rivers from z9. At z9-11 the buffer is the minimum length
+      # (px) so lines reach beyond the tile before merging (setBufferPixelOverrides)
+      - source: osm
+        geometry: line
+        include_when: {waterway: river, name: true}
+        min_zoom: 9
+        # 8 km (z9), 4 km (z10), 1 km (z11) in px, unrounded to match the plugin version
+        buffer: {10: 26.165329093358647, 11: 13.082664546679323, default: 4}
+        # Up to z11, merge first and then drop by length
+        min_pixel_size: {11: 0, default: 1}
+        names: openmaptiles
+        attributes: &waterway_attrs
+          class: {tag: waterway}
+          brunnel:
+            value:
+              match:
+                - {when: "${bool(bridge)}", value: bridge}
+                - {when: "${bool(tunnel)}", value: tunnel}
+            min_zoom: 12
+          intermittent: {value: "${int(bool(intermittent))}", min_zoom: 12}
+      # Unnamed rivers and other types
+      - source: osm
+        geometry: line
+        include_when: {waterway: [stream, river, canal, drain, ditch]}
+        exclude_when: {waterway: river, name: true}
+        min_zoom:
+          match:
+            - {when: {waterway: [river, canal]}, value: 12}
+            - {when: {waterway: [stream, drain, ditch]}, value: 13}
+          default: 14
+        names: openmaptiles
+        attributes: *waterway_attrs
+  - id: landcover
+    description: Landcover is used to describe the physical material at the surface of the earth.
+    # z7-13: group by vertex count after simplification (_n, num_points_attr), merge polygons with equal
+    # attributes and drop those under 4 px² (Landcover.postprocess). z7: all; z8-9: only wood / forest,
+    # split into under and over 300 points; z10-13: only woods under 300 points. Unmerged polygons (also
+    # those without _n) are kept as is
+    merge_polygons:
+      min_zoom: 7
+      max_zoom: 13
+      min_area: 4
+      unless: "${not has(_n) or ($zoom >= 8 and not in(subclass, 'wood', 'forest')) or ($zoom >= 10 and _n >= 300)}"
+      group_by: "${if($zoom >= 8 and $zoom <= 9, if(_n < 300, '<300', '>300'))}"
+      ignore_attrs: [_n]
+    features:
+      # Natural Earth glaciers and ice shelves
+      - source: natural_earth
+        geometry: polygon
+        include_when:
+          $source_layer:
+            - ne_110m_glaciated_areas
+            - ne_50m_glaciated_areas
+            - ne_10m_glaciated_areas
+            - ne_50m_antarctic_ice_shelves_polys
+            - ne_10m_antarctic_ice_shelves_polys
+        min_zoom:
+          match:
+            - {when: {$source_layer: ne_110m_glaciated_areas}, value: 0}
+            - {when: {$source_layer: [ne_50m_glaciated_areas, ne_50m_antarctic_ice_shelves_polys]}, value: 2}
+          default: 5
+        max_zoom: ${if($source_layer == 'ne_110m_glaciated_areas', 1, if(starts_with($source_layer, 'ne_50m'), 4, 6))}
+        attributes:
+          class: ice
+          subclass: ${if(contains($source_layer, 'glaciated'), 'glacier', 'ice_shelf')}
+      # OSM (imposm3's osm_landcover_polygon table). subclass is the value of the first tag, in the order
+      # landuse -> natural -> leisure -> wetland, that matches the table
+      - source: osm
+        geometry: polygon
+        include_when:
+          - landuse: [allotments, farm, farmland, orchard, flowerbed, plant_nursery, vineyard, grass, grassland, meadow, forest, village_green, recreation_ground]
+          - natural: [wood, wetland, fell, grassland, heath, scrub, shrubbery, tundra, glacier, bare_rock, scree, beach, sand, dune]
+          - leisure: [park, garden, golf_course]
+          - wetland: [bog, swamp, wet_meadow, marsh, reedbed, saltern, tidalflat, saltmarsh, mangrove]
+        min_zoom: 7
+        min_pixel_size: {9: 2, 10: 4, 13: 8}
+        # Coarser than the default 0.1 to shrink heavy z7-10 tiles
+        simplify_tolerance: {10: 0.25}
+        num_points_attr: _n
+        attributes:
+          subclass:
+            match:
+              - {when: {landuse: [allotments, farm, farmland, orchard, flowerbed, plant_nursery, vineyard, grass, grassland, meadow, forest, village_green, recreation_ground]}, value: {tag: landuse}}
+              - {when: {natural: [wood, wetland, fell, grassland, heath, scrub, shrubbery, tundra, glacier, bare_rock, scree, beach, sand, dune]}, value: {tag: natural}}
+              - {when: {leisure: [park, garden, golf_course]}, value: {tag: leisure}}
+            default: {tag: wetland}
+          # subclass -> class (FieldMappings.Class); tags checked in the same order as subclass
+          class:
+            match:
+              - {when: {landuse: [farmland, farm, orchard, vineyard, plant_nursery]}, value: farmland}
+              - {when: {landuse: forest}, value: wood}
+              - {when: {landuse: [allotments, flowerbed, grass, grassland, meadow, village_green, recreation_ground]}, value: grass}
+              - {when: {natural: wood}, value: wood}
+              - {when: {natural: wetland}, value: wetland}
+              - {when: {natural: [fell, grassland, heath, scrub, shrubbery, tundra]}, value: grass}
+              - {when: {natural: glacier}, value: ice}
+              - {when: {natural: [bare_rock, scree]}, value: rock}
+              - {when: {natural: [beach, sand, dune]}, value: sand}
+              - {when: {leisure: [park, garden, golf_course]}, value: grass}
+            default: wetland
+  - id: landuse
+    description: Landuse is used to describe use of land by humans. At lower zoom levels this is from Natural Earth data for residential (urban) areas and at higher zoom levels mostly OSM `landuse` tags.
+    # Combine residential polygons. Up to z12, merge nearby polygons (the buffer is larger where NE z5
+    # hands over to OSM z6); at z13-14 combine into one multipolygon without merging. Non-residential
+    # polygons are excluded via _nomerge (kept first, unchanged)
+    merge_polygons:
+      max_zoom: 12
+      nearby: {5: 0.1, 6: 0.5, 7: 0.25, 8: 0.125, 12: 0.1, default: 0}
+      min_area: {12: 1, default: 0}
+      min_hole_area: {12: 1, default: 0}
+      unless: _nomerge
+    merge_multi: {min_zoom: 13, unless: _nomerge}
+    features:
+      # Natural Earth urban areas; from z4 if scalerank is 2 or less
+      - source: natural_earth
+        geometry: polygon
+        include_when: {$source_layer: ne_50m_urban_areas}
+        min_zoom: ${if(num(scalerank) <= 2, 4, 5)}
+        max_zoom: 5
+        attributes:
+          class: residential
+      # OSM (imposm3's osm_landuse_polygon table)
+      - source: osm
+        geometry: polygon
+        include_when:
+          - landuse: [railway, cemetery, military, quarry, residential, commercial, industrial, garages, retail]
+          - amenity: [bus_station, school, university, kindergarten, college, library, hospital, grave_yard]
+          - leisure: [stadium, pitch, playground, track]
+          - tourism: [theme_park, zoo]
+          - place: [suburb, quarter, neighbourhood]
+          - waterway: dam
+        exclude_when: {landuse: residential}
+        # Districts such as residential from z6, others from z9
+        min_zoom: ${if(in(coalesce(landuse, amenity, leisure, tourism, place, waterway), 'suburb', 'quarter', 'neighbourhood'), 6, 9)}
+        min_pixel_size: {6: 1, 7: 2, 13: 4}
+        attributes: &landuse_attrs
+          # First value of landuse -> amenity -> leisure -> tourism -> place -> waterway. An earlier column wins
+          # even if it is not the tag that matched the table (same as Java). grave_yard becomes cemetery
+          class: ${if(coalesce(landuse, amenity, leisure, tourism, place, waterway) == 'grave_yard', 'cemetery', coalesce(landuse, amenity, leisure, tourism, place, waterway))}
+          _nomerge: ${if(coalesce(landuse, amenity, leisure, tourism, place, waterway) != 'residential', $id)}
+      # residential: keep small polygons, post-processing merges them
+      - source: osm
+        geometry: polygon
+        include_when: {landuse: residential}
+        min_zoom: 6
+        min_pixel_size: 0.1
+        simplify_tolerance: 0.25
+        attributes: *landuse_attrs
+  - id: mountain_peak
+    description: Natural peaks
+    min_zoom: 0   # vector_layers minzoom (0-14, as registered by the plugin)
+    label_grid: {size: 100, limit: 5, max_zoom: 13, rank: rank, keep_within: 64}
+    features:
+      # osm_peak_point table: parsable elevation under 10000 m, or a name
+      - source: osm
+        geometry: point
+        include_when:
+          natural: [peak, volcano, saddle]
+          all_of:
+            - ${(has(meters(ele)) and abs(meters(ele)) < 10000) or has(name)}
+        min_zoom: 7
+        buffer: 100
+        # setSortKeyDescending(elevation (truncated) + 10000 for wikipedia + 10000 for name)
+        sort_key: >-
+          ${-1 - (coalesce(if(meters(ele) >= 0, floor(meters(ele)), ceil(meters(ele))), 0)
+          + if(has(wikipedia), 10000, 0) + if(has(name), 10000, 0))}
+        names: openmaptiles
+        attributes:
+          class: {tag: natural}
+          ele: ${int(meters(ele))}
+          ele_ft: ${round(meters(ele) * 3.2808399)}
+      # osm_mountain_linestring table: ridges and cliffs; rank is lowered by name and wikipedia
+      - source: osm
+        geometry: line
+        include_when: {natural: [ridge, cliff, arete]}
+        min_zoom: 13
+        buffer: 100
+        sort_key: ${3 - if(has(wikipedia), 1, 0) - if(has(name), 1, 0)}
+        names: openmaptiles
+        attributes:
+          class: {tag: natural}
+          rank: ${3 - if(has(wikipedia), 1, 0) - if(has(name), 1, 0)}
+  - id: park
+    description: The park layer contains large area features from OpenStreetMap tagged with boundary=national_park, boundary=protected_area, or leisure=nature_reserve.
+    # The grid only counts, it does not thin (to set rank on label points)
+    label_grid: {size: 100, limit: 0, max_zoom: 14, rank: rank, rank_points_only: true}
+    # At z4, merge polygons with equal attributes
+    merge_polygons: {max_zoom: 4, min_area: 0}
+    features:
+      # Polygons (imposm3's osm_park_polygon table) with names without translations
+      - source: osm
+        geometry: polygon
+        include_when:
+          all_of:
+            - &park_table
+              - leisure: nature_reserve
+              - boundary: [national_park, protected_area, aboriginal_lands]
+              - historic: [archaeological_site, battlefield, district]
+            - {name: true}
+        min_zoom: 4
+        min_pixel_size: 2
+        names: {languages: [], min_zoom: 5}
+        attributes:
+          class: &park_class
+            value:
+              match:
+                - {when: "${bool(maritime)}", value: marine}
+                - {when: {boundary: national_park}, value: national_park}
+                - when: {boundary: protected_area}
+                  value: >-
+                    ${coalesce(protected_area,
+                    if(in(protect_class, '1a', '3', '5'), 'conservation',
+                    if(protect_class == '1b', 'wilderness_preserve',
+                    if(protect_class == '2', 'national_park',
+                    if(protect_class == '4', 'wildlife_refuge',
+                    if(protect_class == '6', 'sustainable'))))),
+                    protection_title, 'protected_area')}
+                - {when: {leisure: nature_reserve}, value: nature_reserve}
+                - {when: {leisure: recreation_ground}, value: recreation_ground}
+                - {when: "${has(historic)}", value: historic}
+              default: nature_reserve
+            min_zoom: 5
+      # Unnamed polygons
+      - source: osm
+        geometry: polygon
+        include_when: *park_table
+        exclude_when: {name: true}
+        min_zoom: 4
+        min_pixel_size: 2
+        attributes:
+          class: *park_class
+      # Label points, from the zoom solving SQL's area > 70000*2^(20-zoom_level) for z (z5-14).
+      # The area is in Mercator world coordinates ($world_area, m² at the equator)
+      - source: osm
+        geometry: label_point
+        include_when:
+          all_of:
+            - *park_table
+            - {name: true}
+            - ${has($area)}
+        buffer: 256
+        min_zoom: ${clamp(floor(20 - log(max($world_area, 0.001) / 70000) / log(2)), 5, 14)}
+        # Order: class national_park first, then with wikipedia / wikidata, then larger area (matches the
+        # SortKey construction). national_park comes from boundary=national_park and protected_area with
+        # protect_class=2 etc. (same rule as class above). Area levels: log of the world-coordinate area
+        # (1 down to 2^-52) in 2^20 steps. $world_area is m² at the equator, so the log of the world-coordinate
+        # area is log($world_area) - 2 log(Earth's circumference)
+        sort_key: >-
+          ${(if(not bool(maritime) and (boundary == 'national_park' or (boundary == 'protected_area'
+          and coalesce(protected_area, if(in(protect_class, '1a', '1b', '3', '4', '5', '6'), 'other',
+          if(protect_class == '2', 'national_park')), protection_title) == 'national_park')), 0, 2) + if(has(wikipedia) or has(wikidata), 0, 1)) * 1048576
+          + clamp(floor((log(max($world_area, 0.357)) - 35.01253) / -36.04365 * 1048576), 0, 1048575)}
+        names: openmaptiles
+        attributes:
+          class: *park_class
+  - id: boundary
+    description: Contains administrative boundaries as linestrings and aboriginal lands as polygons.
+    # Merge lines with equal attributes (also at the max zoom; Java's FeatureMerge.mergeLineStrings).
+    # Only lines shorter than 1/16 px are dropped
+    merge_lines:
+      max_zoom: 14
+      min_length: 0.0625
+      tolerance: {13: 0.1, default: 0.0625}
+      drop_short: all
+      join: loop
+      trim_buffer: 4
+    features:
+      # --- Natural Earth (z0-4)
+      - source: natural_earth
+        geometry: line
+        include_when: {$source_layer: ne_110m_admin_0_boundary_lines_land}
+        min_zoom: 0
+        max_zoom: 0
+        buffer: 4
+        min_pixel_size: 0
+        attributes: &adm_ne_attrs
+          admin_level: 2
+          maritime: 0
+          disputed: ${if(starts_with(FEATURECLA, 'Disputed'), 1, 0)}
+      - source: natural_earth
+        geometry: line
+        include_when: {$source_layer: ne_50m_admin_0_boundary_lines_land}
+        min_zoom: 1
+        max_zoom: 3
+        buffer: 4
+        min_pixel_size: 0
+        attributes: *adm_ne_attrs
+      # 10m country borders: only the disputed South Sudan / Kenya line from z1. Lease limits are not
+      # emitted
+      - source: natural_earth
+        geometry: line
+        include_when: {$source_layer: ne_10m_admin_0_boundary_lines_land}
+        exclude_when: {FEATURECLA: Lease limit}
+        min_zoom: >-
+          ${if(starts_with(FEATURECLA, 'Disputed')
+          and ((ADM0_LEFT == 'South Sudan' and ADM0_RIGHT == 'Kenya')
+          or (ADM0_LEFT == 'Kenya' and ADM0_RIGHT == 'South Sudan')), 1, 4)}
+        max_zoom: 4
+        buffer: 4
+        min_pixel_size: 0
+        attributes: *adm_ne_attrs
+      # State lines: from z1 if MIN_ZOOM <= 7, only z4 if <= 7.7
+      - source: natural_earth
+        geometry: line
+        include_when:
+          $source_layer: ne_10m_admin_1_states_provinces_lines
+          all_of:
+            - ${num(MIN_ZOOM) <= 7.7}
+        min_zoom: ${if(num(MIN_ZOOM) <= 7, 1, 4)}
+        max_zoom: 4
+        buffer: 4
+        min_pixel_size: 0
+        attributes:
+          admin_level: 4
+          maritime: 0
+          disputed: ${if(starts_with(FEATURECLA, 'Disputed'), 1, 0)}
+      # --- OSM: member ways of boundary relations (untagged ways included)
+      - source: osm
+        geometry: line
+        include_when:
+          - ${$kind == 'way' and rel_count('boundary_admin') > 0}
+        # Ways of country relations are emitted with left/right countries once the country polygons
+        # (collect's countries) exist
+        defer: ${rel_count('boundary_country') > 0}
+        # Maritime borders z4; admin_level <= 4 z5, <= 6 z9, <= 8 z11, else z12
+        min_zoom: >-
+          ${if(rel_min('boundary_admin', 'level') == 2
+          and (bool(maritime) or natural == 'coastline' or boundary_type == 'maritime'), 4,
+          if(rel_min('boundary_admin', 'level') <= 4, 5,
+          if(rel_min('boundary_admin', 'level') <= 6, 9,
+          if(rel_min('boundary_admin', 'level') <= 8, 11, 12))))}
+        buffer: 4
+        min_pixel_size: 0
+        attributes:
+          admin_level: ${rel_min('boundary_admin', 'level')}
+          # 1 if the relation or the way itself is disputed
+          disputed: >-
+            ${if(rel_any('boundary_admin', 'disputed')
+            or bool(disputed) or bool(dispute) or border_status == 'dispute'
+            or has(disputed_by) or has(claimed_by), 1, 0)}
+          maritime: ${if(bool(maritime) or natural == 'coastline' or boundary_type == 'maritime', 1, 0)}
+          # Value from the first disputed relation (by ID), else from the disputed way itself
+          claimed_by: >-
+            ${coalesce(rel_first('boundary_admin', 'claimed_by', 'disputed'),
+            if(bool(disputed) or bool(dispute) or border_status == 'dispute'
+            or has(disputed_by) or has(claimed_by), claimed_by))}
+          # disputed_name: removes " at ", whitespace and "Extentof"
+          disputed_name: >-
+            ${replace(replace(replace(coalesce(rel_first('boundary_admin', 'name', 'disputed'),
+            if(bool(disputed) or bool(dispute) or border_status == 'dispute'
+            or has(disputed_by) or has(claimed_by), name)), ' at ', ''), ' ', ''), 'Extentof', '')}
+          # Countries (ISO3166-1:alpha3) left/right of undisputed country borders (admin_level 2): the
+          # countries containing points 10 m to either side of the line
+          adm0_l:
+            value: >-
+              ${if(rel_min('boundary_admin', 'level') == 2 and not (rel_any('boundary_admin', 'disputed')
+              or bool(disputed) or bool(dispute) or border_status == 'dispute'
+              or has(disputed_by) or has(claimed_by)), side('countries', 'left'))}
+            min_zoom: 5
+          adm0_r:
+            value: >-
+              ${if(rel_min('boundary_admin', 'level') == 2 and not (rel_any('boundary_admin', 'disputed')
+              or bool(disputed) or bool(dispute) or border_status == 'dispute'
+              or has(disputed_by) or has(claimed_by)), side('countries', 'right'))}
+            min_zoom: 5
+      # --- Indigenous lands (boundary=aboriginal_lands polygons)
+      - source: osm
+        geometry: polygon
+        include_when: {boundary: aboriginal_lands, type: boundary}
+        min_zoom: 4
+        buffer: 4
+        min_pixel_size: {13: 4, default: 1}
+        names: openmaptiles
+        attributes:
+          class: {tag: boundary}
+  # Source: planetiler-openmaptiles layers/Aeroway.java, OpenMapTiles layers/aeroway
+  - id: aeroway
+    description: Aeroway polygons based on OpenStreetMap aeroways.
+    features:
+      - source: osm
+        geometry: polygon
+        include_when:
+          - aeroway: [aerodrome, heliport, runway, helipad, taxiway, apron]
+          - "area:aeroway": [aerodrome, heliport, runway, helipad, taxiway, apron]
+        min_zoom: 10
+        min_pixel_size: 2
+        attributes:
+          class:
+            coalesce: [{tag: aeroway}, {tag: "area:aeroway"}]
+          ref: {tag: ref}
+      - source: osm
+        geometry: line
+        include_when: {aeroway: [runway, taxiway]}
+        min_zoom: 10
+        attributes:
+          class: {tag: aeroway}
+          ref: {tag: ref}
+      - source: osm
+        geometry: point
+        include_when: {aeroway: gate}
+        min_zoom: 14
+        attributes:
+          class: {tag: aeroway}
+          ref: {tag: ref}
+  - id: transportation
+    description: Roads or railways, ferries, aerialways and paths (without names).
+    min_zoom: 4
+    # Post-processing (FeatureMerge.mergeLineStrings): merge lines with equal attributes (Planetiler
+    # merges even with different z_order). Small loops such as dual carriageways become one line
+    # (join: loop); also merges at the max zoom. min_length is MIN_LENGTH (<= z4 1000 m, z5 500 m,
+    # z6 100 m, z7 50 m) in px at the equator
+    merge_lines:
+      max_zoom: 14
+      min_length: {5: 0.10220831677093221, 7: 0.040883326708372886, default: 0}
+      tolerance: {13: 0.1, default: 0.0625}
+      ignore_sort_key: true
+      drop_short: all
+      join: loop
+      trim_buffer: 4
+      # Oneway roads (the oneway attribute exists from z12) are only joined along their direction
+      # (Planetiler does not merge oneway roads)
+      directed: oneway
+    features:
+      # Roads (osm_highway_linestring); class is the first match in FieldMappings.Class
+      - source: osm
+        geometry: line
+        include_when:
+          - highway: [motorway, motorway_link, trunk, trunk_link, primary, primary_link, secondary, secondary_link,
+              tertiary, tertiary_link, unclassified, residential, living_street, road, pedestrian, path, footway,
+              cycleway, steps, bridleway, corridor, service, track, raceway, busway, bus_guideway, construction]
+          - public_transport: platform
+          # Piers without highway or public_transport get class pier
+          - "${man_made == 'pier' and not has(highway) and not has(public_transport)}"
+        exclude_when: "${bool(area)}"
+        # Min zoom (getMinzoomAndClass); null (no class) means not emitted. *_link is 9+. Short trunks
+        # (z6) are also emitted at z5 by the rule below
+        min_zoom:
+          match:
+            # Roads under construction with an unknown construction value get no class
+            - when: "${highway == 'construction' and public_transport != 'platform' and has(construction) and not in(construction, 'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link', 'unclassified', 'residential', 'living_street', 'road', 'pedestrian', 'path', 'footway', 'cycleway', 'steps', 'bridleway', 'corridor', 'service', 'track', 'raceway')}"
+              value: null
+            - {when: {man_made: pier}, value: 13}
+            - {when: {highway: [residential, unclassified]}, value: 12}
+            # Motorways: 4 without a network or in a z4 network (us-interstate / ca-transcanada /
+            # ca-provincial-arterial), else 5
+            - {when: {highway: motorway}, value: &tr_motorway_zoom "${if(not has(rel_min('transportation_route', 'nt')) or in(rel_min('transportation_route', 'nt'), 0, 3, 4), 4, 5)}"}
+            # Trunks: 4 in a z4 network; short ones 6 (shown as motorway at z5 by the rule below); 5 in a z5
+            # network (us-interstate / us-highway / ca-transcanada / ca-provincial-arterial), else 6
+            - {when: {highway: trunk}, value: "${if(in(rel_min('transportation_route', 'nt'), 0, 3, 4), 4, if(size_zoom(0.8176665341674577) >= 1, 6, if(in(rel_min('transportation_route', 'nt'), 0, 1, 3, 4), 5, 6)))}"}
+            - {when: {highway: primary}, value: 7}
+            - {when: {highway: [motorway_link, trunk_link, primary_link, secondary, secondary_link]}, value: 9}
+            - {when: {highway: [tertiary, tertiary_link]}, value: 11}
+            - {when: {highway: [living_street, road]}, value: 13}
+            # path (footways, platforms) and track: 12 in a national / regional hiking network, 13 with a name,
+            # local network or sac_scale, else 14
+            - when: [{highway: [pedestrian, path, footway, cycleway, steps, bridleway, corridor, track]}, {public_transport: platform}]
+              value: &tr_path_zoom "${if(coalesce(rel_min('transportation_route', 'rank'), 3) == 1, 12, if(has(name) or coalesce(rel_min('transportation_route', 'rank'), 3) <= 2 or has(sac_scale), 13, 14))}"
+            - {when: {highway: service}, value: &tr_service_zoom "${if(in(service, 'parking_aisle', 'driveway'), 14, 13)}"}
+            - {when: {highway: raceway}, value: 12}
+            - {when: {highway: [busway, bus_guideway]}, value: 11}
+            # Under construction: decided by the class of the construction value
+            - {when: {highway: construction, construction: motorway}, value: *tr_motorway_zoom}
+            # Trunks under construction never get z5 from their network (only highway=trunk does); only short
+            # ones (z5 by the rule below) check the z4 networks
+            - {when: {highway: construction, construction: trunk}, value: "${if(size_zoom(0.8176665341674577) >= 1 and in(rel_min('transportation_route', 'nt'), 0, 3, 4), 4, 6)}"}
+            - {when: {highway: construction, construction: primary}, value: 7}
+            - {when: {highway: construction, construction: [motorway_link, trunk_link, primary_link, secondary, secondary_link]}, value: 9}
+            - {when: {highway: construction, construction: [tertiary, tertiary_link]}, value: 11}
+            - {when: {highway: construction, construction: [pedestrian, path, footway, cycleway, steps, bridleway, corridor, track]}, value: *tr_path_zoom}
+            - {when: {highway: construction, construction: service}, value: *tr_service_zoom}
+            - {when: {highway: construction, construction: raceway}, value: 12}
+            - {when: {highway: construction}, value: 13}
+        # imposm3 wayzorder: layer * 10 + road type rank (railways 7), -10 for tunnels, +10 for bridges
+        sort_key: &tr_zorder "${coalesce(leading_int(replace(layer, ',', '')), 0) * 10 + if(in(highway, 'minor', 'road', 'unclassified', 'residential', 'tertiary_link', 'secondary_link', 'primary_link', 'trunk_link', 'motorway_link'), 3, if(highway == 'tertiary', 4, if(highway == 'secondary', 5, if(highway == 'primary', 6, if(highway == 'trunk', 8, if(highway == 'motorway', 9, if(has(railway), 7, 0))))))) + if(bool(tunnel), -10, 0) + if(bool(bridge), 10, 0)}"
+        buffer: 4
+        min_pixel_size: 0
+        attributes:
+          class:
+            match:
+              - {when: {highway: [motorway, motorway_link]}, value: motorway}
+              - {when: {highway: [trunk, trunk_link]}, value: trunk}
+              - {when: {highway: [primary, primary_link]}, value: primary}
+              - {when: {highway: [secondary, secondary_link]}, value: secondary}
+              - {when: {highway: [tertiary, tertiary_link]}, value: tertiary}
+              - {when: {highway: [unclassified, residential, living_street, road]}, value: minor}
+              - when: [{highway: [pedestrian, path, footway, cycleway, steps, bridleway, corridor]}, {public_transport: platform}]
+                value: path
+              - {when: {highway: service}, value: service}
+              - {when: {highway: track}, value: track}
+              - {when: {highway: raceway}, value: raceway}
+              - {when: {highway: busway}, value: busway}
+              - {when: {highway: bus_guideway}, value: bus_guideway}
+              - {when: {highway: construction, construction: [motorway, motorway_link]}, value: motorway_construction}
+              - {when: {highway: construction, construction: [trunk, trunk_link]}, value: trunk_construction}
+              - {when: {highway: construction, construction: [primary, primary_link]}, value: primary_construction}
+              - {when: {highway: construction, construction: [secondary, secondary_link]}, value: secondary_construction}
+              - {when: {highway: construction, construction: [tertiary, tertiary_link]}, value: tertiary_construction}
+              - when: {highway: construction, any_of: [{construction: false}, {construction: ["", unclassified, residential, living_street, road]}]}
+                value: minor_construction
+              - {when: {highway: construction, construction: [pedestrian, path, footway, cycleway, steps, bridleway, corridor]}, value: path_construction}
+              - {when: {highway: construction, construction: service}, value: service_construction}
+              - {when: {highway: construction, construction: track}, value: track_construction}
+              - {when: {highway: construction, construction: raceway}, value: raceway_construction}
+              - {when: {man_made: pier}, value: pier}
+          # subclass for the path class: the public_transport or highway value
+          subclass: "${if((in(highway, 'pedestrian', 'path', 'footway', 'cycleway', 'steps', 'bridleway', 'corridor') or public_transport == 'platform') and not in(highway, 'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link', 'unclassified', 'residential', 'living_street', 'road'), coalesce(public_transport, highway))}"
+          # Network (network_type of the first route)
+          network: "${defs.route_network}"
+          # Per-attribute min zoom (setAttrWithMinSize: zoom where the line is >= 4 px, clamped to [lo, hi])
+          brunnel: &tr_brunnel_sized
+            value: &tr_brunnel "${if(bool(bridge), 'bridge', if(bool(tunnel), 'tunnel', if(bool(ford), 'ford')))}"
+            min_zoom: "${clamp(size_zoom(4), 4, 12)}"
+          expressway:
+            value: "${if(bool(expressway) and highway != 'motorway' and not (ends_with(highway, '_link') or bool(ramp)), 1)}"
+            min_zoom: 8
+          layer:
+            value: &tr_layer "${if(leading_int(replace(layer, ',', '')) != 0, leading_int(replace(layer, ',', '')))}"
+            min_zoom: "${clamp(size_zoom(4), 9, 12)}"
+          bicycle: {tag: bicycle, min_zoom: 9}
+          foot: {tag: foot, min_zoom: 9}
+          horse: {tag: horse, min_zoom: 9}
+          mtb_scale: {tag: "mtb:scale", min_zoom: 9}
+          # official for paths etc.: 0 if informal=yes, 1 if informal=no or there is an operator
+          official:
+            value: "${if(in(highway, 'path', 'footway', 'cycleway', 'bridleway'), if(informal == 'yes', 0, if(informal == 'no' or has(operator), 1)))}"
+            min_zoom: 9
+          access: {value: "${if(in(access, 'private', 'no'), 'no')}", min_zoom: 9}
+          toll: {value: "${if(bool(toll), 1)}", min_zoom: 9}
+          # ramp: *_link from z9, ramp=yes from z12 (roads starting at z12 get both from their first zoom)
+          ramp:
+            value: "${if(ends_with(highway, '_link') or bool(ramp), 1)}"
+            min_zoom: "${if(ends_with(highway, '_link'), 9, 12)}"
+          service: {value: &tr_service "${if(in(service, 'spur', 'yard', 'siding', 'crossover', 'driveway', 'alley', 'parking_aisle'), service)}", min_zoom: 12}
+          oneway: {value: &tr_oneway "${if(in(oneway, 'yes', 'true', '1'), 1, if(in(oneway, '-1', 'reverse'), -1))}", min_zoom: 12}
+          surface:
+            value: "${if(in(coalesce(surface, tracktype), 'paved', 'asphalt', 'cobblestone', 'concrete', 'concrete:lanes', 'concrete:plates', 'metal', 'paving_stones', 'sett', 'unhewn_cobblestone', 'wood', 'grade1'), 'paved', if(in(coalesce(surface, tracktype), 'unpaved', 'compacted', 'dirt', 'earth', 'fine_gravel', 'grass', 'grass_paver', 'gravel', 'gravel_turf', 'ground', 'ice', 'mud', 'pebblestone', 'salt', 'sand', 'snow', 'woodchips', 'rock', 'clay', 'laterite'), 'unpaved'))}"
+            min_zoom: 12
+          level: "${if(in(highway, 'footway', 'steps'), leading_int(replace(level, ',', '')))}"
+          indoor: "${if(in(highway, 'footway', 'steps') and bool(indoor), 1)}"
+
+      # Short trunks (world length below 500 m at z0; matching Java, in practice under ~128 km) appear
+      # from z5 and are classed motorway at z5 so they connect with the surrounding motorways
+      - source: osm
+        geometry: line
+        include_when:
+          - {highway: trunk}
+          - {highway: construction, construction: trunk, not: {public_transport: platform}}
+        exclude_when:
+          - "${bool(area)}"
+          - {man_made: pier}
+        # Not overridden when in a z4 network (trunk from z4 by the rule above)
+        min_zoom: "${if(size_zoom(0.8176665341674577) >= 1 and not in(rel_min('transportation_route', 'nt'), 0, 3, 4), 5)}"
+        max_zoom: 5
+        sort_key: *tr_zorder
+        buffer: 4
+        min_pixel_size: 0
+        attributes:
+          class: "${if(highway == 'construction', 'motorway_construction', 'motorway')}"
+          brunnel: *tr_brunnel_sized
+
+      # Railways (osm_railway_linestring)
+      - source: osm
+        geometry: line
+        include_when:
+          railway: [rail, narrow_gauge, preserved, funicular, subway, light_rail, monorail, tram]
+        min_zoom: "${if(has(service), 14, if(railway == 'rail' and usage == 'main', 8, if(in(railway, 'rail', 'narrow_gauge'), 10, if(railway == 'light_rail', 11, 14))))}"
+        sort_key: *tr_zorder
+        buffer: 4
+        min_pixel_size: 0
+        attributes:
+          class:
+            match:
+              - {when: {railway: [rail, narrow_gauge, preserved, funicular]}, value: rail}
+            default: transit
+          subclass: {tag: railway}
+          service: *tr_service
+          ramp: &tr_ramp "${if(bool(ramp), 1)}"
+          brunnel: {value: *tr_brunnel, min_zoom: 10}
+          layer: {value: *tr_layer, min_zoom: 9}
+
+      # Aerialways (osm_aerialway_linestring)
+      - source: osm
+        geometry: line
+        include_when:
+          aerialway: [chair_lift, drag_lift, platter, t-bar, gondola, cable_car, j-bar, mixed_lift]
+        min_zoom: 12
+        sort_key: *tr_zorder
+        buffer: 4
+        min_pixel_size: 0
+        attributes:
+          class: aerialway
+          subclass: {tag: aerialway}
+          service: *tr_service
+          oneway: *tr_oneway
+          ramp: *tr_ramp
+          brunnel: *tr_brunnel
+          layer: *tr_layer
+
+      # Ferries (osm_shipway_linestring). The length filter in the OpenMapTiles SQL is equivalent to 32 px
+      # up to z10
+      - source: osm
+        geometry: line
+        include_when: {route: ferry}
+        min_zoom: 4
+        sort_key: *tr_zorder
+        buffer: 4
+        min_pixel_size: {10: 32, default: 0}
+        attributes:
+          class: ferry
+          service: *tr_service
+          ramp: *tr_ramp
+          brunnel: *tr_brunnel
+          layer: *tr_layer
+
+      # Pedestrian areas, platforms, bridges and piers (osm_highway_polygon). Closed ways only with
+      # area=yes (multipolygons always), excluding underground (layer < 0); bridges and piers always
+      - source: osm
+        geometry: polygon
+        include_when:
+          - highway: [path, cycleway, bridleway, footway, corridor, pedestrian, steps]
+          - public_transport: platform
+          - man_made: [bridge, pier]
+        exclude_when:
+          not:
+            any_of:
+              - man_made: [bridge, pier]
+              - "${($kind == 'relation' or area == 'yes') and coalesce(leading_int(replace(layer, ',', '')), 0) >= 0}"
+        # Features without a class (e.g. bridges with an unknown highway) are not emitted
+        min_zoom:
+          match:
+            - when: [{highway: [motorway, motorway_link, trunk, trunk_link, primary, primary_link, secondary, secondary_link,
+                  tertiary, tertiary_link, unclassified, residential, living_street, road, pedestrian, path, footway,
+                  cycleway, steps, bridleway, corridor, service, track, raceway, busway, bus_guideway, shipway, construction]},
+                {public_transport: platform}, "${not has(highway) and not has(public_transport)}"]
+              value: 13
+        sort_key: *tr_zorder
+        buffer: 4
+        attributes:
+          class:
+            match:
+              - {when: {highway: [motorway, motorway_link]}, value: motorway}
+              - {when: {highway: [trunk, trunk_link]}, value: trunk}
+              - {when: {highway: [primary, primary_link]}, value: primary}
+              - {when: {highway: [secondary, secondary_link]}, value: secondary}
+              - {when: {highway: [tertiary, tertiary_link]}, value: tertiary}
+              - {when: {highway: [unclassified, residential, living_street, road]}, value: minor}
+              - when: [{highway: [pedestrian, path, footway, cycleway, steps, bridleway, corridor]}, {public_transport: platform}]
+                value: path
+              - {when: {highway: service}, value: service}
+              - {when: {highway: track}, value: track}
+              - {when: {highway: raceway}, value: raceway}
+              - {when: {highway: busway}, value: busway}
+              - {when: {highway: bus_guideway}, value: bus_guideway}
+              - {when: {highway: shipway}, value: ferry}
+              - {when: {highway: construction}, value: minor_construction}
+              - {when: {man_made: bridge}, value: bridge}
+              - {when: {man_made: pier}, value: pier}
+          subclass: "${if((in(highway, 'pedestrian', 'path', 'footway', 'cycleway', 'steps', 'bridleway', 'corridor') or public_transport == 'platform') and not in(highway, 'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link', 'unclassified', 'residential', 'living_street', 'road'), coalesce(public_transport, highway))}"
+          brunnel: "${if(man_made == 'bridge', 'bridge')}"
+          layer: *tr_layer
+  # z13-14. z14 carries 3D heights, colour and hide_3d. z13 has no attributes; nearby buildings are
+  # merged into block-like polygons (Java's building_merge_z13, on by default)
+  - id: building
+    description: All OSM Buildings. All building tags are imported (building=*). Only buildings with tag location:underground are excluded.
+    # Merge buildings closer than 0.5 px; drop polygons and holes under 4 px² afterwards. z13 has no
+    # attributes, so all buildings in a tile merge into one even with different heights (sort_key)
+    merge_polygons: {min_zoom: 13, max_zoom: 13, min_area: 4, min_hole_area: 4, nearby: 0.5, ignore_sort_key: true}
+    # z14: combine buildings with equal attributes into one multipolygon without merging (shrinks tiles
+    # with many small buildings)
+    merge_multi: {min_zoom: 14}
+    features:
+      - source: osm
+        geometry: polygon
+        # Features that would be in imposm3's osm_building_polygon table
+        include_when:
+          - building: true
+          - "building:part": true
+          - aeroway: [terminal, hangar]
+        exclude_when:
+          - ${not (has(building) or has(tag('building:part')) or in(aeroway, 'terminal', 'hangar'))}
+          - building: ["no", none, "No"]
+          - "building:part": ["no", none, "No"]
+          - man_made: bridge
+          # location=underground appears in both the include and exclude rules, so it ends up excluded
+          - location: underground
+          # Heights of 3660 m or more are treated as errors and omitted
+          - "${ceil(coalesce(meters(coalesce(height, tag('building:height'))), coalesce(num(levels), num(tag('building:levels'))) * 3.66, 5)) >= 3660}"
+          - "${floor(coalesce(meters(coalesce(min_height, tag('building:min_height'))), coalesce(num(min_level), num(tag('building:min_level'))) * 3.66, 0)) >= 3660}"
+        min_zoom: 13
+        buffer: 4
+        # Keep small buildings from being dropped before the z13 merge
+        min_pixel_size: 0.1
+        simplify_tolerance: 0.25
+        # Lower buildings are drawn first
+        sort_key: "${ceil(coalesce(meters(coalesce(height, tag('building:height'))), coalesce(num(levels), num(tag('building:levels'))) * 3.66, 5))}"
+        attributes:
+          # Height: height (if unparsable, building:height is not consulted), else levels * 3.66 m, else 5
+          render_height:
+            value: "${ceil(coalesce(meters(coalesce(height, tag('building:height'))), coalesce(num(levels), num(tag('building:levels'))) * 3.66, 5))}"
+            min_zoom: 14
+          render_min_height:
+            value: "${floor(coalesce(meters(coalesce(min_height, tag('building:min_height'))), coalesce(num(min_level), num(tag('building:min_level'))) * 3.66, 0))}"
+            min_zoom: 14
+          # Colour from building:colour, else from building:material (lowercased)
+          colour:
+            min_zoom: 14
+            match:
+              - {when: {"building:colour": true}, value: "${lower(tag('building:colour'))}"}
+              - {when: {"building:material": cement_block}, value: "#6a7880"}
+              - {when: {"building:material": [brick, traditional, masonry, Brick]}, value: "#bd8161"}
+              - {when: {"building:material": plaster}, value: "#dadbdb"}
+              - {when: {"building:material": wood}, value: "#d48741"}
+              - {when: {"building:material": concrete}, value: "#d3c2b0"}
+              - {when: {"building:material": [metal, steel, tin]}, value: "#b7b1a6"}
+              - {when: {"building:material": [stone, sandstone]}, value: "#b4a995"}
+              - {when: {"building:material": [mud, clay]}, value: "#9d8b75"}
+              - {when: {"building:material": glass}, value: "#5a81a0"}
+              - {when: {"building:material": timber_framing}, value: "#b3b0a9"}
+          # Outlines of type=building relations are hidden in 3D
+          hide_3d:
+            value: "${if(rel_count('building_outline') > 0, true)}"
+            min_zoom: 14
+  - id: water_name
+    description: Lake center lines for labelling lake bodies. This is based of the [osm-lakelines](https://github.com/openmaptiles/osm-lakelines) project which derives nice centerlines from OSM water bodies. Only the most important lakes contain labels.
+    features:
+      # Ocean / bay / strait points (imposm3's osm_marine_point table)
+      - source: osm
+        geometry: point
+        include_when:
+          all_of:
+            - {name: true}
+            - [{place: [ocean, sea]}, {natural: [bay, strait]}]
+        buffer: 256
+        # place=ocean: z0. Others: scalerank of the Natural Earth marine region, else OSM rank, else z13 for
+        # bays and z8 otherwise. The plugin matches regions by name (name / name:en / name:es, lowercased,
+        # prefix match allowed) within 50 km. near() only works on point tables, so here: a region containing
+        # the point whose name matches (lowercased), else a region with exactly the same name (any distance)
+        min_zoom: >-
+          ${if(place == 'ocean', 0, clamp(coalesce(
+          if(in(lower(within('water_name_marine', 'name')), lower(name), lower(tag('name:en')), lower(tag('name:es'))),
+          within('water_name_marine', 'scalerank')),
+          join('water_name_marine', name, 'scalerank'),
+          join('water_name_marine', tag('name:en'), 'scalerank'),
+          join('water_name_marine', tag('name:es'), 'scalerank'),
+          leading_int(replace(rank, ',', '')),
+          if(natural == 'bay', 13, 8)), 0, 14))}
+        names: openmaptiles
+        attributes:
+          class: ${coalesce(natural, place)}
+          intermittent: ${int(bool(intermittent))}
+      # Points inside named water polygons (lakes without a centerline), from the zoom where the polygon
+      # is at least 1/4 of a tile (128 px a side; any size at z14). Bays and seas from z9 (up to z8 by the
+      # next rule), lakes from z3
+      - source: osm
+        geometry: label_point
+        include_when:
+          all_of:
+            - &water_name_polygon
+              all_of:
+                - {name: true}
+                # imposm3's osm_water_polygon table (same as water, without swimming pools)
+                - - landuse: [reservoir, basin, salt_pond]
+                  - natural: [water, bay, spring]
+                  - waterway: dock
+                  - water: [river, stream, canal, ditch, drain, pond, basin, wastewater]
+                - not: {covered: "yes"}
+                - not: {leisure: swimming_pool}
+                - not: {$kind: node}
+            - ${has($area)}
+            - ${not has(join('water_name_lakelines', if($kind == 'relation', -$id, $id), 'OSM_ID'))}
+        buffer: 256
+        min_zoom: ${max(if(natural == 'bay' or place == 'sea', 9, 3), min(size_zoom(128), 14))}
+        names: openmaptiles
+        attributes: &water_name_attrs
+          class: ${if(natural == 'bay', 'bay', if(place == 'sea', 'sea', 'lake'))}
+          intermittent: ${int(bool(intermittent))}
+      # Bays and seas are points, with or without a centerline, up to the zoom before centerlines start
+      # (bays / seas z9, lakes z3)
+      - source: osm
+        geometry: label_point
+        include_when:
+          all_of:
+            - *water_name_polygon
+            - ${has($area)}
+            - ${natural == 'bay' or in(place, 'sea', 'ocean')}
+        buffer: 256
+        min_zoom: ${max(if(in(place, 'sea', 'ocean'), 0, 3), min(size_zoom(128), 14))}
+        max_zoom: ${if(natural == 'bay' or place == 'sea', 8, 2)}
+        names: openmaptiles
+        attributes: *water_name_attrs
+      # Lake centerlines. Lines too short for the name (6 px per character) are hidden up to z13
+      # (the plugin's min_pixel_size_up_to(13, 6 * name length); here characters, in the plugin UTF-16 units)
+      - source: osm
+        geometry: line
+        include_when: *water_name_polygon
+        geometry_from: {join: water_name_lakelines, on: "${if($kind == 'relation', -$id, $id)}"}
+        # Bays and seas from z9, lakes from z3
+        min_zoom: ${if(natural == 'bay' or place == 'sea', 9, 3)}
+        buffer: 256
+        min_pixel_size: {13: "${6 * utf16_len(name)}"}
+        names: openmaptiles
+        attributes: *water_name_attrs
+  - id: transportation_name
+    description: Names, refs and networks of roads, ferries, aerialways and paths, and motorway junctions.
+    min_zoom: 6
+    # Post-processing (FeatureMerge.mergeLineStrings): merge lines with equal attributes (ignoring
+    # z_order), drop short lines even if connected, and remove parts more than 8 px outside the tile; also
+    # merges at the max zoom. min_length is MIN_LENGTH (<= z7 20 km, z8 14 km, z9 8 km, z10 4 km,
+    # z11 2 km) in px at the equator. At z12 / z13, 6 px per character of name (or ref)
+    # (getMinLengthForName; dropped if neither exists). Name length counts UTF-16 units like Java's
+    # String.length() (utf16_len; all lengths in this schema do). Loops up to min_length such as dual
+    # carriageways become one line (join: loop)
+    merge_lines:
+      max_zoom: 14
+      min_length:
+        6: 8.176665341674576
+        7: 16.353330683349153
+        8: 22.894662956688816
+        11: 26.165329093358647
+        13: "${utf16_len(coalesce(name, ref)) * 6}"
+        default: 0
+      tolerance: {13: 0.1, default: 0.0625}
+      ignore_sort_key: true
+      drop_short: all
+      join: loop
+      trim_buffer: 8
+    features:
+      # Road names. Min zoom is the larger of the name zoom (class motorway 6, trunk 8, other *_link 13,
+      # others 12) and the road zoom (same as transportation). Up to z11 the buffer is widened to MIN_LENGTH
+      # to measure lengths (setBufferPixelOverrides; the outside is removed by trim_buffer afterwards)
+      - source: osm
+        geometry: line
+        include_when:
+          highway: [motorway, motorway_link, trunk, trunk_link, primary, primary_link, secondary, secondary_link,
+            tertiary, tertiary_link, unclassified, residential, living_street, road, pedestrian, path, footway,
+            cycleway, steps, bridleway, corridor, service, track, raceway, busway, bus_guideway, construction]
+        exclude_when: "${bool(area) or not (has(name) or has(defs.road_ref))}"
+        min_zoom:
+          match:
+            # Roads under construction with an unknown construction value get no class
+            - when: "${highway == 'construction' and has(construction) and not in(construction, 'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link', 'unclassified', 'residential', 'living_street', 'road', 'pedestrian', 'path', 'footway', 'cycleway', 'steps', 'bridleway', 'corridor', 'service', 'track', 'raceway')}"
+              value: null
+            - {when: {man_made: pier}, value: 13}
+            - {when: {highway: motorway}, value: 6}
+            - {when: {highway: trunk}, value: 8}
+            # The name zoom comes from the class (motorway_link 6, trunk_link 8), so the road zoom 9 wins
+            - {when: {highway: [motorway_link, trunk_link]}, value: 9}
+            - {when: {highway: [primary_link, secondary_link, tertiary_link, living_street, road]}, value: 13}
+            - when: {highway: [pedestrian, path, footway, cycleway, steps, bridleway, corridor, track]}
+              value: &tn_path_zoom "${if(coalesce(rel_min('transportation_route', 'rank'), 3) == 1, 12, if(has(name) or coalesce(rel_min('transportation_route', 'rank'), 3) <= 2 or has(sac_scale), 13, 14))}"
+            - {when: {highway: service}, value: &tn_service_zoom "${if(in(service, 'parking_aisle', 'driveway'), 14, 13)}"}
+            # Under construction: highway=construction is not a *_link, so the name zoom comes from the class
+            # of the construction value
+            - {when: {highway: construction, construction: motorway}, value: 6}
+            - {when: {highway: construction, construction: trunk}, value: 8}
+            - {when: {highway: construction, construction: [motorway_link, trunk_link]}, value: 9}
+            - {when: {highway: construction, construction: [pedestrian, path, footway, cycleway, steps, bridleway, corridor, track]}, value: *tn_path_zoom}
+            - {when: {highway: construction, construction: service}, value: *tn_service_zoom}
+            - {when: {highway: construction, construction: [primary, primary_link, secondary, secondary_link, tertiary, tertiary_link, raceway]}, value: 12}
+            - {when: {highway: construction}, value: 13}
+          default: 12
+        buffer: {6: 8.176665341674576, 7: 16.353330683349153, 8: 22.894662956688816, 11: 26.165329093358647, default: 8}
+        sort_key: &tn_zorder "${coalesce(leading_int(replace(layer, ',', '')), 0) * 10 + if(in(highway, 'minor', 'road', 'unclassified', 'residential', 'tertiary_link', 'secondary_link', 'primary_link', 'trunk_link', 'motorway_link'), 3, if(highway == 'tertiary', 4, if(highway == 'secondary', 5, if(highway == 'primary', 6, if(highway == 'trunk', 8, if(highway == 'motorway', 9, if(has(railway), 7, 0))))))) + if(bool(tunnel), -10, 0) + if(bool(bridge), 10, 0)}"
+        min_pixel_size: 0
+        names: openmaptiles
+        attributes:
+          # ref of the first route with a network (in sort order), else the road's ref
+          ref: "${defs.road_ref}"
+          ref_length: "${if(has(defs.road_ref), utf16_len(defs.road_ref))}"
+          network: "${coalesce(defs.route_network, if(has(defs.road_ref), 'road'))}"
+          class:
+            match:
+              - {when: {highway: [motorway, motorway_link]}, value: motorway}
+              - {when: {highway: [trunk, trunk_link]}, value: trunk}
+              - {when: {highway: [primary, primary_link]}, value: primary}
+              - {when: {highway: [secondary, secondary_link]}, value: secondary}
+              - {when: {highway: [tertiary, tertiary_link]}, value: tertiary}
+              - {when: {highway: [unclassified, residential, living_street, road]}, value: minor}
+              - {when: {highway: [pedestrian, path, footway, cycleway, steps, bridleway, corridor]}, value: path}
+              - {when: {highway: service}, value: service}
+              - {when: {highway: track}, value: track}
+              - {when: {highway: raceway}, value: raceway}
+              - {when: {highway: busway}, value: busway}
+              - {when: {highway: bus_guideway}, value: bus_guideway}
+              - {when: {highway: construction, construction: [motorway, motorway_link]}, value: motorway_construction}
+              - {when: {highway: construction, construction: [trunk, trunk_link]}, value: trunk_construction}
+              - {when: {highway: construction, construction: [primary, primary_link]}, value: primary_construction}
+              - {when: {highway: construction, construction: [secondary, secondary_link]}, value: secondary_construction}
+              - {when: {highway: construction, construction: [tertiary, tertiary_link]}, value: tertiary_construction}
+              - when: {highway: construction, any_of: [{construction: false}, {construction: ["", unclassified, residential, living_street, road]}]}
+                value: minor_construction
+              - {when: {highway: construction, construction: [pedestrian, path, footway, cycleway, steps, bridleway, corridor]}, value: path_construction}
+              - {when: {highway: construction, construction: service}, value: service_construction}
+              - {when: {highway: construction, construction: track}, value: track_construction}
+              - {when: {highway: construction, construction: raceway}, value: raceway_construction}
+          subclass: "${if(in(highway, 'pedestrian', 'path', 'footway', 'cycleway', 'steps', 'bridleway', 'corridor'), highway)}"
+          # Java omits it with transportation_name_brunnel=false (the default), but lists it in the metadata
+          brunnel: null
+          # Routes (identical network|ref|name|colour listed once) in sort order as route_1_*, route_2_*, ...
+          # (up to the 8 listed in the metadata; Java has no limit)
+          route_1_network: "${split(rel_get('transportation_route', 'key', 0), '|', 0)}"
+          route_1_ref: "${split(rel_get('transportation_route', 'key', 0), '|', 1)}"
+          route_1_name: "${split(rel_get('transportation_route', 'key', 0), '|', 2)}"
+          route_1_colour: "${split(rel_get('transportation_route', 'key', 0), '|', 3)}"
+          route_2_network: "${split(rel_get('transportation_route', 'key', 1), '|', 0)}"
+          route_2_ref: "${split(rel_get('transportation_route', 'key', 1), '|', 1)}"
+          route_2_name: "${split(rel_get('transportation_route', 'key', 1), '|', 2)}"
+          route_2_colour: "${split(rel_get('transportation_route', 'key', 1), '|', 3)}"
+          route_3_network: "${split(rel_get('transportation_route', 'key', 2), '|', 0)}"
+          route_3_ref: "${split(rel_get('transportation_route', 'key', 2), '|', 1)}"
+          route_3_name: "${split(rel_get('transportation_route', 'key', 2), '|', 2)}"
+          route_3_colour: "${split(rel_get('transportation_route', 'key', 2), '|', 3)}"
+          route_4_network: "${split(rel_get('transportation_route', 'key', 3), '|', 0)}"
+          route_4_ref: "${split(rel_get('transportation_route', 'key', 3), '|', 1)}"
+          route_4_name: "${split(rel_get('transportation_route', 'key', 3), '|', 2)}"
+          route_4_colour: "${split(rel_get('transportation_route', 'key', 3), '|', 3)}"
+          route_5_network: "${split(rel_get('transportation_route', 'key', 4), '|', 0)}"
+          route_5_ref: "${split(rel_get('transportation_route', 'key', 4), '|', 1)}"
+          route_5_name: "${split(rel_get('transportation_route', 'key', 4), '|', 2)}"
+          route_5_colour: "${split(rel_get('transportation_route', 'key', 4), '|', 3)}"
+          route_6_network: "${split(rel_get('transportation_route', 'key', 5), '|', 0)}"
+          route_6_ref: "${split(rel_get('transportation_route', 'key', 5), '|', 1)}"
+          route_6_name: "${split(rel_get('transportation_route', 'key', 5), '|', 2)}"
+          route_6_colour: "${split(rel_get('transportation_route', 'key', 5), '|', 3)}"
+          route_7_network: "${split(rel_get('transportation_route', 'key', 6), '|', 0)}"
+          route_7_ref: "${split(rel_get('transportation_route', 'key', 6), '|', 1)}"
+          route_7_name: "${split(rel_get('transportation_route', 'key', 6), '|', 2)}"
+          route_7_colour: "${split(rel_get('transportation_route', 'key', 6), '|', 3)}"
+          route_8_network: "${split(rel_get('transportation_route', 'key', 7), '|', 0)}"
+          route_8_ref: "${split(rel_get('transportation_route', 'key', 7), '|', 1)}"
+          route_8_name: "${split(rel_get('transportation_route', 'key', 7), '|', 2)}"
+          route_8_colour: "${split(rel_get('transportation_route', 'key', 7), '|', 3)}"
+          # Footways and steps only
+          layer: {value: "${if(in(highway, 'footway', 'steps') and leading_int(replace(layer, ',', '')) != 0, leading_int(replace(layer, ',', '')))}", min_zoom: 12}
+          level: {value: "${if(in(highway, 'footway', 'steps'), leading_int(replace(level, ',', '')))}", min_zoom: 12}
+          indoor: {value: "${if(in(highway, 'footway', 'steps') and bool(indoor), 1)}", min_zoom: 12}
+
+      # Motorway junctions (highway=motorway_junction nodes). class is the highest class among roads
+      # passing through (collect's junction_rank); junctions without a road are not emitted
+      - source: osm
+        geometry: point
+        include_when:
+          highway: motorway_junction
+          $kind: node
+          all_of: ["${agg('junction_rank', $coord) > 0}"]
+        defer: true
+        min_zoom: 10
+        buffer: 8
+        sort_key: "${-(coalesce(leading_int(replace(layer, ',', '')), 0) * 10 + if(bool(tunnel), -10, 0) + if(bool(bridge), 10, 0))}"
+        names: openmaptiles
+        attributes:
+          ref: {tag: ref}
+          ref_length: "${utf16_len(ref)}"
+          class:
+            match:
+              - {when: "${agg('junction_rank', $coord) == 6}", value: motorway}
+              - {when: "${agg('junction_rank', $coord) == 5}", value: trunk}
+              - {when: "${agg('junction_rank', $coord) == 4}", value: primary}
+              - {when: "${agg('junction_rank', $coord) == 3}", value: secondary}
+              - {when: "${agg('junction_rank', $coord) == 2}", value: tertiary}
+            default: minor
+          subclass: junction
+          layer: "${if(leading_int(replace(layer, ',', '')) != 0, leading_int(replace(layer, ',', '')))}"
+
+      # Named aerialways and ferry routes
+      - source: osm
+        geometry: line
+        include_when:
+          aerialway: [chair_lift, drag_lift, platter, t-bar, gondola, cable_car, j-bar, mixed_lift]
+          all_of: ["${has(name)}"]
+        min_zoom: 12
+        buffer: 8
+        sort_key: *tn_zorder
+        min_pixel_size: 0
+        names: openmaptiles
+        attributes:
+          class: aerialway
+          subclass: {tag: aerialway}
+      - source: osm
+        geometry: line
+        include_when: {route: ferry, all_of: ["${has(name)}"]}
+        min_zoom: 12
+        buffer: 8
+        sort_key: *tn_zorder
+        min_pixel_size: 0
+        names: openmaptiles
+        attributes:
+          class: ferry
+  - id: place
+    description: The place layer consists out of countries, states, cities and islands.
+    # 128 px grid (up to z12), used only by cities (_grid). The per-cell limit (<= z8 4, z9 8, z10 12,
+    # z11-12 14) only drops cities without rank (_limit). Cities without rank get 10 + their order in the cell
+    label_grid:
+      size: 128
+      max_zoom: 12
+      limit: {8: 4, 9: 8, 10: 12, 12: 14, default: 0}
+      rank: rank
+      rank_start: 11
+      only_if: _grid
+      limit_only_if: _limit
+    features:
+      # --- From polygons: islands (rank and min zoom by area; m² at the equator = world-coordinate area)
+      # AREA_RANKS: 6 to 2 for up to 1, 15, 40, 160, 640 km², 1 above that
+      - source: osm
+        geometry: label_point
+        include_when:
+          - all_of:
+              - {place: island, name: true}
+              - ${has($world_area)}
+        min_zoom: ${if($world_area > 40000000, 8, if($world_area > 15000000, 9, 10))}
+        sort_key: 2097150   # SortKey.orderByLog(area, 1, 4^-26) yields this for any area
+        buffer: 256
+        names: openmaptiles
+        attributes:
+          class: island
+          rank: >-
+            ${if($world_area <= 1000000, 6, if($world_area <= 15000000, 5, if($world_area <= 40000000, 4,
+            if($world_area <= 160000000, 3, if($world_area <= 640000000, 2, 1)))))}
+      # --- From polygons: indigenous lands (from rank + 5 if rank <= 4, else from z10)
+      - source: osm
+        geometry: label_point
+        include_when:
+          - all_of:
+              - {boundary: aboriginal_lands, type: boundary}
+              - ${has($world_area)}
+        min_zoom: >-
+          ${if(if($world_area <= 1000000, 6, if($world_area <= 15000000, 5, if($world_area <= 40000000, 4,
+          if($world_area <= 160000000, 3, if($world_area <= 640000000, 2, 1))))) <= 4, if($world_area <=
+          1000000, 6, if($world_area <= 15000000, 5, if($world_area <= 40000000, 4, if($world_area <=
+          160000000, 3, if($world_area <= 640000000, 2, 1))))) + 5, 10)}
+        buffer: 256
+        names: openmaptiles
+        attributes:
+          class: {tag: boundary}
+          rank: >-
+            ${if($world_area <= 1000000, 6, if($world_area <= 15000000, 5, if($world_area <= 40000000, 4,
+            if($world_area <= 160000000, 3, if($world_area <= 640000000, 2, 1)))))}
+      # --- From points (nodes only, with a name)
+      - source: osm
+        geometry: point
+        include_when: {$kind: node, place: continent, name: true}
+        min_zoom: 0
+        max_zoom: 3
+        buffer: 256
+        names: openmaptiles
+        attributes:
+          class: continent
+          rank: 1
+      # Countries: with a two-letter ISO code. rank is the mean of scalerank and labelrank (rounded up) of
+      # the Natural Earth country containing the point, else 7, clamped to 1-6. Min zoom is rank - 1
+      # (the plugin fills name_en from NE when missing, but names already fills name_en from name)
+      - source: osm
+        geometry: point
+        include_when:
+          - all_of:
+              - {$kind: node, place: country, name: true}
+              - ${has(coalesce(country_code_iso3166_1_alpha_2, tag('ISO3166-1:alpha2'), tag('ISO3166-1')))}
+        min_zoom: >-
+          ${clamp(if(has(within('place_ne_countries', 'scalerank')),
+          ceil((coalesce(leading_int(within('place_ne_countries', 'scalerank')), 0) +
+          coalesce(leading_int(within('place_ne_countries', 'LABELRANK')), 0)) / 2), 7), 1, 6) - 1}
+        sort_key: >-
+          ${clamp(if(has(within('place_ne_countries', 'scalerank')),
+          ceil((coalesce(leading_int(within('place_ne_countries', 'scalerank')), 0) +
+          coalesce(leading_int(within('place_ne_countries', 'LABELRANK')), 0)) / 2), 7), 1, 6)}
+        buffer: 256
+        names: openmaptiles
+        attributes:
+          iso_a2: ${coalesce(country_code_iso3166_1_alpha_2, tag('ISO3166-1:alpha2'), tag('ISO3166-1'))}
+          class: country
+          rank: >-
+            ${clamp(if(has(within('place_ne_countries', 'scalerank')),
+            ceil((coalesce(leading_int(within('place_ne_countries', 'scalerank')), 0) +
+            coalesce(leading_int(within('place_ne_countries', 'LABELRANK')), 0)) / 2), 7), 1, 6)}
+      # States: only those inside a large Natural Earth state containing the point (scalerank <= 6,
+      # labelrank <= 7). rank is the mean of scalerank, labelrank and datarank (rounded up), clamped to 1-6
+      - source: osm
+        geometry: point
+        include_when:
+          - all_of:
+              - {$kind: node, place: [state, province], name: true}
+              - ${num(within('place_ne_states', 'scalerank')) <= 6 and num(within('place_ne_states', 'labelrank')) <= 7}
+        min_zoom: 2
+        sort_key: >-
+          ${clamp(ceil((num(within('place_ne_states', 'scalerank')) + num(within('place_ne_states',
+          'labelrank')) + coalesce(leading_int(within('place_ne_states', 'datarank')), 0)) / 3), 1, 6)}
+        buffer: 256
+        names: openmaptiles
+        attributes:
+          class: {tag: place}
+          rank: >-
+            ${clamp(ceil((num(within('place_ne_states', 'scalerank')) + num(within('place_ne_states',
+            'labelrank')) + coalesce(leading_int(within('place_ne_states', 'datarank')), 0)) / 3), 1, 6)}
+      # Island points
+      - source: osm
+        geometry: point
+        include_when: {$kind: node, place: island, name: true}
+        min_zoom: 12
+        buffer: 256
+        names: openmaptiles
+        attributes:
+          class: island
+          rank: 7
+      # Cities and settlements. city / town / village get rank from the scalerank of a Natural Earth city
+      # (within 50 km, same wikidata or name; +1 if <= 5). Min zoom: rank 1 z2, rank <= 8 rank - 1 (z3+);
+      # without rank, city / town 7, village 8, hamlet / suburb 11, others 14
+      - source: osm
+        geometry: point
+        include_when:
+          $kind: node
+          place: [city, town, village, hamlet, borough, suburb, quarter, neighbourhood, isolated_dwelling]
+          name: true
+        min_zoom: >-
+          ${if(coalesce(defs.city_rank, 99) == 1, 2, if(coalesce(defs.city_rank, 99) <= 8, max(defs.city_rank - 1, 3),
+          if(in(place, 'city', 'town'), 7, if(place == 'village', 8, if(in(place, 'hamlet', 'suburb'), 11,
+          14)))))}
+        # Order: rank (none = 15) -> place order -> population (larger first, 256 log levels) -> name length
+        sort_key: >-
+          ${((clamp(coalesce(defs.city_rank, 15), 0, 15) * 16 + if(place == 'city', 0,
+          if(place == 'town', 1, if(place == 'village', 2, if(place == 'hamlet', 3, if(place == 'suburb', 4,
+          if(place == 'quarter', 5, if(place == 'neighbourhood', 6, if(place == 'isolated_dwelling', 7,
+          8))))))))) * 256 + if(coalesce(num(replace(population, ',', '')), leading_int(replace(population, ',', '')), 0) > 0,
+          min(255, floor(log(clamp(100000000 / coalesce(num(replace(population, ',', '')),
+          leading_int(replace(population, ',', '')), 0), 1, 100000000)) / log(100000000) * 256)),
+          if(coalesce(num(replace(population, ',', '')), leading_int(replace(population, ',', '')), 0) == 0, 255, 0))) * 32 +
+          min(utf16_len(name), 31) - 2097152}
+        buffer: 256
+        names: openmaptiles
+        attributes:
+          class: {tag: place}
+          rank: >-
+            ${defs.city_rank}
+          capital:
+            match:
+              - {when: {capital: ["2", "yes"]}, value: 2}
+              - {when: {capital: ["3", "4", "5", "6"]}, value: {tag: capital, type: integer}}
+          _grid: 1
+          _limit: >-
+            ${if(has(defs.city_rank), null, 1)}
+  # Points and polygons (buildings etc.) with addr:housenumber; z14 only
+  - id: housenumber
+    description: Everything in OpenStreetMap which contains a `addr:housenumber` tag useful for labelling housenumbers on a map.
+    # Duplicates with the same street / block / number in a tile are reduced to one (preferring ones
+    # without name, then the first)
+    dedupe: {by: _partition, prefer: _no_name}
+    # Combine points with the same number into one multipoint (shrinks heavy tiles)
+    merge_multi: {min_zoom: 14}
+    features:
+      - source: osm
+        # Polygons at the centroid if convex, else at a point inside
+        geometry: centroid_if_convex
+        include_when:
+          all_of:
+            - {"addr:housenumber": true}
+            - ${has(tag('addr:housenumber'))}
+            # Points (nodes) and polygons only; no open ways (lines)
+            - ${$kind == 'node' or has($area)}
+        min_zoom: 14
+        buffer: 8
+        attributes:
+          # Dedup group: street, block and number. The plugin uses the formatted number; YAML uses the raw
+          # value to avoid writing the formatting twice ("1;3" and "3;1" are different groups)
+          _partition: "${concat(tag('addr:street'), tag('addr:block_number'), tag('addr:housenumber'))}"
+          _no_name: ${not has(name)}
+          # Displayed number: a list like "1;3;5" becomes the range "1–5". Min and max if only digits and
+          # ';', else first and last (non-empty, trimmed). YAML looks at the first 10 ';'-separated entries
+          housenumber:
+            match:
+              - when: ${not contains(tag('addr:housenumber'), ';')}
+                value: {tag: "addr:housenumber"}
+              # No numbers at all (e.g. ";"): keep as is
+              - when: ${trim(replace(tag('addr:housenumber'), ';', '')) == ''}
+                value: {tag: "addr:housenumber"}
+              # Only digits and ';': min and max
+              - when: >-
+                  ${has(num(replace(tag('addr:housenumber'), ';', '')))
+                  and not contains(tag('addr:housenumber'), ' ') and not contains(tag('addr:housenumber'), '.')
+                  and not contains(tag('addr:housenumber'), '-') and not contains(tag('addr:housenumber'), '+')
+                  and not contains(lower(tag('addr:housenumber')), 'e')}
+                value: >-
+                  ${concat(
+                    str(min(num(split(tag('addr:housenumber'), ';', 0)), num(split(tag('addr:housenumber'), ';', 1)),
+                            num(split(tag('addr:housenumber'), ';', 2)), num(split(tag('addr:housenumber'), ';', 3)),
+                            num(split(tag('addr:housenumber'), ';', 4)), num(split(tag('addr:housenumber'), ';', 5)),
+                            num(split(tag('addr:housenumber'), ';', 6)), num(split(tag('addr:housenumber'), ';', 7)),
+                            num(split(tag('addr:housenumber'), ';', 8)), num(split(tag('addr:housenumber'), ';', 9)))),
+                    '–',
+                    str(max(num(split(tag('addr:housenumber'), ';', 0)), num(split(tag('addr:housenumber'), ';', 1)),
+                            num(split(tag('addr:housenumber'), ';', 2)), num(split(tag('addr:housenumber'), ';', 3)),
+                            num(split(tag('addr:housenumber'), ';', 4)), num(split(tag('addr:housenumber'), ';', 5)),
+                            num(split(tag('addr:housenumber'), ';', 6)), num(split(tag('addr:housenumber'), ';', 7)),
+                            num(split(tag('addr:housenumber'), ';', 8)), num(split(tag('addr:housenumber'), ';', 9)))))}
+              # Otherwise: first and last
+            default: >-
+              ${concat(
+                coalesce(trim(split(tag('addr:housenumber'), ';', 0)), trim(split(tag('addr:housenumber'), ';', 1)),
+                         trim(split(tag('addr:housenumber'), ';', 2)), trim(split(tag('addr:housenumber'), ';', 3)),
+                         trim(split(tag('addr:housenumber'), ';', 4)), trim(split(tag('addr:housenumber'), ';', 5)),
+                         trim(split(tag('addr:housenumber'), ';', 6)), trim(split(tag('addr:housenumber'), ';', 7)),
+                         trim(split(tag('addr:housenumber'), ';', 8)), trim(split(tag('addr:housenumber'), ';', 9))),
+                '–',
+                coalesce(trim(split(tag('addr:housenumber'), ';', 9)), trim(split(tag('addr:housenumber'), ';', 8)),
+                         trim(split(tag('addr:housenumber'), ';', 7)), trim(split(tag('addr:housenumber'), ';', 6)),
+                         trim(split(tag('addr:housenumber'), ';', 5)), trim(split(tag('addr:housenumber'), ';', 4)),
+                         trim(split(tag('addr:housenumber'), ';', 3)), trim(split(tag('addr:housenumber'), ';', 2)),
+                         trim(split(tag('addr:housenumber'), ';', 1)), trim(split(tag('addr:housenumber'), ';', 0))))}
+  # From OSM nodes and polygons (polygons at the centroid if convex, else at a point inside). class
+  # derives from subclass (the tag value) via FieldMappings.Class; ordered by class importance and
+  # whether named. rank is the order within the 64 px label grid cell
+  - id: poi
+    description: Points of interests containing a of a variety of OpenStreetMap tags. Mostly contains amenities, sport, shop and tourist POIs.
+    # No thinning; the order within the cell goes into rank (all zooms)
+    label_grid: {size: 64, limit: 0, max_zoom: 14, rank: rank}
+    features:
+      - source: osm
+        # Polygons at the centroid if convex, else at a point inside
+        geometry: centroid_if_convex
+        include_when:
+          all_of:
+            # osm_poi_point / osm_poi_polygon tables (imposm3 mapping). The value of the first matching key
+            # (mapping_key) below becomes the subclass. So the class / subclass / sort_key / min_zoom matches
+            # follow the same key order, and each key ends with a catch-all arm (*poi_KEY) so values never fall
+            # through to a later key's arms
+            - any_of:
+              - aerialway: &poi_aerialway station
+              - amenity: &poi_amenity [arts_centre, atm, bank, bar, bbq, bicycle_parking, bicycle_rental, biergarten,
+                                       bus_station, cafe, charging_station, cinema, clinic, college,
+                                       community_centre, courthouse, dentist, doctors, drinking_water, fast_food,
+                                       ferry_terminal, fire_station, food_court, fuel, grave_yard, hospital,
+                                       ice_cream, kindergarten, library, marketplace, motorcycle_parking, nightclub,
+                                       nursing_home, parking, pharmacy, place_of_worship, police, parcel_locker,
+                                       post_box, post_office, prison, pub, public_building, recycling, restaurant,
+                                       school, shelter, swimming_pool, taxi, telephone, theatre, toilets, townhall,
+                                       university, veterinary, waste_basket]
+              - barrier: &poi_barrier [bollard, border_control, cycle_barrier, gate, lift_gate, sally_port, stile,
+                                       toll_booth]
+              - building: &poi_building dormitory
+              - highway: &poi_highway bus_stop
+              - historic: &poi_historic [monument, castle, ruins]
+              - landuse: &poi_landuse [basin, brownfield, cemetery, reservoir, winter_sports]
+              - leisure: &poi_leisure [dog_park, escape_game, garden, golf_course, ice_rink, hackerspace, marina,
+                                       miniature_golf, park, pitch, playground, sports_centre, stadium,
+                                       swimming_area, swimming_pool, water_park]
+              - office: &poi_office [accountant, advertising_agency, architect, association, bail_bond_agent,
+                                     charity, company, construction_company, consulting, cooperative, courier,
+                                     coworking, diplomatic, educational_institution, employment_agency,
+                                     energy_supplier, engineer, estate_agent, financial, financial_advisor, forestry,
+                                     foundation, geodesist, government, graphic_design, guide, harbour_master,
+                                     health_insurance, insurance, interior_design, it, lawyer, logistics, marketing,
+                                     moving_company, newspaper, ngo, notary, physician, political_party,
+                                     private_investigator, property_management, publisher, quango, religion,
+                                     research, security, surveyor, tax_advisor, taxi, telecommunication, therapist,
+                                     translator, travel_agent, tutoring, union, university, water_utility,
+                                     web_design, wedding_planner]
+              - railway: &poi_railway [halt, station, subway_entrance, train_station_entrance, tram_stop]
+              - shop: &poi_shop [accessories, alcohol, antiques, art, bag, bakery, beauty, bed, beverages, bicycle,
+                                 books, boutique, butcher, camera, car, car_repair, car_parts, carpet, charity,
+                                 chemist, chocolate, clothes, coffee, computer, confectionery, convenience, copyshop,
+                                 cosmetics, deli, delicatessen, department_store, doityourself, dry_cleaning,
+                                 electronics, erotic, fabric, florist, frozen_food, furniture, garden_centre,
+                                 general, gift, greengrocer, hairdresser, hardware, hearing_aids, hifi, ice_cream,
+                                 interior_decoration, jewelry, kiosk, lamps, laundry, locksmith, mall, massage,
+                                 mobile_phone, motorcycle, music, musical_instrument, newsagent, optician, outdoor,
+                                 paint, perfume, perfumery, pet, photo, second_hand, shoes, sports, stationery,
+                                 supermarket, tailor, tattoo, ticket, tobacco, toys, travel_agency, video,
+                                 video_games, watches, weapons, wholesale, wine]
+              - sport: &poi_sport [american_football, archery, athletics, australian_football, badminton, baseball,
+                                   basketball, beachvolleyball, billiards, bmx, boules, bowls, boxing,
+                                   canadian_football, canoe, chess, climbing, climbing_adventure, cricket,
+                                   cricket_nets, croquet, curling, cycling, disc_golf, diving, dog_racing,
+                                   equestrian, fatsal, field_hockey, free_flying, gaelic_games, golf, gymnastics,
+                                   handball, hockey, horse_racing, horseshoes, ice_hockey, ice_stock, judo, karting,
+                                   korfball, long_jump, model_aerodrome, motocross, motor, multi, netball,
+                                   orienteering, paddle_tennis, paintball, paragliding, pelota, racquet, rc_car,
+                                   rowing, rugby, rugby_league, rugby_union, running, sailing, scuba_diving,
+                                   shooting, shooting_range, skateboard, skating, skiing, soccer, surfing, swimming,
+                                   table_soccer, table_tennis, team_handball, tennis, toboggan, volleyball,
+                                   water_ski, yoga]
+              - zoo: &poi_zoo [enclosure, petting_zoo, aviary, wildlife_park, birds, safari_park, butterfly,
+                               falconry, reptile, terrarium]
+              - tourism: &poi_tourism [alpine_hut, aquarium, artwork, attraction, bed_and_breakfast, camp_site,
+                                       caravan_site, chalet, gallery, guest_house, hostel, hotel, information, motel,
+                                       museum, picnic_site, theme_park, viewpoint, zoo]
+              - waterway: &poi_waterway dock
+            # Points (nodes) and polygons only; no open ways (lines)
+            - ${$kind == 'node' or has($area)}
+        buffer: 64
+        # Points with uic_ref are emitted after the stop group's representative is chosen
+        defer: {uic_ref: true, $kind: node}
+        # Railway stations and ferry terminals from z12, others from z14. Universities from the zoom where
+        # they reach ~1/10 of a tile (80 px square), not before z10
+        min_zoom:
+          match:
+              - {when: {aerialway: station}, value: 14}
+              - {when: {amenity: ferry_terminal}, value: 12}
+              - {when: {amenity: [university, college]}, value: "${max(10, min(size_zoom(80), 14))}"}
+              - {when: {amenity: *poi_amenity}, value: 14}
+              - when: [{barrier: *poi_barrier}, {building: *poi_building}, {highway: *poi_highway}, {historic: *poi_historic},
+                       {landuse: *poi_landuse}, {leisure: *poi_leisure}]
+                value: 14
+              - {when: {office: university}, value: "${max(10, min(size_zoom(80), 14))}"}
+              - {when: {office: *poi_office}, value: 14}
+              - {when: {railway: [station, halt]}, value: 12}
+          default: 14
+        # Class importance (poi_class_rank; lower first) + 2000 without a name
+        sort_key:
+          match:
+              # aerialway
+              - {when: {aerialway: station}, value: "${if(station == 'subway' or funicular == 'yes', 40, 1000) + if(has(name), 0, 2000)}"}
+              # amenity
+              - {when: {amenity: atm}, value: "${1000 + if(has(coalesce(name, operator, network)), 0, 2000)}"}
+              - {when: {amenity: charging_station}, value: "${1000 + if(has(coalesce(name, brand, operator, ref)), 0, 2000)}"}  # fuel
+              - {when: {amenity: parcel_locker}, value: "${140 + if(has(coalesce(name, brand, operator, ref)), 0, 2000)}"}  # post
+              - {when: {amenity: [clinic, hospital, nursing_home]}, value: "${20 + if(has(name), 0, 2000)}"}  # hospital
+              - {when: {amenity: bus_station}, value: "${50 + if(has(name), 0, 2000)}"}  # bus
+              - {when: {amenity: [college, university]}, value: "${80 + if(has(name), 0, 2000)}"}  # college
+              - {when: {amenity: [kindergarten, school]}, value: "${85 + if(has(name), 0, 2000)}"}  # school
+              - {when: {amenity: [community_centre, courthouse, public_building, townhall]}, value: "${100 + if(has(name), 0, 2000)}"}  # town_hall
+              - {when: {amenity: grave_yard}, value: "${115 + if(has(name), 0, 2000)}"}  # cemetery
+              - {when: {amenity: bbq}, value: "${120 + if(has(name), 0, 2000)}"}  # park
+              - {when: {amenity: library}, value: "${130 + if(has(name), 0, 2000)}"}  # library
+              - {when: {amenity: police}, value: "${135 + if(has(name), 0, 2000)}"}  # police
+              - {when: {amenity: [post_box, post_office]}, value: "${140 + if(has(name), 0, 2000)}"}  # post
+              - {when: {amenity: marketplace}, value: "${500 + if(has(name), 0, 2000)}"}  # grocery
+              - {when: {amenity: [fast_food, food_court]}, value: "${600 + if(has(name), 0, 2000)}"}  # fast_food
+              - {when: {amenity: [bar, nightclub]}, value: "${800 + if(has(name), 0, 2000)}"}  # bar
+              - {when: {amenity: *poi_amenity}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # barrier
+              - {when: {barrier: *poi_barrier}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # building
+              - {when: {building: *poi_building}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # highway
+              - {when: {highway: bus_stop}, value: "${50 + if(has(name), 0, 2000)}"}  # bus
+              - {when: {highway: *poi_highway}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # historic
+              - {when: {historic: *poi_historic}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # landuse
+              - {when: {landuse: cemetery}, value: "${115 + if(has(name), 0, 2000)}"}  # cemetery
+              - {when: {landuse: *poi_landuse}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # leisure
+              - {when: {leisure: marina}, value: "${75 + if(has(name), 0, 2000)}"}  # harbor
+              - {when: {leisure: stadium}, value: "${90 + if(has(name), 0, 2000)}"}  # stadium
+              - {when: {leisure: park}, value: "${120 + if(has(name), 0, 2000)}"}  # park
+              - {when: {leisure: [golf_course, miniature_golf]}, value: "${150 + if(has(name), 0, 2000)}"}  # golf
+              - {when: {leisure: *poi_leisure}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # office
+              - {when: {office: charity}, value: "${400 + if(has(name), 0, 2000)}"}  # shop
+              - {when: {office: *poi_office}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # railway
+              - {when: {railway: [halt, station, tram_stop]}, value: "${40 + if(has(name), 0, 2000)}"}  # railway
+              - {when: {railway: *poi_railway}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # shop
+              - {when: {shop: books}, value: "${130 + if(has(name), 0, 2000)}"}  # library
+              - {when: {shop: [accessories, antiques, beauty, bed, boutique, camera, carpet, charity, chemist,
+                               chocolate, coffee, computer, confectionery, convenience, copyshop, cosmetics,
+                               doityourself, electronics, erotic, fabric, florist, frozen_food, furniture,
+                               garden_centre, general, gift, hardware, hearing_aids, hifi, interior_decoration,
+                               jewelry, kiosk, lamps, locksmith, mall, massage, mobile_phone, motorcycle, newsagent,
+                               optician, outdoor, paint, perfume, perfumery, pet, photo, second_hand, shoes, sports,
+                               stationery, tailor, tattoo, ticket, tobacco, toys, travel_agency, video, video_games,
+                               watches, weapons, wholesale]}, value: "${400 + if(has(name), 0, 2000)}"}  # shop
+              - {when: {shop: [deli, delicatessen, department_store, greengrocer, supermarket]}, value: "${500 + if(has(name), 0, 2000)}"}  # grocery
+              - {when: {shop: [bag, clothes]}, value: "${700 + if(has(name), 0, 2000)}"}  # clothing_store
+              - {when: {shop: *poi_shop}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # sport
+              - {when: {sport: [american_football, soccer]}, value: "${90 + if(has(name), 0, 2000)}"}  # stadium
+              - {when: {sport: golf}, value: "${150 + if(has(name), 0, 2000)}"}  # golf
+              - {when: {sport: *poi_sport}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # zoo
+              - {when: {zoo: [petting_zoo, aviary, wildlife_park, birds, safari_park, butterfly, falconry, reptile,
+                              terrarium]}, value: "${95 + if(has(name), 0, 2000)}"}  # zoo
+              - {when: {zoo: *poi_zoo}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # tourism
+              - {when: {tourism: [attraction, viewpoint]}, value: "${70 + if(has(name), 0, 2000)}"}  # attraction
+              - {when: {tourism: zoo}, value: "${95 + if(has(name), 0, 2000)}"}  # zoo
+              - {when: {tourism: [camp_site, caravan_site]}, value: "${110 + if(has(name), 0, 2000)}"}  # campsite
+              - {when: {tourism: *poi_tourism}, value: "${1000 + if(has(name), 0, 2000)}"}
+              # waterway
+              - {when: {waterway: dock}, value: "${75 + if(has(name), 0, 2000)}"}  # harbor
+              - {when: {waterway: *poi_waterway}, value: "${1000 + if(has(name), 0, 2000)}"}
+        # Unnamed ATMs are named after operator or network; unnamed charging stations / parcel lockers are
+        # named brand or operator plus ref (when amenity is the mapping_key; only aerialway comes before).
+        # OMT name attributes (name_en, name:latin, ...) are derived from this name
+        names:
+          preset: openmaptiles
+          name:
+            match:
+              - when: {amenity: atm, not: {aerialway: station}}
+                value: ${coalesce(name, operator, network)}
+              - when: {amenity: [charging_station, parcel_locker], not: {aerialway: station}}
+                value: "${coalesce(name, if(has(coalesce(brand, operator)) and has(ref), concat(coalesce(brand, operator), ' ', ref), coalesce(brand, operator, ref)))}"
+            default: {tag: name}
+        attributes:
+          # subclass -> class (FieldMappings.Class); subclasses not in the table become the class as is.
+          # amenity=university becomes college, distinct from office=university. station becomes subway with
+          # station=subway and halt with funicular=yes before deciding the class
+          class:
+            match:
+              # aerialway
+              - {when: {aerialway: station}, value: "${if(station == 'subway' or funicular == 'yes', 'railway', 'aerialway')}"}
+              # amenity
+              - {when: {amenity: arts_centre}, value: art_gallery}
+              - {when: {amenity: nightclub}, value: bar}
+              - {when: {amenity: [biergarten, pub]}, value: beer}
+              - {when: {amenity: bus_station}, value: bus}
+              - {when: {amenity: grave_yard}, value: cemetery}
+              - {when: {amenity: university}, value: college}
+              - {when: {amenity: food_court}, value: fast_food}
+              - {when: {amenity: charging_station}, value: fuel}
+              - {when: {amenity: marketplace}, value: grocery}
+              - {when: {amenity: [clinic, nursing_home]}, value: hospital}
+              - {when: {amenity: taxi}, value: office}
+              - {when: {amenity: bbq}, value: park}
+              - {when: {amenity: [parcel_locker, post_box, post_office]}, value: post}
+              - {when: {amenity: kindergarten}, value: school}
+              - {when: {amenity: [community_centre, courthouse, public_building, townhall]}, value: town_hall}
+              - {when: {amenity: *poi_amenity}, value: {tag: amenity}}
+              # barrier
+              - {when: {barrier: *poi_barrier}, value: {tag: barrier}}
+              # building
+              - {when: {building: dormitory}, value: lodging}
+              - {when: {building: *poi_building}, value: {tag: building}}
+              # highway
+              - {when: {highway: bus_stop}, value: bus}
+              - {when: {highway: *poi_highway}, value: {tag: highway}}
+              # historic
+              - {when: {historic: ruins}, value: castle}
+              - {when: {historic: *poi_historic}, value: {tag: historic}}
+              # landuse
+              - {when: {landuse: *poi_landuse}, value: {tag: landuse}}
+              # leisure
+              - {when: {leisure: [golf_course, miniature_golf]}, value: golf}
+              - {when: {leisure: marina}, value: harbor}
+              - {when: {leisure: swimming_area}, value: swimming}
+              - {when: {leisure: *poi_leisure}, value: {tag: leisure}}
+              # office
+              - {when: {office: [accountant, advertising_agency, architect, association, bail_bond_agent, company,
+                                 construction_company, consulting, cooperative, courier, coworking, diplomatic,
+                                 educational_institution, employment_agency, energy_supplier, engineer, estate_agent,
+                                 financial, financial_advisor, forestry, foundation, geodesist, government,
+                                 graphic_design, guide, harbour_master, health_insurance, insurance, interior_design,
+                                 it, lawyer, logistics, marketing, moving_company, newspaper, ngo, notary, physician,
+                                 political_party, private_investigator, property_management, publisher, quango,
+                                 religion, research, security, surveyor, tax_advisor, taxi, telecommunication,
+                                 therapist, translator, travel_agent, tutoring, union, university, water_utility,
+                                 web_design, wedding_planner]}, value: office}
+              - {when: {office: charity}, value: shop}
+              - {when: {office: *poi_office}, value: {tag: office}}
+              # railway
+              - {when: {railway: [subway_entrance, train_station_entrance]}, value: entrance}
+              - {when: {railway: [halt, station, tram_stop]}, value: railway}
+              - {when: {railway: *poi_railway}, value: {tag: railway}}
+              # shop
+              - {when: {shop: [alcohol, beverages, wine]}, value: alcohol_shop}
+              - {when: {shop: art}, value: art_gallery}
+              - {when: {shop: [car_repair, car_parts]}, value: car}
+              - {when: {shop: [bag, clothes]}, value: clothing_store}
+              - {when: {shop: [deli, delicatessen, department_store, greengrocer, supermarket]}, value: grocery}
+              - {when: {shop: dry_cleaning}, value: laundry}
+              - {when: {shop: books}, value: library}
+              - {when: {shop: musical_instrument}, value: music}
+              - {when: {shop: [accessories, antiques, beauty, bed, boutique, camera, carpet, charity, chemist,
+                               chocolate, coffee, computer, confectionery, convenience, copyshop, cosmetics,
+                               doityourself, electronics, erotic, fabric, florist, frozen_food, furniture,
+                               garden_centre, general, gift, hardware, hearing_aids, hifi, interior_decoration,
+                               jewelry, kiosk, lamps, locksmith, mall, massage, mobile_phone, motorcycle, newsagent,
+                               optician, outdoor, paint, perfume, perfumery, pet, photo, second_hand, shoes, sports,
+                               stationery, tailor, tattoo, ticket, tobacco, toys, travel_agency, video, video_games,
+                               watches, weapons, wholesale]}, value: shop}
+              - {when: {shop: *poi_shop}, value: {tag: shop}}
+              # sport
+              - {when: {sport: [american_football, soccer]}, value: stadium}
+              - {when: {sport: *poi_sport}, value: {tag: sport}}
+              # zoo
+              - {when: {zoo: [petting_zoo, aviary, wildlife_park, birds, safari_park, butterfly, falconry, reptile,
+                              terrarium]}, value: zoo}
+              - {when: {zoo: *poi_zoo}, value: {tag: zoo}}
+              # tourism
+              - {when: {tourism: [artwork, gallery]}, value: art_gallery}
+              - {when: {tourism: viewpoint}, value: attraction}
+              - {when: {tourism: [camp_site, caravan_site]}, value: campsite}
+              - {when: {tourism: [alpine_hut, bed_and_breakfast, chalet, guest_house, hostel, hotel, motel]}, value: lodging}
+              - {when: {tourism: *poi_tourism}, value: {tag: tourism}}
+              # waterway
+              - {when: {waterway: dock}, value: harbor}
+              - {when: {waterway: *poi_waterway}, value: {tag: waterway}}
+          subclass:
+            match:
+              - {when: {aerialway: station}, value: &poi_station "${if(station == 'subway', 'subway', if(funicular == 'yes', 'halt', 'station'))}"}
+              - {when: {amenity: place_of_worship}, value: {tag: religion}}
+              - {when: {amenity: *poi_amenity}, value: {tag: amenity}}
+              - {when: {barrier: *poi_barrier}, value: {tag: barrier}}
+              - {when: {building: *poi_building}, value: {tag: building}}
+              - {when: {highway: *poi_highway}, value: {tag: highway}}
+              - {when: {historic: *poi_historic}, value: {tag: historic}}
+              - {when: {landuse: *poi_landuse}, value: {tag: landuse}}
+              - {when: {leisure: pitch}, value: {tag: sport}}
+              - {when: {leisure: *poi_leisure}, value: {tag: leisure}}
+              - {when: {office: *poi_office}, value: {tag: office}}
+              - {when: {railway: station}, value: *poi_station}
+              - {when: {railway: *poi_railway}, value: {tag: railway}}
+              - {when: {shop: *poi_shop}, value: {tag: shop}}
+              - {when: {sport: *poi_sport}, value: {tag: sport}}
+              - {when: {zoo: *poi_zoo}, value: {tag: zoo}}
+              - {when: {tourism: information}, value: {tag: information}}
+              - {when: {tourism: *poi_tourism}, value: {tag: tourism}}
+              - {when: {waterway: *poi_waterway}, value: {tag: waterway}}
+          # layer / level: the leading integer (Planetiler's parseLongOrNull; like Java's NumberFormat, ','
+          # is skipped as a grouping separator, so "0,2" becomes 2)
+          layer: ${if(leading_int(replace(layer, ',', '')) != 0, leading_int(replace(layer, ',', '')))}
+          level: ${leading_int(replace(level, ',', ''))}
+          indoor: ${if(bool(indoor), 1)}
+          # In each group of stops sharing uic_ref, name, network and operator, one representative gets
+          # agg_stop=1 (collect's agg_stop, decided after reading)
+          agg_stop: "${if(agg('agg_stop', concat(uic_ref, name, network, operator)) == $id, 1)}"
+  # aeroway=aerodrome points and polygons (polygons at the centroid). International airports with an
+  # IATA code from z8, others from z10
+  - id: aerodrome_label
+    description: Aerodrome labels
+    features:
+      - source: osm
+        # Polygons are placed at the centroid
+        geometry: centroid
+        include_when:
+          all_of:
+            - {aeroway: aerodrome}
+            # Points (nodes) and polygons only; no open ways (lines)
+            - ${$kind == 'node' or has($area)}
+        # International airports with an IATA code (class=international) from z8, others from z10.
+        # A constant match lets the layer's minzoom (vector_layers) be 8
+        min_zoom:
+          match:
+            - when: {all_of: [{iata: true}, [{aerodrome: international}, {aerodrome_type: international}]]}
+              value: 8
+          default: 10
+        buffer: 64
+        names: openmaptiles
+        attributes:
+          # FieldMappings.Class (first matching rule wins). Java looks up the imposm3 column name
+          # aerodrome_type as a tag key, so OSM's aerodrome:type is never read (same in the plugin)
+          class:
+            match:
+              - when: [{aerodrome: international}, {aerodrome_type: international}]
+                value: international
+              - when: [{aerodrome: public}, {aerodrome_type: civil}, "${contains(aerodrome_type, 'public')}"]
+                value: public
+              - when: [{aerodrome: regional}, {aerodrome_type: regional}]
+                value: regional
+              - when: [{aerodrome: military}, {military: airfield}, "${contains(aerodrome_type, 'military')}"]
+                value: military
+              - when: [{aerodrome: private}, {aerodrome_type: private}]
+                value: private
+            default: other
+          iata: {tag: iata}
+          icao: {tag: icao}
+          # Elevation (meters and feet, integers)
+          ele: ${round(meters(ele))}
+          ele_ft: ${round(meters(ele) * 3.2808399)}
+
+# Tables collected while reading (looked up with agg / side by defer rules and layer filters after
+# reading). Placed last because it uses anchors from the layers above (*poi_amenity etc.)
+collect:
+  # Motorway junction node coordinates -> highest class of road passing through (HighwayClass order)
+  junction_rank:
+    source: osm
+    when: {highway: [motorway, trunk, primary, secondary, tertiary, unclassified], $kind: way}
+    each: vertices
+    keys_from: {source: osm, when: {highway: motorway_junction, $kind: node}, key: "${$coord}"}
+    value:
+      match:
+        - {when: {highway: motorway}, value: 6}
+        - {when: {highway: trunk}, value: 5}
+        - {when: {highway: primary}, value: 4}
+        - {when: {highway: secondary}, value: 3}
+        - {when: {highway: tertiary}, value: 2}
+      default: 1
+    reduce: max
+  # River relation -> total length of member ways (meters at the equator, no latitude correction)
+  river_length:
+    source: osm
+    when: {$kind: way}
+    each: relations
+    relation: waterway_river
+    value: ${$world_length}
+    reduce: sum
+  # Group of stops (points) sharing uic_ref, name, network and operator -> ID of the representative
+  # node (poi's agg_stop). by follows subclass order (tram_stop, bus_station, bus_stop); other
+  # subclasses are null and excluded. subclass is the value of the first matching tag in key order, as
+  # in poi's match (like Java, compared before stations become subway, so subway never joins a group)
+  agg_stop:
+    source: osm
+    when: {uic_ref: true, $kind: node}
+    key: ${concat(uic_ref, name, network, operator)}
+    value: ${$id}
+    by:
+      match:
+        - {when: {aerialway: *poi_aerialway}, value: null}
+        - {when: {amenity: bus_station}, value: 2}
+        - when: [{amenity: *poi_amenity}, {barrier: *poi_barrier}, {building: *poi_building}]
+          value: null
+        - {when: {highway: *poi_highway}, value: 3}
+        - when: [{historic: *poi_historic}, {landuse: *poi_landuse}, {leisure: *poi_leisure}, {office: *poi_office}]
+          value: null
+        - {when: {railway: tram_stop}, value: 1}
+    reduce: representative
+  # Natural Earth lake ne_id -> ID of the OSM lake with the largest overlap (smaller ID on ties).
+  # If the table has a lake with the OSM lake's name (the largest per table), only that one is compared,
+  # else all overlapping lakes. Small lakes (4^-20 in world coordinates, a few px at z6) are skipped
+  lake_osm_id:
+    source: osm
+    when:
+      all_of:
+        - *osm_water_polygon
+        - {not: *osm_water_polygon_exclude}
+        - ${$world_area >= 9.094947017729282e-13 * 40075016.68557849 * 40075016.68557849}
+    each: overlaps
+    join: [water_ne_10m_lakes, water_ne_50m_lakes, water_ne_110m_lakes]
+    match: {column: name, value: {tag: name}}
+    value: ${if($overlap_area > 0, $id)}
+    by: ${$overlap_area}
+    reduce: max_by
+  # Country relation -> polygon joined from member ways and ISO3166-1:alpha3 (looked up with side for
+  # boundary's adm0_l / adm0_r)
+  countries:
+    source: osm
+    when: {$kind: way}
+    each: relations
+    relation: boundary_country
+    value: ${rel_first('boundary_country', 'iso')}
+    reduce: rings

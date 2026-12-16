@@ -1,0 +1,25 @@
+# cargo-about settings for THIRD-PARTY-LICENSES.txt (scripts/third-party-licenses.sh)
+#
+# Licenses that dependencies may use, in order of preference for crates that offer a choice
+accepted = [
+  "Apache-2.0",
+  "MIT",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "BSL-1.0",
+  "CC0-1.0",
+  "MIT-0",
+  "0BSD",
+  "Unlicense",
+]
+# The binary is built for Linux (the container image); other platforms' dependencies are left out
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# Only what is compiled into the binary
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The workspace's own crates (publish = false) are covered by LICENSE and NOTICE
+private = { ignore = true }

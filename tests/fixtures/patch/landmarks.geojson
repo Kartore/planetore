@@ -1,0 +1,7 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {"type": "Feature", "properties": {"name": "Landmark inside"}, "geometry": {"type": "Point", "coordinates": [141.3505, 43.0655]}},
+    {"type": "Feature", "properties": {"name": "Landmark outside"}, "geometry": {"type": "Point", "coordinates": [141.3470, 43.0630]}}
+  ]
+}

@@ -1,0 +1,57 @@
+# External source test schema (crates/cli/tests/golden.rs)
+#
+# - Adds lines from external data (GeoJSON) to OSM roads
+# - Layers built only from external data (polygons, points)
+# - Joins a CSV table by key (from OSM tags or external attributes)
+# - type is omitted and inferred from the extension (--source areas=areas.fgb swaps in FlatGeobuf)
+name: planetore external test
+attribution: "© OpenStreetMap contributors"
+maxzoom: 14
+sources:
+  osm: {path: ../sapporo.osm.pbf}
+  areas: {path: areas.geojson}
+  stats: {path: stats.csv}
+  points: {path: points.csv, delimiter: ";", lon: lon, lat: lat}
+joins:
+  stats: {source: stats, key: code}
+layers:
+  - id: roads
+    features:
+      - source: osm
+        geometry: line
+        include_when: {highway: [primary, tertiary, footway]}
+        min_zoom: 12
+        attributes:
+          class: {tag: highway}
+          label: {join: stats, on: highway, field: label}
+      - source: areas
+        geometry: line
+        include_when: {kind: path}
+        min_zoom: 12
+        attributes:
+          class: path
+          name: {tag: name}
+          label: {join: stats, on: {tag: code}, field: label}
+  - id: areas
+    features:
+      - source: areas
+        geometry: polygon
+        min_zoom: {match: [{when: {kind: district}, value: 10}], default: 13}
+        sort_key: {tag: rank, type: integer}
+        attributes:
+          class: {tag: kind}
+          name: {tag: name}
+          rank: {tag: rank, type: integer}
+          ratio: {tag: ratio, type: number}
+          open: {tag: open, type: boolean}
+          population: {join: stats, on: code, field: population, type: integer}
+          label: {join: stats, on: code, field: label}
+  - id: pois
+    features:
+      - source: [areas, points]
+        geometry: point
+        min_zoom: 14
+        attributes:
+          class: {coalesce: [{tag: class}, {tag: kind}]}
+          name: {tag: name}
+          label: {join: stats, on: code, field: label}

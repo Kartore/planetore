@@ -1,0 +1,26 @@
+[package]
+name = "planetore-core"
+description = "planetore pipeline, external sort, MVT and PMTiles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+# Includes code ported from planetiler-openmaptiles (BSD-3-Clause); see NOTICE
+license = "Apache-2.0 AND BSD-3-Clause"
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+foldhash.workspace = true
+i_overlay.workspace = true
+log.workspace = true
+lz4_flex.workspace = true
+memmap2.workspace = true
+mlt-core.workspace = true
+planetore-text.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

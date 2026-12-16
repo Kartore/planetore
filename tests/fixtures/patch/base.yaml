@@ -1,0 +1,55 @@
+# Patch test schema, without patches (crates/cli/tests/golden.rs: patch_*)
+#
+# - osm and ne are the sources patched.yaml patches; landmarks is not a target
+# - ne.geojson and landmarks.geojson are fictional data (not map data)
+name: planetore patch test
+attribution: "© OpenStreetMap contributors"
+maxzoom: 14
+sources:
+  osm: {path: ../sapporo.osm.pbf}
+  ne: {path: ne.geojson}
+  landmarks: {path: landmarks.geojson}
+layers:
+  - id: region
+    features:
+      - source: ne
+        geometry: polygon
+        include_when: {kind: region}
+        attributes:
+          name: {tag: name}
+  - id: boundary
+    features:
+      - source: ne
+        geometry: line
+        include_when: {kind: border}
+        attributes:
+          name: {tag: name}
+  - id: buildings
+    features:
+      - source: osm
+        geometry: polygon
+        include_when: {building: true}
+        min_zoom: 13
+        min_pixel_size: 0
+  - id: roads
+    features:
+      - source: osm
+        geometry: line
+        include_when: {highway: [primary, secondary, tertiary, residential, footway, service]}
+        min_zoom: 11
+        min_pixel_size: 0
+        attributes:
+          class: {tag: highway}
+  - id: pois
+    features:
+      - source: osm
+        geometry: point
+        include_when: {amenity: true}
+        min_zoom: 12
+        attributes:
+          class: {tag: amenity}
+      - source: landmarks
+        geometry: point
+        min_zoom: 12
+        attributes:
+          name: {tag: name}

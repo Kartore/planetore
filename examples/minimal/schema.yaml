@@ -1,0 +1,103 @@
+# yaml-language-server: $schema=../../planetore.schema.json
+# planetore minimal: OSM roads only, in a single layer (milestone 1)
+#
+#   cargo run --release -p planetore-cli -- build examples/minimal/schema.yaml \
+#     -o examples/minimal/data/minimal.pmtiles
+#
+# Input is examples/minimal/data/hokkaido-latest.osm.pbf (see the README to download it).
+# Use --source osm=PATH to read a different PBF.
+
+name: planetore minimal
+description: Minimal schema with only OSM roads (highway=*)
+attribution: '<a href="https://www.openstreetmap.org/copyright" target="_blank">&copy; OpenStreetMap contributors</a>'
+minzoom: 0
+maxzoom: 14
+
+sources:
+  osm:
+    type: osm
+    path: data/hokkaido-latest.osm.pbf
+    # Fetched by `build --download` if missing
+    url: https://download.geofabrik.de/asia/japan/hokkaido-latest.osm.pbf
+
+layers:
+  - id: roads
+    description: Roads. class is the highway tag value as is
+    # Up to z13, join roads with identical attributes within each tile, then drop short ones
+    merge_lines:
+      min_length: 0.5
+      tolerance: 0.25
+    features:
+      - source: osm
+        geometry: line
+        include_when:
+          highway:
+            - motorway
+            - motorway_link
+            - trunk
+            - trunk_link
+            - primary
+            - primary_link
+            - secondary
+            - secondary_link
+            - tertiary
+            - tertiary_link
+            - unclassified
+            - residential
+            - living_street
+            - service
+            - pedestrian
+            - track
+            - footway
+            - path
+            - cycleway
+            - steps
+        exclude_when:
+          area: "yes"
+        # Roads come as short ways: don't drop them one by one (merge_lines drops after joining)
+        min_pixel_size: 0
+        min_zoom:
+          match:
+            - when: {highway: [motorway, trunk]}
+              value: 5
+            - when: {highway: primary}
+              value: 7
+            - when: {highway: [secondary, motorway_link, trunk_link]}
+              value: 9
+            - when: {highway: [tertiary, primary_link]}
+              value: 10
+            - when: {highway: [secondary_link, tertiary_link, unclassified, residential, living_street]}
+              value: 12
+            - when: {highway: [service, pedestrian, track]}
+              value: 13
+          default: 14
+        # Within a tile, more important roads are drawn later (on top)
+        sort_key:
+          match:
+            - when: {highway: [motorway, motorway_link]}
+              value: 10
+            - when: {highway: [trunk, trunk_link]}
+              value: 9
+            - when: {highway: [primary, primary_link]}
+              value: 8
+            - when: {highway: [secondary, secondary_link]}
+              value: 7
+            - when: {highway: [tertiary, tertiary_link]}
+              value: 6
+            - when: {highway: [unclassified, residential, living_street]}
+              value: 5
+          default: 0
+        attributes:
+          class: {tag: highway}
+          name:
+            coalesce: [{tag: "name:ja"}, {tag: name}]
+            min_zoom: 12
+          ref: {tag: ref}
+          oneway: {tag: oneway, type: boolean, min_zoom: 14}
+          layer: {tag: layer, type: integer}
+          brunnel:
+            match:
+              - when: {bridge: true, not: {bridge: "no"}}
+                value: bridge
+              - when: {tunnel: true, not: {tunnel: "no"}}
+                value: tunnel

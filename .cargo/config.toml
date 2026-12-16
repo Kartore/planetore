@@ -1,0 +1,3 @@
+# Quarantine period: do not resolve crate versions published less than 7 days ago
+[registry]
+global-min-publish-age = "7 days"

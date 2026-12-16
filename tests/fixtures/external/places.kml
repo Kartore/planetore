@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+  <name>札幌駅のまわり（架空）</name>
+  <Folder>
+    <name>駅</name>
+    <Placemark id="st1">
+      <name>札幌駅</name>
+      <description>JR と地下鉄</description>
+      <ExtendedData><Data name="lines"><value>4</value></Data></ExtendedData>
+      <Point><coordinates>141.3508,43.0686,0</coordinates></Point>
+    </Placemark>
+    <Placemark id="st2">
+      <name>さっぽろ駅（地下鉄）</name>
+      <Point><coordinates>141.3523,43.0676,0</coordinates></Point>
+    </Placemark>
+  </Folder>
+  <Folder>
+    <name>散歩道</name>
+    <Placemark>
+      <name>北口の道</name>
+      <LineString><coordinates>141.3480,43.0695 141.3500,43.0697 141.3530,43.0694</coordinates></LineString>
+    </Placemark>
+    <Placemark>
+      <name>広場</name>
+      <MultiGeometry>
+        <Polygon><outerBoundaryIs><LinearRing><coordinates>141.3490,43.0660 141.3510,43.0660 141.3510,43.0672 141.3490,43.0672 141.3490,43.0660</coordinates></LinearRing></outerBoundaryIs></Polygon>
+        <Point><coordinates>141.3500,43.0666</coordinates></Point>
+      </MultiGeometry>
+    </Placemark>
+  </Folder>
+</Document>
+</kml>

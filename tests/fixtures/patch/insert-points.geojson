@@ -1,0 +1,6 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {"type": "Feature", "properties": {"name": "Label D"}, "geometry": {"type": "Point", "coordinates": [141.3530, 43.0670]}}
+  ]
+}

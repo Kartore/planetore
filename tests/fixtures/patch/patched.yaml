@@ -1,0 +1,46 @@
+# Patch test schema: base.yaml with one patch (crates/cli/tests/golden.rs: patch_*)
+#
+# - mask.geojson: a fictional mask polygon with a hole, around the middle of the test area
+# - insert.geojson: fictional features added inside the mask (a border line and a label point)
+# - `--arg mode=drop` switches the mode
+extends: base.yaml
+args:
+  mode: clip
+patches:
+  - name: alt-view
+    mask: mask.geojson
+    targets: [osm, ne]
+    mode: ${args.mode}
+    insert: [insert-lines.geojson, insert-point*.geojson]
+layers:
+  - id: boundary
+    features:
+      - source: ne
+        geometry: line
+        include_when: {kind: border}
+        attributes:
+          name: {tag: name}
+      - source: alt-view
+        geometry: line
+        attributes:
+          name: {tag: name}
+          inserted: true
+  - id: pois
+    features:
+      - source: osm
+        geometry: point
+        include_when: {amenity: true}
+        min_zoom: 12
+        attributes:
+          class: {tag: amenity}
+      - source: landmarks
+        geometry: point
+        min_zoom: 12
+        attributes:
+          name: {tag: name}
+      - source: alt-view
+        geometry: point
+        min_zoom: 12
+        attributes:
+          name: {tag: name}
+          inserted: true

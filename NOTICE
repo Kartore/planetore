@@ -1,0 +1,95 @@
+Planetore
+=========
+
+Copyright 2026 Planetore Authors.
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+This product includes software and other material from the third parties listed below. Each item
+names the files that contain it; those files also say so in their header or doc comments.
+
+
+1. Planetiler
+-------------
+
+Copyright 2021 Michael Barry and Planetiler Contributors.
+Licensed under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt).
+https://github.com/onthegomap/planetiler
+
+Translated to Rust and modified for Planetore:
+
+- crates/core/src/loopmerge.rs: LoopLineMerger
+- crates/core/src/merge.rs: merge_lines_drop_short (FeatureMerge.mergeLineStrings and
+  removeDetailOutsideTile)
+- examples/openmaptiles-plugin/src/util.rs: Parse, LanguageUtils
+
+Written for Planetore to behave like Planetiler (algorithms and file formats followed, no code
+copied):
+
+- crates/core/src/merge.rs: multi-feature merging and nearby polygon merging (FeatureMerge)
+- crates/core/src/names.rs: LanguageUtils
+- crates/core/src/wikidata.rs, crates/cli/src/wikidata.rs: Wikidata, Translations
+  (wikidata_names.json format)
+- crates/core/src/label.rs: label grid (setPointLabelGridSizeAndLimit)
+- crates/core/src/measure.rs: GeoUtils.isConvex, GeoUtils.pointAlongOffset
+- crates/core/src/mbtiles.rs: MBTiles compact table layout
+
+
+2. planetiler-openmaptiles
+--------------------------
+
+Copyright (c) 2024, MapTiler.com & OpenMapTiles contributors.
+Code licensed under the BSD 3-Clause License (LICENSES/BSD-3-Clause-planetiler-openmaptiles.md).
+https://github.com/openmaptiles/planetiler-openmaptiles
+
+Translated to Rust and modified for Planetore:
+
+- examples/openmaptiles-plugin/src/: the OpenMapTiles layers (layers/*.java) and utilities
+- crates/core/src/merge.rs: label line merging (transportation_name)
+- crates/core/src/measure.rs: NearArea (the grown country polygon used for UK and Ireland roads)
+
+Rewritten as schema YAML:
+
+- examples/openmaptiles-schema/openmaptiles.yaml: the OpenMapTiles layers (layers/*.java)
+
+Written for Planetore to behave like planetiler-openmaptiles:
+
+- crates/core/src/names.rs: OmtLanguageUtils
+
+
+3. OpenMapTiles schema
+----------------------
+
+Copyright (c) MapTiler.com & OpenMapTiles contributors.
+https://github.com/openmaptiles/openmaptiles
+
+The cartography and visual design features of the OpenMapTiles schema (which tags become which
+classes, at which zooms features appear, and so on) are licensed under the Creative Commons
+Attribution 4.0 license (https://creativecommons.org/licenses/by/4.0/). They are used in
+examples/openmaptiles-schema/ and examples/openmaptiles-plugin/.
+
+Products or services using maps derived from the OpenMapTiles schema need to visibly credit
+"OpenMapTiles.org" or reference "OpenMapTiles" with a link to https://openmaptiles.org/. The
+example schemas put this credit in the tileset's attribution:
+
+  © OpenMapTiles (https://openmaptiles.org/)
+  © OpenStreetMap contributors (https://www.openstreetmap.org/copyright)
+
+
+4. OpenStreetMap data
+---------------------
+
+tests/fixtures/sapporo.osm.pbf is an extract of OpenStreetMap data, and the snapshots in
+tests/snapshots/ are made from it. The screenshots in docs/images/ show maps made from
+OpenStreetMap data.
+
+© OpenStreetMap contributors. Available under the Open Database License 1.0
+(https://opendatacommons.org/licenses/odbl/1-0/).
+
+
+5. Dependencies
+---------------
+
+Rust crates used as dependencies (listed in Cargo.lock) are distributed under their own
+licenses. Binary distributions of Planetore must include their license texts as well:
+scripts/third-party-licenses.sh generates them (THIRD-PARTY-LICENSES.txt) for the crates
+compiled into the binary, and the container image has them in /opt/planetore.

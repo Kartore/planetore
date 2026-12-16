@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>planetore minimal: roads</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+  <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/pmtiles@4.5.0/dist/pmtiles.js"></script>
+  <style>
+    html, body, #map { margin: 0; height: 100%; }
+    #info {
+      position: absolute; top: 8px; left: 8px; z-index: 1; max-width: 360px;
+      background: rgba(255, 255, 255, .9); padding: 6px 10px; border-radius: 4px;
+      font: 12px/1.5 system-ui, sans-serif;
+    }
+    #info pre { margin: 4px 0 0; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+<div id="info">
+  <b>planetore minimal</b> — <span id="file"></span> / z<span id="zoom"></span>
+  <pre id="props">Click a road to show its attributes</pre>
+</div>
+<div id="map"></div>
+<script>
+  // PMTiles to show can be set with ?file= (default data/minimal.pmtiles)
+  const params = new URLSearchParams(location.search);
+  const file = new URL(params.get("file") || "data/minimal.pmtiles", location.href).href;
+  document.getElementById("file").textContent = file.split("/").pop();
+
+  const protocol = new pmtiles.Protocol();
+  maplibregl.addProtocol("pmtiles", protocol.tile);
+
+  const color = [
+    "match", ["get", "class"],
+    ["motorway", "motorway_link"], "#e8467c",
+    ["trunk", "trunk_link"], "#f08c2e",
+    ["primary", "primary_link"], "#f2b632",
+    ["secondary", "secondary_link"], "#d9d23f",
+    ["tertiary", "tertiary_link"], "#9ec94f",
+    ["footway", "path", "cycleway", "steps", "pedestrian", "track"], "#8a7f72",
+    "#9aa3ad",
+  ];
+  // Line width interpolated by zoom; scaled by s for the casing
+  const width = (s) => [
+    "interpolate", ["exponential", 1.6], ["zoom"],
+    5, ["*", s, ["match", ["get", "class"], ["motorway", "trunk"], 1, 0.3]],
+    10, ["*", s, ["match", ["get", "class"], ["motorway", "trunk", "primary"], 2.5, ["secondary", "tertiary"], 1.5, 0.6]],
+    16, ["*", s, ["match", ["get", "class"], ["motorway", "trunk", "primary"], 10, ["secondary", "tertiary"], 7,
+         ["footway", "path", "cycleway", "steps", "track"], 1.5, 4]],
+  ];
+
+  const map = new maplibregl.Map({
+    container: "map",
+    hash: true,
+    style: {
+      version: 8,
+      sources: {
+        planetore: { type: "vector", url: "pmtiles://" + file },
+      },
+      layers: [
+        { id: "background", type: "background", paint: { "background-color": "#f4f1ea" } },
+        {
+          id: "roads-casing", type: "line", source: "planetore", "source-layer": "roads",
+          filter: ["!=", ["get", "brunnel"], "tunnel"],
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: { "line-color": "#ffffff", "line-width": width(1.6), "line-opacity": ["step", ["zoom"], 0, 12, 1] },
+        },
+        {
+          id: "roads", type: "line", source: "planetore", "source-layer": "roads",
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": color,
+            "line-width": width(1),
+            "line-dasharray": ["case", ["==", ["get", "brunnel"], "tunnel"], ["literal", [2, 1]], ["literal", [1, 0]]],
+          },
+        },
+      ],
+    },
+  });
+  map.addControl(new maplibregl.NavigationControl());
+  map.addControl(new maplibregl.ScaleControl());
+
+  // Without a position in the URL, jump to the center from the PMTiles header
+  new pmtiles.PMTiles(file).getHeader().then((h) => {
+    if (!location.hash) map.jumpTo({ center: [h.centerLon, h.centerLat], zoom: h.centerZoom });
+  });
+
+  const zoom = document.getElementById("zoom");
+  const update = () => { zoom.textContent = map.getZoom().toFixed(1); };
+  map.on("move", update);
+  update();
+
+  map.on("click", "roads", (e) => {
+    const f = e.features[0];
+    document.getElementById("props").textContent = JSON.stringify({ id: f.id, ...f.properties }, null, 1);
+  });
+  map.on("mouseenter", "roads", () => { map.getCanvas().style.cursor = "pointer"; });
+  map.on("mouseleave", "roads", () => { map.getCanvas().style.cursor = ""; });
+</script>
+</body>
+</html>

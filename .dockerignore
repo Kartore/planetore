@@ -1,0 +1,8 @@
+target
+.git
+tmp
+examples/*/data
+**/*.pmtiles
+**/*.mbtiles
+**/*.osm.pbf
+THIRD-PARTY-LICENSES.txt

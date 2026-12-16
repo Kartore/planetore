@@ -1,0 +1,29 @@
+# Polygon test schema (area_sapporo in crates/cli/tests/golden.rs)
+#
+# - OSM polygons (closed ways and multipolygon relations) are merged per class up to z13
+# - sea.shp is a fictional sea (Shapefile) created by the test; a large rectangle, so tiles inside
+#   it are fully covered
+name: planetore area test
+attribution: "© OpenStreetMap contributors"
+maxzoom: 14
+sources:
+  osm: {path: ../sapporo.osm.pbf}
+  sea: {path: sea.shp}
+layers:
+  - id: water
+    features:
+      - source: sea
+        geometry: polygon
+        attributes:
+          class: {tag: class}
+  - id: area
+    merge_polygons: {min_area: 4, min_hole_area: 1}
+    features:
+      - source: osm
+        geometry: polygon
+        include_when: [{landuse: true}, {leisure: true}, {natural: true}, {amenity: true}]
+        min_zoom: 10
+        min_pixel_size: 0
+        attributes:
+          class:
+            coalesce: [{tag: landuse}, {tag: leisure}, {tag: natural}, {tag: amenity}]

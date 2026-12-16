@@ -1,0 +1,33 @@
+[package]
+name = "planetore-sources"
+description = "planetore inputs: OSM PBF and XML, GeoJSON, GeoPackage, FlatGeobuf, Shapefile, CSV, GeoParquet, GML, KML, GPX"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
+flate2.workspace = true
+flatgeobuf.workspace = true
+geozero.workspace = true
+log.workspace = true
+memmap2.workspace = true
+osmpbf.workspace = true
+parquet.workspace = true
+proj4rs.workspace = true
+crs-definitions.workspace = true
+proj4wkt.workspace = true
+planetore-core.workspace = true
+quick-xml.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+shapefile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+zip.workspace = true

@@ -1,0 +1,66 @@
+name: Docker
+
+# Checks that the Dockerfile still builds (the image is not pushed anywhere).
+# Rust code changes are covered by ci.yml, so this only runs when Docker-related files change.
+on:
+  push:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - rust-toolchain.toml
+      - Cargo.lock
+      - examples/*/schema.*
+      - examples/openmaptiles-schema/openmaptiles.yaml
+      - scripts/about.*
+      - scripts/third-party-licenses.sh
+      - .github/workflows/docker.yml
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - rust-toolchain.toml
+      - Cargo.lock
+      - examples/*/schema.*
+      - examples/openmaptiles-schema/openmaptiles.yaml
+      - scripts/about.*
+      - scripts/third-party-licenses.sh
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Blacksmith runner (GitHub's free minutes ran out); matches ubuntu-latest (24.04, 2 vCPU).
+    # actions/cache (also used by Swatinem/rust-cache) transparently uses Blacksmith's cache.
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      # This repository uses the SHA-256 object format, which needs v6.0.3 or later
+      - uses: actions/checkout@v7
+      # The Dockerfile's rust image version must match rust-toolchain.toml
+      - name: Check the Rust version matches
+        run: |
+          want=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          got=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
+          echo "rust-toolchain.toml: $want, Dockerfile: $got"
+          test "$want" = "$got"
+      - name: docker build
+        run: docker build -t planetore:ci .
+      # Build the minimal example from the Sapporo test PBF and inspect the output
+      - name: Smoke test
+        run: |
+          mkdir -p out
+          docker run --rm planetore:ci --version
+          # The license files are there and readable by a non-root user
+          docker run --rm --user 65534:65534 --entrypoint cat planetore:ci /opt/planetore/LICENSE /opt/planetore/NOTICE \
+            /opt/planetore/THIRD-PARTY-LICENSES.txt \
+            /opt/planetore/LICENSES/Apache-2.0.txt /opt/planetore/LICENSES/BSD-3-Clause-planetiler-openmaptiles.md >/dev/null
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/tests/fixtures:/fixtures:ro" -v "$PWD/out:/data" \
+            planetore:ci build /opt/planetore/examples/minimal/schema.yaml \
+            --source osm=/fixtures/sapporo.osm.pbf -o /data/out.pmtiles --tmp-dir /data --progress-interval 0
+          docker run --rm -v "$PWD/out:/data" planetore:ci inspect /data/out.pmtiles
