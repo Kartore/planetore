@@ -46,7 +46,7 @@ jobs:
       - name: Check the Rust version matches
         run: |
           want=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-          got=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
+          got=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile | sort -u)
           echo "rust-toolchain.toml: $want, Dockerfile: $got"
           test "$want" = "$got"
       - name: docker build
