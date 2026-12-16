@@ -1055,22 +1055,20 @@ fn point_in_ring_f(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
     inside
 }
 
-/// Unions grown rings (exteriors of hole-free polygons; open, positive area, integers in
-/// 1/OUTLINE_SCALE units) without i_overlay. For small groups, i_overlay spends more time setting
-/// up than on the union itself (most z13 building groups are small). Cuts each edge at
-/// intersections and links the parts outside all other rings. Returns `None` (leave it to
-/// i_overlay) for too many points, self-intersecting rings, or edges that still overlap or vertices
-/// on edges after the slight growth. The result is rounded to 1/OUTLINE_SCALE units like
+/// Unions grown rings (open, integers in 1/OUTLINE_SCALE units; exteriors with positive area,
+/// holes negative) without i_overlay, about 3-5 times faster on z13 buildings (i_overlay's setup
+/// dominates small groups, and its sweep slows on dense blocks of thousands of buildings). Cuts
+/// each edge at intersections and links the parts on the boundary of the area with positive
+/// winding. Returns `None` (leave it to i_overlay) for self-intersecting rings, rings touching
+/// themselves or another ring after the slight growth, or zero-width spikes. The result is rounded to 1/OUTLINE_SCALE units like
 /// i_overlay; exteriors have positive area, holes negative, and coordinates are divided by
 /// OUTLINE_SCALE.
 fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
-    const MAX_POINTS: usize = 256;
     let total: usize = rings.iter().map(Vec::len).sum();
     // Max coordinate such that orientation tests (products of differences) fit in i64 after scaling
     // by PERTURB.
     const MAX_COORD: i32 = 1 << 17;
-    if total > MAX_POINTS
-        || rings.iter().any(|r| r.len() < 3)
+    if rings.iter().any(|r| r.len() < 3)
         || rings
             .iter()
             .flatten()
@@ -1083,9 +1081,58 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     // in 1/PERTURB units, under 0.002 px). Growing rather than shifting means exactly touching
     // rings overlap and join.
     const PERTURB: i64 = 4096;
+    // Largest move of a corner relative to the growth (the mitre of a 162° turn, 1 + dot = 0.05).
+    const MAX_SHIFT: f64 = 6.324_555_320_336_759;
+    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
+    // Rings whose bboxes (widened by the growth, under 1 unit) overlap, ascending: a sweep over x,
+    // as dense blocks group thousands of rings.
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); rings.len()];
+    {
+        let wide: Vec<[i64; 4]> = rings
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| {
+                        let (x, y) = (q.x as i64, q.y as i64);
+                        [
+                            b[0].min(x - 1),
+                            b[1].min(y - 1),
+                            b[2].max(x + 1),
+                            b[3].max(y + 1),
+                        ]
+                    })
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..rings.len()).collect();
+        order.sort_unstable_by_key(|&r| wide[r][0]);
+        let mut active: Vec<usize> = Vec::new();
+        for &r in &order {
+            let b = wide[r];
+            active.retain(|&s| wide[s][2] >= b[0]);
+            for &s in &active {
+                if !apart(b, wide[s]) {
+                    near[r].push(s);
+                    near[s].push(r);
+                }
+            }
+            active.push(r);
+        }
+        for n in &mut near {
+            n.sort_unstable();
+        }
+    }
+    // Growth per ring. Neighbors growing by the same amount leave aligned walls (common in blocks
+    // of buildings) exactly collinear, so take another amount where an earlier neighbor has it.
+    let mut grow: Vec<i64> = Vec::with_capacity(rings.len());
+    for (k, nk) in near.iter().enumerate() {
+        let pick = |m: usize| 8 + ((k + m * 211) * 37 % 449 / 4) as i64;
+        let taken = |e: i64| nk.iter().take_while(|&&j| j < k).any(|&j| grow[j] == e);
+        let e = (0..64).map(pick).find(|&e| !taken(e)).unwrap_or(pick(0));
+        grow.push(e);
+    }
     let mut pts: Vec<Vec<[i64; 2]>> = Vec::with_capacity(rings.len());
     for (k, r) in rings.iter().enumerate() {
-        let eps = (8 + (k * 37) % 449 / 4) as f64;
+        let eps = grow[k] as f64;
         let n = r.len();
         let unit = |a: IntPoint, b: IntPoint| {
             let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
@@ -1098,10 +1145,13 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
             let (a, b) = (unit(r[(i + n - 1) % n], r[i]), unit(r[i], r[(i + 1) % n]));
             let dot = a[0] * b[0] + a[1] * b[1];
             // Leave reversing corners to i_overlay (including NaN from zero-length edges).
-            if (1.0 + dot).partial_cmp(&0.05) != Some(std::cmp::Ordering::Greater) {
+            if (1.0 + dot).partial_cmp(&1e-6) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
-            let k = eps / (1.0 + dot);
+            // The mitre of a sharp corner (narrow notches are common in grown building outlines)
+            // reaches far; limit the move to that of a 162° turn (under 0.2 units). The ring still
+            // contains the original.
+            let k = eps / (1.0 + dot) * (MAX_SHIFT / (2.0 / (1.0 + dot)).sqrt()).min(1.0);
             out.push([
                 r[i].x as i64 * PERTURB + ((a[0] + b[0]) * k).round() as i64,
                 r[i].y as i64 * PERTURB + ((a[1] + b[1]) * k).round() as i64,
@@ -1113,14 +1163,17 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
     let mut bbox = Vec::with_capacity(pts.len());
+    // +1 for exteriors (positive area), -1 for holes.
+    let mut sign = Vec::with_capacity(pts.len());
     for r in &pts {
         let n = r.len();
         let area2: i128 = (0..n)
             .map(|i| orient(r[0], r[i], r[(i + 1) % n]) as i128)
             .sum();
-        if area2 <= 0 {
+        if area2 == 0 {
             return None;
         }
+        sign.push(if area2 > 0 { 1 } else { -1 });
         let mut b = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
         for q in r {
             b = [
@@ -1132,7 +1185,6 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         }
         bbox.push(b);
     }
-    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
     // Vertices: the original points (point i of ring r is offs[r] + i) followed by intersections.
     // Edge offs[r] + i runs from point i to the next.
     let mut offs = Vec::with_capacity(pts.len());
@@ -1141,15 +1193,16 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         offs.push(verts.len());
         verts.extend(r.iter().map(|q| [q[0] as f64, q[1] as f64]));
     }
-    // Intersections: (edge, position along it, vertex, +1 if passing it enters another ring, -1 if
-    // it leaves).
+    // Intersections: (edge, position along it, vertex, change in the other ring's winding: +1
+    // passing to the left of its edge, -1 to the right).
     let mut splits: Vec<(usize, f64, usize, i32)> = Vec::new();
     for (r1, p1) in pts.iter().enumerate() {
         let n1 = p1.len();
-        for (r2, p2) in pts.iter().enumerate().skip(r1) {
-            if r1 != r2 && apart(bbox[r1], bbox[r2]) {
-                continue;
-            }
+        // The ring itself, then overlapping later rings (the order of a scan over all pairs, which
+        // numbers the intersections and so decides where output rings start).
+        let later = near[r1].iter().copied().filter(|&r2| r2 > r1);
+        for r2 in std::iter::once(r1).chain(later) {
+            let p2 = &pts[r2];
             let n2 = p2.len();
             for i in 0..n1 {
                 let (a, b) = (p1[i], p1[(i + 1) % n1]);
@@ -1184,7 +1237,24 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
                     }
                     let (o3, o4) = (orient(c, d, a), orient(c, d, b));
                     if o1 == 0 || o2 == 0 || o3 == 0 || o4 == 0 {
-                        return None;
+                        // A zero puts an endpoint on the other edge's line. Segments meet only
+                        // crossing properly (all nonzero) or with an endpoint on the other segment:
+                        // leave touching to i_overlay, and go on when the point lies beyond the
+                        // segment (such as walls on one line on either side of a notch).
+                        let on = |p: [i64; 2], q: [i64; 2], r: [i64; 2]| {
+                            p[0] >= q[0].min(r[0])
+                                && p[0] <= q[0].max(r[0])
+                                && p[1] >= q[1].min(r[1])
+                                && p[1] <= q[1].max(r[1])
+                        };
+                        if (o1 == 0 && on(c, a, b))
+                            || (o2 == 0 && on(d, a, b))
+                            || (o3 == 0 && on(a, c, d))
+                            || (o4 == 0 && on(b, c, d))
+                        {
+                            return None;
+                        }
+                        continue;
                     }
                     if (o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0) {
                         continue;
@@ -1208,14 +1278,14 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         }
     }
     splits.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
-    // How many other rings contain a point (integer test; vertices never lie on other rings'
-    // boundaries).
+    // Winding of the other rings at a point (integer test; vertices never lie on other rings'
+    // boundaries). Only rings whose bbox overlaps r's can contain its points.
     let depth = |r: usize, m: [i64; 2]| {
-        pts.iter()
-            .enumerate()
-            .filter(|&(s, q)| {
-                let b = bbox[s];
-                if s == r || m[0] < b[0] || m[0] > b[2] || m[1] < b[1] || m[1] > b[3] {
+        near[r]
+            .iter()
+            .filter(|&&s| {
+                let (b, q) = (bbox[s], &pts[s]);
+                if m[0] < b[0] || m[0] > b[2] || m[1] < b[1] || m[1] > b[3] {
                     return false;
                 }
                 let mut inside = false;
@@ -1232,11 +1302,14 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
                 }
                 inside
             })
-            .count() as i32
+            .map(|&s| sign[s])
+            .sum::<i32>()
     };
-    // Cut edges at intersections, keep only parts outside all other rings, and link start to end.
-    // The containment depth is computed at each ring's first point and updated at each
-    // intersection.
+    // Cut edges at intersections, keep the parts on the boundary, and link start to end. The other
+    // rings' winding is computed at each ring's first point and updated at each intersection. A part
+    // is on the boundary of the union (winding above 0) where the others' winding is 0 beside an
+    // exterior (inside on its left), or 1 beside a hole (inside on its right).
+    let keep: Vec<i32> = sign.iter().map(|&s| if s > 0 { 0 } else { 1 }).collect();
     let mut next = vec![usize::MAX; verts.len()];
     let mut kept = 0;
     let mut k = 0;
@@ -1254,7 +1327,7 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
                     }
                     _ => (offs[r] + (i + 1) % n, 0),
                 };
-                if d == 0 {
+                if d == keep[r] {
                     if next[u] != usize::MAX {
                         return None;
                     }
@@ -1367,10 +1440,30 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         slot[k] = shapes.len();
         shapes.push(vec![ring.clone()]);
     }
+    let outer_bbox: Vec<[f64; 4]> = outers
+        .iter()
+        .map(|(_, r)| {
+            r.iter()
+                .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| {
+                    [
+                        b[0].min(q[0]),
+                        b[1].min(q[1]),
+                        b[2].max(q[0]),
+                        b[3].max(q[1]),
+                    ]
+                })
+        })
+        .collect();
     for h in holes {
-        let k = *order
-            .iter()
-            .find(|&&k| point_in_ring_f(h[0], &outers[k].1))?;
+        let p = h[0];
+        let k = *order.iter().find(|&&k| {
+            let b = outer_bbox[k];
+            p[0] >= b[0]
+                && p[0] <= b[2]
+                && p[1] >= b[1]
+                && p[1] <= b[3]
+                && point_in_ring_f(p, &outers[k].1)
+        })?;
         shapes[slot[k]].push(h);
     }
     Some(shapes)
@@ -1441,10 +1534,9 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
                 .map(|c| c.into_iter().map(to_int).collect()),
         );
     }
-    // Union the grown polygons. Groups with few points (99% of Hokkaido z13 buildings) use
-    // union_rings. For the rest, i_overlay's Frag solver is faster for groups with many points
-    // (dense blocks; ~10% less CPU on Tokyo z13 buildings, same output), the default for smaller
-    // ones.
+    // Union the grown polygons with union_rings (all but 0.4% of Tokyo z13 building groups). For
+    // the rest, i_overlay's Frag solver is faster for groups with many points (dense blocks), the
+    // default for smaller ones.
     let points: usize = grown.iter().map(Vec::len).sum();
     let solver = if points >= FRAG_MIN_POINTS {
         Solver::FRAG
@@ -2588,13 +2680,15 @@ mod tests {
                 .sum::<f64>()
                 / 2.0
         };
-        // Per polygon (exterior area, hole areas), largest first.
+        // Per polygon (exterior area, hole areas), sorted.
         let summary = |shapes: &[Vec<Vec<[f64; 2]>>]| {
             let mut v: Vec<(i64, Vec<i64>)> = shapes
                 .iter()
                 .map(|s| {
                     let a = |r: &Vec<[f64; 2]>| (area(r) * 256.0).round() as i64;
-                    (a(&s[0]), s[1..].iter().map(a).collect())
+                    let mut holes: Vec<i64> = s[1..].iter().map(a).collect();
+                    holes.sort();
+                    (a(&s[0]), holes)
                 })
                 .collect();
             v.sort();
@@ -2659,9 +2753,64 @@ mod tests {
             ring(&[[0, 0], [100, 10], [90, 110], [-10, 100]]),
             ring(&[[50, -20], [160, 40], [100, 150], [0, 60]]),
         ]);
-        // Self-intersecting or reversed rings are left to i_overlay.
+        // A hole (negative ring) inside its exterior, partly covered by another ring, and a ring
+        // inside the hole.
+        let holed = check(vec![
+            rect(0, 0, 300, 300),
+            ring(&[[100, 100], [100, 200], [200, 200], [200, 100]]),
+            rect(150, 120, 100, 30),
+            rect(120, 160, 20, 20),
+        ]);
+        assert_eq!(holed.len(), 2);
+        assert_eq!(holed.iter().map(Vec::len).sum::<usize>(), 3);
+        // A narrow notch (reflex corners turning over 170°) next to another ring.
+        check(vec![
+            ring(&[
+                [0, 0],
+                [200, 0],
+                [200, 100],
+                [105, 100],
+                [101, 10],
+                [97, 100],
+                [0, 100],
+            ]),
+            rect(150, 50, 100, 100),
+        ]);
+        // Walls on one line on either side of a spike, and a ring on that line beyond the ring.
+        check(vec![
+            ring(&[
+                [0, 0],
+                [300, 0],
+                [300, 100],
+                [200, 100],
+                [150, 160],
+                [100, 100],
+                [0, 100],
+            ]),
+            rect(400, 50, 100, 100),
+        ]);
+        // A block of hundreds of rectangles with aligned walls, touching and overlapping.
+        let block: Vec<Vec<IntPoint>> = (0..20)
+            .flat_map(|i| (0..20).map(move |j| (i, j)))
+            .filter(|(i, j)| (i * 7 + j * 3) % 11 != 0)
+            .map(|(i, j)| rect(i * 100, j * 100, 100 + (i + j) % 3 * 10, 100))
+            .collect();
+        assert!(block.iter().map(Vec::len).sum::<usize>() > 1000);
+        check(block);
+        // Self-intersecting rings and zero-width spikes are left to i_overlay.
         assert!(union_rings(&[ring(&[[0, 0], [100, 100], [100, 0], [0, 100]])]).is_none());
-        assert!(union_rings(&[ring(&[[0, 0], [0, 100], [100, 100], [100, 0]])]).is_none());
+        assert!(
+            union_rings(&[ring(&[
+                [0, 0],
+                [100, 0],
+                [100, 100],
+                [50, 100],
+                [50, 200],
+                [50, 100],
+                [0, 100]
+            ])])
+            .is_none()
+        );
     }
 
     #[test]
