@@ -147,13 +147,13 @@ cmd_download() {
   [ -f "$PLANETILER_JAR" ] || die "run setup first"
   log "downloading $area and Planetiler's sources into $SOURCES"
   # Planetiler fetches the planet from AWS in parallel ranges, and the extracts from Geofabrik
-  planetiler -jar "$PLANETILER_JAR" openmaptiles --area="$area" --download-dir="$SOURCES" --only-download --color=false
+  planetiler -jar "$PLANETILER_JAR" openmaptiles --area="$area" --download-dir="$SOURCES" --tile-weights="$SOURCES/tile_weights.tsv.gz" --only-download --color=false
   [ -f "$(pbf_of "$area")" ] || die "expected $(pbf_of "$area") after the download"
 
   # planetore fetches its own sources (Natural Earth, water polygons, lake centerlines) into
   # $BENCH_DIR/planetore/data with --download; build Monaco for that, which also checks that it runs
   if [ "$area" != monaco ] && [ ! -f "$(pbf_of monaco)" ]; then
-    planetiler -jar "$PLANETILER_JAR" openmaptiles --area=monaco --download-dir="$SOURCES" --only-download --color=false
+    planetiler -jar "$PLANETILER_JAR" openmaptiles --area=monaco --download-dir="$SOURCES" --tile-weights="$SOURCES/tile_weights.tsv.gz" --only-download --color=false
   fi
   log "downloading planetore's sources into $BENCH_DIR/planetore/data"
   mkdir -p "$WORK/warmup"
@@ -200,7 +200,7 @@ run_one() {
     fi
     # shellcheck disable=SC2206
     cmd=(env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS "$JAVA" ${JAVA_OPTS:-} "-Xmx$xmx" -jar "$PLANETILER_JAR" openmaptiles
-      --osm-path="$pbf" --download-dir="$SOURCES" --offline
+      --osm-path="$pbf" --download-dir="$SOURCES" --tile-weights="$SOURCES/tile_weights.tsv.gz" --offline
       --output="$out" --force --threads="$THREADS" --tmpdir="$tmp" --color=false)
     if [ -n "$bounds" ]; then cmd+=(--bounds="$bounds"); else cmd+=(--bounds=planet); fi
     # Planetiler's help: "array for the planet"
