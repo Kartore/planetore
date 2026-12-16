@@ -2398,10 +2398,12 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
             })).collect::<Vec<_>>(),
             "encode_loop_seconds": {
                 "batches": stats.encode_loop.batches,
-                "encode": stats.encode_loop.encode.as_secs_f64(),
-                "read_next_batch": stats.encode_loop.read.as_secs_f64(),
-                "waiting_for_read": stats.encode_loop.waiting_for_read.as_secs_f64(),
+                "threads": stats.encode_loop.threads,
+                "wall": stats.encode_loop.wall.as_secs_f64(),
+                "read": stats.encode_loop.read.as_secs_f64(),
+                "encoders_idle": stats.encode_loop.encoders_idle.as_secs_f64(),
                 "write": stats.encode_loop.write.as_secs_f64(),
+                "waiting_for_encode": stats.encode_loop.waiting_for_encode.as_secs_f64(),
             },
             "encode_cpu_seconds": {
                 "decode": a.decode.as_secs_f64(),

@@ -488,20 +488,25 @@ pub struct AssembleTimes {
     pub gzip: Duration,
 }
 
-/// Wall time of the tile encoding loop. Each batch of tiles is encoded in parallel while the next
-/// batch is read from the sort output on one thread; the encoded tiles are then written on the
-/// loop's thread. `encode + waiting_for_read + write` is the loop's wall time.
+/// Wall time of the tile encoding loop. The loop's thread reads batches of tiles from the sort
+/// output and hands each to the thread pool, keeping up to [`IN_FLIGHT_BATCHES`] encoding at once so
+/// that threads done with one batch go on with the next while its slowest tiles finish; it writes
+/// the encoded batches in order.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EncodeLoopTimes {
     pub batches: u64,
-    /// Encoding batches (all threads; ends when the batch's slowest tile is done).
-    pub encode: Duration,
-    /// Reading the next batch (one thread, overlapping with encoding).
+    /// Threads encoding tiles.
+    pub threads: usize,
+    /// The whole loop.
+    pub wall: Duration,
+    /// Reading batches (the loop's thread).
     pub read: Duration,
-    /// Time the reading of the next batch took beyond the encoding (encoders idle).
-    pub waiting_for_read: Duration,
-    /// Writing encoded tiles to the output (one thread; encoders idle).
+    /// Writing encoded tiles to the output (the loop's thread).
     pub write: Duration,
+    /// The loop's thread waiting for the oldest batch to be encoded.
+    pub waiting_for_encode: Duration,
+    /// Reading while no batch was encoding (all encoding threads idle).
+    pub encoders_idle: Duration,
 }
 
 /// Counters accumulating [`AssembleTimes`] (nanoseconds).
@@ -659,18 +664,18 @@ impl std::fmt::Display for BuildStats {
             let e = &self.encode_loop;
             if e.batches > 0 {
                 let cpu = a.decode + layers + a.tile + a.mvt + a.mlt + a.gzip;
-                let threads = rayon::current_num_threads();
-                let busy = cpu.as_secs_f64() / (e.encode.as_secs_f64() * threads as f64).max(1e-9);
+                let busy = cpu.as_secs_f64() / (e.wall.as_secs_f64() * e.threads as f64).max(1e-9);
                 writeln!(
                     f,
-                    "encode loop     : {} batches; encoding {:.1}s ({:.0}% of {} threads busy), waiting for the next batch {:.1}s (reading took {:.1}s), writing {:.1}s",
+                    "encode loop     : {} batches in {:.1}s ({:.0}% of {} threads busy); reading {:.1}s (all idle {:.1}s), writing {:.1}s, waiting for tiles {:.1}s",
                     e.batches,
-                    e.encode.as_secs_f64(),
+                    e.wall.as_secs_f64(),
                     busy * 100.0,
-                    threads,
-                    e.waiting_for_read.as_secs_f64(),
+                    e.threads,
                     e.read.as_secs_f64(),
-                    e.write.as_secs_f64()
+                    e.encoders_idle.as_secs_f64(),
+                    e.write.as_secs_f64(),
+                    e.waiting_for_encode.as_secs_f64()
                 )?;
             }
         }
@@ -807,11 +812,33 @@ fn fill_cache_key(z: u8, batch: &TileBatch, range: (usize, usize)) -> Vec<u8> {
 }
 
 const BATCH_BYTES: usize = 32 << 20;
+/// Batches encoding at once. Heavy tiles (building-dense z13) make a batch's last tiles finish long
+/// after the others; with more batches in flight, idle threads take tiles of the next ones.
+const IN_FLIGHT_BATCHES: u64 = 4;
 const BATCH_TILES: usize = 4096;
 /// A dense tile (e.g. a low-zoom tile holding all features) alone exceeds [`BATCH_BYTES`], making
 /// one-tile batches that only one thread can assemble. While a batch has fewer tiles than
 /// threads, keep extending it up to this size.
 const BATCH_BYTES_MAX: usize = 2 * BATCH_BYTES;
+
+/// Receives from `rx`. On a pool thread (a library caller inside the pool), runs pending pool work
+/// meanwhile: blocking there could leave no thread to produce what is awaited.
+fn recv_helping<T>(rx: &std::sync::mpsc::Receiver<T>) -> T {
+    if rayon::current_thread_index().is_none() {
+        // The loop holds a sender, so this cannot disconnect.
+        return rx.recv().expect("a sender is held");
+    }
+    loop {
+        if let Ok(v) = rx.try_recv() {
+            return v;
+        }
+        if rayon::yield_now() != Some(rayon::Yield::Executed)
+            && let Ok(v) = rx.recv_timeout(Duration::from_millis(1))
+        {
+            return v;
+        }
+    }
+}
 
 /// Whether to end the batch here (called before the next tile's first record).
 fn batch_is_full(tiles: usize, bytes: usize, threads: usize) -> bool {
@@ -1414,53 +1441,89 @@ impl Pipeline {
         progress.start("encode", runs_records + fill_tiles, Unit::Count);
         let mut largest: Vec<Option<(TileCoord, u64)>> = Vec::new();
         let mut large_tiles = 0u64;
-        let mut encode_loop = EncodeLoopTimes::default();
-        let mut batch = reader.next()?;
-        while !batch.tiles.is_empty() {
-            let ((encoded, encode_time), (next, next_time)) = rayon::join(
-                || {
+        let mut encode_loop = EncodeLoopTimes {
+            threads: rayon::current_num_threads(),
+            ..Default::default()
+        };
+        let loop_start = Instant::now();
+        type BatchResult = std::thread::Result<Result<Vec<(TileCoord, Vec<u8>)>>>;
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, BatchResult, u64)>();
+        rayon::in_place_scope(|scope| -> Result<()> {
+            // Batches handed to the pool so far, and written so far.
+            let (mut spawned, mut written) = (0u64, 0u64);
+            let mut finished: BTreeMap<u64, (BatchResult, u64)> = BTreeMap::new();
+            let mut eof = false;
+            loop {
+                while !eof && spawned - written < IN_FLIGHT_BATCHES {
                     let t = Instant::now();
-                    (
-                        self.encode_batch(&batch, fill_cache.as_ref(), &times),
-                        t.elapsed(),
-                    )
-                },
-                || {
-                    let t = Instant::now();
-                    (reader.next(), t.elapsed())
-                },
-            );
-            encode_loop.batches += 1;
-            encode_loop.encode += encode_time;
-            encode_loop.read += next_time;
-            encode_loop.waiting_for_read += next_time.saturating_sub(encode_time);
-            let write_start = Instant::now();
-            for (tile, data) in encoded? {
-                let bytes = data.len() as u64;
-                let z = tile.z as usize;
-                if largest.len() <= z {
-                    largest.resize(z + 1, None);
+                    let batch = reader.next()?;
+                    let read = t.elapsed();
+                    encode_loop.read += read;
+                    if spawned == written {
+                        encode_loop.encoders_idle += read;
+                    }
+                    if batch.tiles.is_empty() {
+                        eof = true;
+                        break;
+                    }
+                    let (tx, seq) = (tx.clone(), spawned);
+                    let (fill_cache, times) = (fill_cache.as_ref(), &times);
+                    scope.spawn(move |_| {
+                        let records = batch.keys.len() as u64;
+                        // Always send, so that the loop never waits for a batch that panicked.
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.encode_batch(&batch, fill_cache, times)
+                        }));
+                        let _ = tx.send((seq, r, records));
+                    });
+                    spawned += 1;
+                    encode_loop.batches += 1;
                 }
-                if largest[z].is_none_or(|(_, b)| bytes > b) {
-                    largest[z] = Some((tile, bytes));
+                if written == spawned {
+                    return Ok(());
                 }
-                if bytes > LARGE_TILE_BYTES {
-                    large_tiles += 1;
-                    log::debug!(
-                        "tile {}/{}/{} is {:.1} KiB",
-                        tile.z,
-                        tile.x,
-                        tile.y,
-                        bytes as f64 / 1024.0
-                    );
+                let t = Instant::now();
+                let (encoded, records) = loop {
+                    if let Some(r) = finished.remove(&written) {
+                        break r;
+                    }
+                    let (seq, r, records) = recv_helping(&rx);
+                    finished.insert(seq, (r, records));
+                };
+                encode_loop.waiting_for_encode += t.elapsed();
+                written += 1;
+                let encoded = match encoded {
+                    Ok(r) => r?,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                };
+                let t = Instant::now();
+                for (tile, data) in encoded {
+                    let bytes = data.len() as u64;
+                    let z = tile.z as usize;
+                    if largest.len() <= z {
+                        largest.resize(z + 1, None);
+                    }
+                    if largest[z].is_none_or(|(_, b)| bytes > b) {
+                        largest[z] = Some((tile, bytes));
+                    }
+                    if bytes > LARGE_TILE_BYTES {
+                        large_tiles += 1;
+                        log::debug!(
+                            "tile {}/{}/{} is {:.1} KiB",
+                            tile.z,
+                            tile.x,
+                            tile.y,
+                            bytes as f64 / 1024.0
+                        );
+                    }
+                    writer.add_tile(tile, &data)?;
                 }
-                writer.add_tile(tile, &data)?;
+                encode_loop.write += t.elapsed();
+                progress.add(records);
+                tiles_written.store(writer.tile_count(), Ordering::Relaxed);
             }
-            encode_loop.write += write_start.elapsed();
-            progress.add(batch.keys.len() as u64);
-            tiles_written.store(writer.tile_count(), Ordering::Relaxed);
-            batch = next?;
-        }
+        })?;
+        encode_loop.wall = loop_start.elapsed();
         let tiles = writer.tile_count();
 
         let b = *bounds.lock().unwrap();
