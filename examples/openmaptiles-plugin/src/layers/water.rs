@@ -88,39 +88,42 @@ impl Water {
         if area(g) < OSM_ID_MATCH_AREA_LIMIT {
             return;
         }
-        let lakes = self.lakes.lock().unwrap();
-        if lakes.all.is_empty() {
-            return;
-        }
-        let osm_id = f.id;
-        let fill = |lake: &LakeInfo| {
+        // Overlap areas are computed after releasing the index lock: they can take long (a lake
+        // with many vertices), and every thread matching lakes would wait for it.
+        for lake in self.candidates(f, g) {
             let a = intersection_area(&lake.geometry, g);
             if a > 0.0 {
                 let mut o = lake.osm.lock().unwrap();
                 // The OSM lake with the largest overlap; the smaller ID on ties
-                if a > o.1 || (a == o.1 && o.0.is_some_and(|id| osm_id < id)) {
-                    *o = (Some(osm_id), a);
+                if a > o.1 || (a == o.1 && o.0.is_some_and(|id| f.id < id)) {
+                    *o = (Some(f.id), a);
                 }
             }
-        };
-        // By name
-        let mut matched = false;
+        }
+    }
+
+    /// Natural Earth lakes the OSM lake may match: the ones with its name, else the ones whose
+    /// bounding box overlaps its own
+    fn candidates(&self, f: &SourceFeature<'_>, g: &Geometry) -> Vec<Arc<LakeInfo>> {
+        let lakes = self.lakes.lock().unwrap();
+        if lakes.all.is_empty() {
+            return Vec::new();
+        }
         if let Some(name) = non_empty(f.tag("name")) {
-            for m in lakes.by_name.values() {
-                if let Some(l) = m.get(name) {
-                    matched = true;
-                    fill(l);
-                }
+            let named: Vec<_> = lakes
+                .by_name
+                .values()
+                .filter_map(|m| m.get(name).cloned())
+                .collect();
+            if !named.is_empty() {
+                return named;
             }
         }
-        if matched {
-            return;
-        }
-        // By overlap
         let Some(b) = g.bbox() else {
-            return;
+            return Vec::new();
         };
         let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
         for (cx, cy) in cells(&b) {
             for l in lakes.grid.get(&(cx, cy)).into_iter().flatten() {
                 if seen.insert(Arc::as_ptr(l))
@@ -129,10 +132,11 @@ impl Water {
                     && l.bbox[1] <= b[3]
                     && l.bbox[3] >= b[1]
                 {
-                    fill(l);
+                    found.push(l.clone());
                 }
             }
         }
+        found
     }
 }
 

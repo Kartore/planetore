@@ -456,6 +456,8 @@ pub struct BuildStats {
     pub peak_rss_bytes: Option<u64>,
     /// CPU time per tile assembly stage (summed over threads).
     pub assemble: AssembleTimes,
+    /// Wall time of the tile encoding loop, by what it was doing.
+    pub encode_loop: EncodeLoopTimes,
     /// Largest tile per zoom (compressed bytes), in zoom order.
     pub largest: Vec<(TileCoord, u64)>,
     /// Number of tiles larger than [`LARGE_TILE_BYTES`].
@@ -484,6 +486,22 @@ pub struct AssembleTimes {
     /// MVT to MLT transcoding (with `tile_type: mlt`).
     pub mlt: Duration,
     pub gzip: Duration,
+}
+
+/// Wall time of the tile encoding loop. Each batch of tiles is encoded in parallel while the next
+/// batch is read from the sort output on one thread; the encoded tiles are then written on the
+/// loop's thread. `encode + waiting_for_read + write` is the loop's wall time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EncodeLoopTimes {
+    pub batches: u64,
+    /// Encoding batches (all threads; ends when the batch's slowest tile is done).
+    pub encode: Duration,
+    /// Reading the next batch (one thread, overlapping with encoding).
+    pub read: Duration,
+    /// Time the reading of the next batch took beyond the encoding (encoders idle).
+    pub waiting_for_read: Duration,
+    /// Writing encoded tiles to the output (one thread; encoders idle).
+    pub write: Duration,
 }
 
 /// Counters accumulating [`AssembleTimes`] (nanoseconds).
@@ -637,6 +655,23 @@ impl std::fmt::Display for BuildStats {
                 .collect();
             if !top.is_empty() {
                 writeln!(f, "slowest layers  : {}", top.join(", "))?;
+            }
+            let e = &self.encode_loop;
+            if e.batches > 0 {
+                let cpu = a.decode + layers + a.tile + a.mvt + a.mlt + a.gzip;
+                let threads = rayon::current_num_threads();
+                let busy = cpu.as_secs_f64() / (e.encode.as_secs_f64() * threads as f64).max(1e-9);
+                writeln!(
+                    f,
+                    "encode loop     : {} batches; encoding {:.1}s ({:.0}% of {} threads busy), waiting for the next batch {:.1}s (reading took {:.1}s), writing {:.1}s",
+                    e.batches,
+                    e.encode.as_secs_f64(),
+                    busy * 100.0,
+                    threads,
+                    e.waiting_for_read.as_secs_f64(),
+                    e.read.as_secs_f64(),
+                    e.write.as_secs_f64()
+                )?;
             }
         }
         Ok(())
@@ -1379,12 +1414,27 @@ impl Pipeline {
         progress.start("encode", runs_records + fill_tiles, Unit::Count);
         let mut largest: Vec<Option<(TileCoord, u64)>> = Vec::new();
         let mut large_tiles = 0u64;
+        let mut encode_loop = EncodeLoopTimes::default();
         let mut batch = reader.next()?;
         while !batch.tiles.is_empty() {
-            let (encoded, next) = rayon::join(
-                || self.encode_batch(&batch, fill_cache.as_ref(), &times),
-                || reader.next(),
+            let ((encoded, encode_time), (next, next_time)) = rayon::join(
+                || {
+                    let t = Instant::now();
+                    (
+                        self.encode_batch(&batch, fill_cache.as_ref(), &times),
+                        t.elapsed(),
+                    )
+                },
+                || {
+                    let t = Instant::now();
+                    (reader.next(), t.elapsed())
+                },
             );
+            encode_loop.batches += 1;
+            encode_loop.encode += encode_time;
+            encode_loop.read += next_time;
+            encode_loop.waiting_for_read += next_time.saturating_sub(encode_time);
+            let write_start = Instant::now();
             for (tile, data) in encoded? {
                 let bytes = data.len() as u64;
                 let z = tile.z as usize;
@@ -1406,6 +1456,7 @@ impl Pipeline {
                 }
                 writer.add_tile(tile, &data)?;
             }
+            encode_loop.write += write_start.elapsed();
             progress.add(batch.keys.len() as u64);
             tiles_written.store(writer.tile_count(), Ordering::Relaxed);
             batch = next?;
@@ -1551,6 +1602,7 @@ impl Pipeline {
             setup_time: Duration::ZERO,
             peak_rss_bytes: peak_rss_bytes(),
             assemble: times.times(&self.layers),
+            encode_loop,
         })
     }
 
