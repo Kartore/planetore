@@ -582,7 +582,10 @@ impl SortedRuns {
         let mut streams = Vec::with_capacity(self.chunk_files.len());
         for c in &self.chunk_files {
             // The range starts in the last block starting before `lo` (or the first block).
-            let first = c.blocks.partition_point(|b| b.first_tile < lo).saturating_sub(1);
+            let first = c
+                .blocks
+                .partition_point(|b| b.first_tile < lo)
+                .saturating_sub(1);
             let mut s = Stream {
                 file: &c.file,
                 blocks: &c.blocks,

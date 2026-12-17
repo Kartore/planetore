@@ -886,7 +886,10 @@ enum LoopMsg {
         records: u64,
     },
     /// All of a range is read, in this many batches.
-    Read { range: u64, batches: u64 },
+    Read {
+        range: u64,
+        batches: u64,
+    },
     Failed(anyhow::Error),
     Panicked(Box<dyn std::any::Any + Send>),
 }
@@ -1061,6 +1064,78 @@ fn read_ranges(runs: &SortedRuns, fills: &FillIter, target: u64) -> Vec<(u64, u6
     }
     cuts.push(u64::MAX);
     cuts.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// What reader threads share (see [`Pipeline::read_ranges`]).
+struct Readers<'a> {
+    runs: &'a SortedRuns,
+    fills: &'a FillIter,
+    ranges: &'a [(u64, u64)],
+    flow: &'a ReadFlow,
+    /// The next range to read.
+    next_range: &'a std::sync::atomic::AtomicUsize,
+    read_nanos: &'a AtomicU64,
+    fill_cache: Option<&'a FillCache>,
+    times: &'a AssembleCounters,
+}
+
+impl Pipeline {
+    /// A reader thread: reads ranges in turn into batches, hands them to the pool to encode, and
+    /// tells the loop how many batches each range had.
+    fn read_ranges<'s>(
+        &'s self,
+        r: &Readers<'s>,
+        scope: &rayon::ScopeFifo<'s>,
+        tx: &std::sync::mpsc::Sender<LoopMsg>,
+    ) -> Result<()> {
+        loop {
+            let k = r.next_range.fetch_add(1, Ordering::Relaxed);
+            let Some(&(lo, hi)) = r.ranges.get(k) else {
+                return Ok(());
+            };
+            let range = k as u64;
+            let t = Instant::now();
+            let mut reader = BatchReader {
+                records: r.runs.range(lo, hi)?,
+                fills: r.fills.range(lo, hi),
+            };
+            let mut n = 0u64;
+            loop {
+                if !r.flow.wait_for_room(range) {
+                    return Ok(());
+                }
+                let t2 = Instant::now();
+                let batch = reader.next()?;
+                r.read_nanos
+                    .fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if batch.tiles.is_empty() {
+                    break;
+                }
+                let (bytes, records) = (batch.data.len(), batch.keys.len() as u64);
+                r.flow.add(bytes);
+                let (tx, seq) = (tx.clone(), (range, n));
+                let (fill_cache, times) = (r.fill_cache, r.times);
+                scope.spawn_fifo(move |_| {
+                    // Always send, so that the loop never waits for a batch that panicked.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.encode_batch(&batch, fill_cache, times)
+                    }));
+                    let _ = tx.send(LoopMsg::Encoded {
+                        seq,
+                        result,
+                        bytes,
+                        records,
+                    });
+                });
+                n += 1;
+            }
+            log::trace!(
+                "range {k} ({lo}..{hi}): {n} batches in {:.2}s",
+                t.elapsed().as_secs_f64()
+            );
+            let _ = tx.send(LoopMsg::Read { range, batches: n });
+        }
+    }
 }
 
 impl Pipeline {
@@ -1591,73 +1666,27 @@ impl Pipeline {
         let flow = ReadFlow::new(in_flight_limit(threads));
         let next_range = std::sync::atomic::AtomicUsize::new(0);
         let (tx, rx) = std::sync::mpsc::channel::<LoopMsg>();
+        let readers = Readers {
+            runs: &runs,
+            fills: &fills,
+            ranges: &ranges,
+            flow: &flow,
+            next_range: &next_range,
+            read_nanos: &read_nanos,
+            fill_cache: fill_cache.as_ref(),
+            times: &times,
+        };
         rayon::in_place_scope_fifo(|scope| {
             std::thread::scope(|threads_scope| -> Result<()> {
                 // Ends the readers however this returns.
                 let _stop = flow.stopper();
                 for i in 0..encode_loop.readers {
-                    let tx = tx.clone();
-                    let (runs, fills, ranges) = (&runs, &fills, &ranges);
-                    let (flow, next_range, read_nanos) = (&flow, &next_range, &read_nanos);
-                    let (fill_cache, times) = (fill_cache.as_ref(), &times);
+                    let (tx, readers) = (tx.clone(), &readers);
                     std::thread::Builder::new()
                         .name(format!("read-{i}"))
                         .spawn_scoped(threads_scope, move || {
-                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                                loop {
-                                    let k = next_range.fetch_add(1, Ordering::Relaxed);
-                                    let Some(&(lo, hi)) = ranges.get(k) else {
-                                        return Ok(());
-                                    };
-                                    let t = Instant::now();
-                                    let mut reader = BatchReader {
-                                        records: runs.range(lo, hi)?,
-                                        fills: fills.range(lo, hi),
-                                    };
-                                    let mut n = 0u64;
-                                    loop {
-                                        if !flow.wait_for_room(k as u64) {
-                                            return Ok(());
-                                        }
-                                        let t2 = Instant::now();
-                                        let batch = reader.next()?;
-                                        read_nanos.fetch_add(
-                                            t2.elapsed().as_nanos() as u64,
-                                            Ordering::Relaxed,
-                                        );
-                                        if batch.tiles.is_empty() {
-                                            break;
-                                        }
-                                        let (bytes, records) =
-                                            (batch.data.len(), batch.keys.len() as u64);
-                                        flow.add(bytes);
-                                        let (tx, seq) = (tx.clone(), (k as u64, n));
-                                        scope.spawn_fifo(move |_| {
-                                            // Always send, so that the loop never waits for a
-                                            // batch that panicked.
-                                            let r = std::panic::catch_unwind(
-                                                std::panic::AssertUnwindSafe(|| {
-                                                    self.encode_batch(&batch, fill_cache, times)
-                                                }),
-                                            );
-                                            let _ = tx.send(LoopMsg::Encoded {
-                                                seq,
-                                                result: r,
-                                                bytes,
-                                                records,
-                                            });
-                                        });
-                                        n += 1;
-                                    }
-                                    log::trace!(
-                                        "range {k} ({lo}..{hi}): {n} batches in {:.2}s",
-                                        t.elapsed().as_secs_f64()
-                                    );
-                                    let _ = tx.send(LoopMsg::Read {
-                                        range: k as u64,
-                                        batches: n,
-                                    });
-                                }
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                self.read_ranges(readers, scope, &tx)
                             }));
                             match r {
                                 Ok(Ok(())) => {}
@@ -1667,8 +1696,7 @@ impl Pipeline {
                         })?;
                 }
                 // Write the batches in order: range by range, batch by batch.
-                let mut finished: BTreeMap<(u64, u64), (BatchResult, usize, u64)> =
-                    BTreeMap::new();
+                let mut finished: BTreeMap<(u64, u64), (BatchResult, usize, u64)> = BTreeMap::new();
                 let mut range_batches: std::collections::HashMap<u64, u64> = Default::default();
                 let (mut range, mut index) = (0u64, 0u64);
                 while range < ranges.len() as u64 {

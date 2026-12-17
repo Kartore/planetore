@@ -537,7 +537,10 @@ pub fn merge_nearby_polygons(
             let parts = map_helped(clusters, points, move |c| merge_cluster(c, dist));
             parts.into_iter().flatten().collect()
         } else {
-            clusters.into_iter().flat_map(|c| merge_cluster(c, dist)).collect()
+            clusters
+                .into_iter()
+                .flat_map(|c| merge_cluster(c, dist))
+                .collect()
         };
         let out: Vec<TilePolygon> = merged
             .into_iter()
@@ -628,7 +631,10 @@ where
         f,
     });
     // Helpers that start after all is claimed return at once.
-    for _ in 0..rayon::current_num_threads().saturating_sub(1).min(n.saturating_sub(1)) {
+    for _ in 0..rayon::current_num_threads()
+        .saturating_sub(1)
+        .min(n.saturating_sub(1))
+    {
         let shared = shared.clone();
         rayon::spawn(move || shared.work(true));
     }
@@ -682,23 +688,57 @@ fn clusters_by_proximity(polys: Vec<TilePolygon>, dist: f64) -> Vec<Vec<TilePoly
         }
         i
     }
-    // Sweep by min x and compare y only for overlapping x ranges.
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| bbox[i][0]);
-    let mut active: Vec<usize> = Vec::new();
-    for &i in &order {
-        let b = bbox[i];
-        active.retain(|&j| bbox[j][2] + d >= b[0]);
-        for &j in &active {
-            let c = bbox[j];
-            if c[1] <= b[3] + d && b[1] <= c[3] + d {
+    // Candidates are pairs whose bboxes, extended by d to the right and bottom, overlap. Find them
+    // in a grid of cells about twice the mean spacing (a city tile has tens of thousands of
+    // buildings): each pair is tested in the cell holding the top-left of the overlap.
+    let ext: Vec<[i32; 4]> = bbox
+        .iter()
+        .map(|b| [b[0], b[1], b[2].saturating_add(d), b[3].saturating_add(d)])
+        .collect();
+    let all = ext
+        .iter()
+        .fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        });
+    let (w, h) = (
+        (all[2] - all[0]) as f64 + 1.0,
+        (all[3] - all[1]) as f64 + 1.0,
+    );
+    let cell = ((w * h / n as f64).sqrt() * 2.0).max(16.0);
+    let cols = ((w / cell).ceil() as usize).clamp(1, 4096);
+    let rows = ((h / cell).ceil() as usize).clamp(1, 4096);
+    let col = |x: i32| (((x - all[0]) as f64 / cell) as usize).min(cols - 1);
+    let row = |y: i32| (((y - all[1]) as f64 / cell) as usize).min(rows - 1);
+    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); cols * rows];
+    for (i, e) in ext.iter().enumerate() {
+        for r in row(e[1])..=row(e[3]) {
+            for c in col(e[0])..=col(e[2]) {
+                cells[r * cols + c].push(i);
+            }
+        }
+    }
+    for (k, list) in cells.iter().enumerate() {
+        for (a, &i) in list.iter().enumerate() {
+            let b = ext[i];
+            for &j in &list[a + 1..] {
+                let c = ext[j];
+                if c[0] > b[2] || b[0] > c[2] || c[1] > b[3] || b[1] > c[3] {
+                    continue;
+                }
+                if row(b[1].max(c[1])) * cols + col(b[0].max(c[0])) != k {
+                    continue;
+                }
                 let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                 if ri != rj && polygons_within(&polys[i], &polys[j], dist) {
                     parent[ri] = rj;
                 }
             }
         }
-        active.push(i);
     }
     let mut index: HashMap<usize, usize> = HashMap::default();
     let mut out: Vec<Vec<TilePolygon>> = Vec::new();
@@ -1161,7 +1201,7 @@ fn point_in_ring_f(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
 /// themselves or another ring after the slight growth, or zero-width spikes. The result is rounded to 1/OUTLINE_SCALE units like
 /// i_overlay; exteriors have positive area, holes negative, and coordinates are divided by
 /// OUTLINE_SCALE.
-fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     let total: usize = rings.iter().map(Vec::len).sum();
     // Max coordinate such that orientation tests (products of differences) fit in i64 after scaling
     // by PERTURB.
@@ -1223,7 +1263,7 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     // of buildings) exactly collinear, so take another amount where an earlier neighbor has it.
     let mut grow: Vec<i64> = Vec::with_capacity(rings.len());
     for (k, nk) in near.iter().enumerate() {
-        let pick = |m: usize| 8 + ((k + m * 211) * 37 % 449 / 4) as i64;
+        let pick = |m: usize| 8 + ((k + seed * 101 + m * 211) * 37 % 449 / 4) as i64;
         let taken = |e: i64| nk.iter().take_while(|&&j| j < k).any(|&j| grow[j] == e);
         let e = (0..64).map(pick).find(|&e| !taken(e)).unwrap_or(pick(0));
         grow.push(e);
@@ -1375,7 +1415,29 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
             }
         }
     }
-    splits.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
+    // Order by edge, then position along it: bucket by edge (a few splits each), then sort.
+    {
+        let mut start = vec![0usize; total + 1];
+        for s in &splits {
+            start[s.0 + 1] += 1;
+        }
+        for e in 0..total {
+            start[e + 1] += start[e];
+        }
+        let mut fill = start.clone();
+        let mut sorted = vec![(0, 0.0, 0, 0); splits.len()];
+        for s in &splits {
+            sorted[fill[s.0]] = *s;
+            fill[s.0] += 1;
+        }
+        for e in 0..total {
+            let part = &mut sorted[start[e]..start[e + 1]];
+            if part.len() > 1 {
+                part.sort_unstable_by(|x, y| x.1.total_cmp(&y.1));
+            }
+        }
+        splits = sorted;
+    }
     // Winding of the other rings at a point (integer test; vertices never lie on other rings'
     // boundaries). Only rings whose bbox overlaps r's can contain its points.
     let depth = |r: usize, m: [i64; 2]| {
@@ -1641,23 +1703,24 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
     } else {
         Solver::AUTO
     };
-    let grown: Vec<Vec<Vec<[f64; 2]>>> = match union_rings(&grown) {
-        Some(u) => u,
-        None => Overlay::new_custom(grown.len(), Default::default(), solver)
-            .simplify_source(&grown, FillRule::Positive)
-            .into_iter()
-            .map(|shape| {
-                shape
-                    .into_iter()
-                    .map(|c| {
-                        c.into_iter()
-                            .map(|q| [q.x as f64 / OUTLINE_SCALE, q.y as f64 / OUTLINE_SCALE])
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect(),
-    };
+    let grown: Vec<Vec<Vec<[f64; 2]>>> =
+        match union_rings(&grown, 0).or_else(|| union_rings(&grown, 1)) {
+            Some(u) => u,
+            None => Overlay::new_custom(grown.len(), Default::default(), solver)
+                .simplify_source(&grown, FillRule::Positive)
+                .into_iter()
+                .map(|shape| {
+                    shape
+                        .into_iter()
+                        .map(|c| {
+                            c.into_iter()
+                                .map(|q| [q.x as f64 / OUTLINE_SCALE, q.y as f64 / OUTLINE_SCALE])
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
     // Shrink: per union result, intersect the offset edge lines (i_overlay's outline resolves
     // overlaps per shape and is slow; this handles 70% of Hokkaido z13 buildings). Only shapes this
     // cannot handle go to i_overlay.
@@ -2761,7 +2824,10 @@ mod tests {
 
     #[test]
     fn helped_map_keeps_order_and_panics() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
         let items: Vec<u64> = (0..500).collect();
         let out = pool.install(|| map_helped(items, |&i| (i % 7) as usize, |i| i * 2));
         assert_eq!(out, (0..500).map(|i| i * 2).collect::<Vec<_>>());
@@ -2806,7 +2872,7 @@ mod tests {
         };
         let check = |rings: Vec<Vec<IntPoint>>| {
             let fast =
-                union_rings(&rings).unwrap_or_else(|| panic!("should handle rings {rings:?}"));
+                union_rings(&rings, 0).unwrap_or_else(|| panic!("should handle rings {rings:?}"));
             let slow: Vec<Vec<Vec<[f64; 2]>>> = Overlay::new(16)
                 .simplify_source(&rings, FillRule::Positive)
                 .into_iter()
@@ -2908,17 +2974,20 @@ mod tests {
         assert!(block.iter().map(Vec::len).sum::<usize>() > 1000);
         check(block);
         // Self-intersecting rings and zero-width spikes are left to i_overlay.
-        assert!(union_rings(&[ring(&[[0, 0], [100, 100], [100, 0], [0, 100]])]).is_none());
+        assert!(union_rings(&[ring(&[[0, 0], [100, 100], [100, 0], [0, 100]])], 0).is_none());
         assert!(
-            union_rings(&[ring(&[
-                [0, 0],
-                [100, 0],
-                [100, 100],
-                [50, 100],
-                [50, 200],
-                [50, 100],
-                [0, 100]
-            ])])
+            union_rings(
+                &[ring(&[
+                    [0, 0],
+                    [100, 0],
+                    [100, 100],
+                    [50, 100],
+                    [50, 200],
+                    [50, 100],
+                    [0, 100]
+                ])],
+                0
+            )
             .is_none()
         );
     }
