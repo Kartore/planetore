@@ -93,6 +93,18 @@ impl NodeStoreWriter {
         }
     }
 
+    /// Writes nodes encoded beforehand with [`PackedRun::encode`] (in parallel, off the writer
+    /// thread). Stores other than the packed table decode them again.
+    pub fn put_run(&mut self, run: &PackedRun) -> Result<()> {
+        match self {
+            NodeStoreWriter::Packed(w) | NodeStoreWriter::Auto(w, _) if w.in_order(run.first) => {
+                w.put_run(run)
+            }
+            // Out of order (an error, or the switch to the sparse array) or another store.
+            _ => run.nodes().try_for_each(|(id, p)| self.put(id, p)),
+        }
+    }
+
     pub fn finish(self) -> Result<NodeStore> {
         Ok(match self {
             NodeStoreWriter::Sorted(w) => NodeStore::Sorted(w.finish()?),
@@ -304,6 +316,83 @@ fn unzz(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
+/// Nodes of one PBF block encoded as [`PackedTable`] blocks, so that encoding runs in parallel and
+/// the writer only appends.
+pub struct PackedRun {
+    first: i64,
+    /// Last node's ID and coordinates.
+    last: (i64, i32, i32),
+    count: u64,
+    data: Vec<u8>,
+    /// Block start ID and data offset within `data`.
+    index: Vec<(i64, u64)>,
+}
+
+impl PackedRun {
+    /// `None` unless the IDs strictly increase.
+    pub fn encode(nodes: &[(i64, u64)]) -> Option<Self> {
+        let &(first, _) = nodes.first()?;
+        let mut data = Vec::with_capacity(nodes.len() * 6);
+        let mut index = Vec::with_capacity(nodes.len().div_ceil(PACKED_BLOCK));
+        let mut last = (first, 0, 0);
+        for (i, &(id, packed)) in nodes.iter().enumerate() {
+            let (lat, lon) = unpack(packed);
+            if i % PACKED_BLOCK == 0 {
+                if i > 0 && id <= last.0 {
+                    return None;
+                }
+                index.push((id, data.len() as u64));
+                put_varint(&mut data, zz(lat as i64));
+                put_varint(&mut data, zz(lon as i64));
+            } else {
+                let (prev, plat, plon) = last;
+                if id <= prev {
+                    return None;
+                }
+                put_varint(&mut data, (id - prev - 1) as u64);
+                put_varint(&mut data, zz(lat as i64 - plat as i64));
+                put_varint(&mut data, zz(lon as i64 - plon as i64));
+            }
+            last = (id, lat, lon);
+        }
+        Some(Self {
+            first,
+            last,
+            count: nodes.len() as u64,
+            data,
+            index,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The nodes again, as `(ID, packed coordinates)`.
+    pub fn nodes(&self) -> impl Iterator<Item = (i64, u64)> + '_ {
+        let mut pos = 0;
+        let (mut id, mut lat, mut lon) = (0i64, 0i64, 0i64);
+        let mut block = 0;
+        (0..self.count).map(move |_| {
+            if block < self.index.len() && pos as u64 == self.index[block].1 {
+                id = self.index[block].0;
+                lat = unzz(get_varint(&self.data, &mut pos));
+                lon = unzz(get_varint(&self.data, &mut pos));
+                block += 1;
+            } else {
+                id += get_varint(&self.data, &mut pos) as i64 + 1;
+                lat += unzz(get_varint(&self.data, &mut pos));
+                lon += unzz(get_varint(&self.data, &mut pos));
+            }
+            (id, pack(lat as i32, lon as i32))
+        })
+    }
+}
+
 /// Writes a [`PackedTable`]. Block start IDs and data offsets are kept in memory. Block layout:
 /// first node's lat/lon (zigzag), then per node ID delta − 1 and lat/lon deltas (zigzag).
 pub struct PackedTableWriter {
@@ -316,6 +405,8 @@ pub struct PackedTableWriter {
     buf: Vec<u8>,
     offset: u64,
     len: u64,
+    /// Nodes in the current block (a block ends after [`PACKED_BLOCK`] nodes or a run).
+    in_block: usize,
     last: Option<(i64, i32, i32)>,
 }
 
@@ -331,6 +422,7 @@ impl PackedTableWriter {
             buf: Vec::with_capacity(1 << 16),
             offset: 0,
             len: 0,
+            in_block: 0,
             last: None,
         })
     }
@@ -348,11 +440,12 @@ impl PackedTableWriter {
         }
         let (lat, lon) = unpack(packed);
         let before = self.buf.len();
-        if (self.len as usize).is_multiple_of(PACKED_BLOCK) {
+        if self.in_block == 0 || self.in_block == PACKED_BLOCK {
             self.index.write_all(&id.to_le_bytes())?;
             self.index.write_all(&self.offset.to_le_bytes())?;
             put_varint(&mut self.buf, zz(lat as i64));
             put_varint(&mut self.buf, zz(lon as i64));
+            self.in_block = 0;
         } else {
             let (last, plat, plon) = self.last.unwrap();
             put_varint(&mut self.buf, (id - last - 1) as u64);
@@ -366,6 +459,25 @@ impl PackedTableWriter {
         }
         self.last = Some((id, lat, lon));
         self.len += 1;
+        self.in_block += 1;
+        Ok(())
+    }
+
+    /// Appends a run (which must come after every node written so far).
+    fn put_run(&mut self, run: &PackedRun) -> Result<()> {
+        for &(id, offset) in &run.index {
+            self.index.write_all(&id.to_le_bytes())?;
+            self.index
+                .write_all(&(self.offset + offset).to_le_bytes())?;
+        }
+        self.data.write_all(&self.buf)?;
+        self.buf.clear();
+        self.data.write_all(&run.data)?;
+        self.offset += run.data.len() as u64;
+        self.len += run.count;
+        // The next node starts a block.
+        self.in_block = 0;
+        self.last = Some(run.last);
         Ok(())
     }
 
@@ -418,8 +530,8 @@ struct DecodedBlock {
     block: usize,
     ids: Vec<i64>,
     coords: Vec<u64>,
-    /// Number of nodes in the block.
-    len: usize,
+    /// Where the block's data ends.
+    end: usize,
     /// Offset of the remaining data and the last decoded coordinates (base for the next deltas).
     pos: usize,
     lat: i64,
@@ -446,11 +558,16 @@ impl PackedTable {
         read_u64(self.index.as_ref().unwrap(), block * 2) as i64
     }
 
-    fn block_len(&self, block: usize) -> usize {
+    fn block_start(&self, block: usize) -> usize {
+        read_u64(self.index.as_ref().unwrap(), block * 2 + 1) as usize
+    }
+
+    /// Where the block's data ends (blocks have up to [`PACKED_BLOCK`] nodes).
+    fn block_end(&self, block: usize, data: &[u8]) -> usize {
         if block + 1 < self.blocks() {
-            PACKED_BLOCK
+            self.block_start(block + 1)
         } else {
-            self.len as usize - block * PACKED_BLOCK
+            data.len()
         }
     }
 
@@ -460,13 +577,14 @@ impl PackedTable {
         let Some(data) = &self.data else {
             return;
         };
-        let mut pos = read_u64(self.index.as_ref().unwrap(), block * 2 + 1) as usize;
+        let mut pos = self.block_start(block);
+        let end = self.block_end(block, data);
         let mut id = self.first_id(block);
         let mut lat = unzz(get_varint(data, &mut pos));
         let mut lon = unzz(get_varint(data, &mut pos));
         ids.push(id);
         coords.push(pack(lat as i32, lon as i32));
-        for _ in 1..self.block_len(block) {
+        while pos < end {
             id += get_varint(data, &mut pos) as i64 + 1;
             lat += unzz(get_varint(data, &mut pos));
             lon += unzz(get_varint(data, &mut pos));
@@ -482,11 +600,11 @@ impl PackedTable {
         d.block = block;
         d.serial = self.serial;
         let Some(data) = &self.data else {
-            d.len = 0;
+            d.end = 0;
             return;
         };
-        d.len = self.block_len(block);
-        d.pos = read_u64(self.index.as_ref().unwrap(), block * 2 + 1) as usize;
+        d.end = self.block_end(block, data);
+        d.pos = self.block_start(block);
         d.lat = unzz(get_varint(data, &mut d.pos));
         d.lon = unzz(get_varint(data, &mut d.pos));
         d.ids.push(self.first_id(block));
@@ -501,7 +619,7 @@ impl PackedTable {
         let Some(&(mut last)) = d.ids.last() else {
             return;
         };
-        while last < id && d.ids.len() < d.len {
+        while last < id && d.pos < d.end {
             last += get_varint(data, &mut d.pos) as i64 + 1;
             d.lat += unzz(get_varint(data, &mut d.pos));
             d.lon += unzz(get_varint(data, &mut d.pos));
@@ -626,6 +744,72 @@ mod tests {
             assert_ne!(p, 0);
             assert_eq!(unpack(p), (lat, lon));
         }
+    }
+
+    #[test]
+    fn runs_and_single_nodes_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = |i: i64| {
+            (
+                i * 3,
+                pack(
+                    350_000_000 + (i as i32 % 977) * 13,
+                    1_390_000_000 - i as i32,
+                ),
+            )
+        };
+        // Runs of uneven lengths (partial blocks) between single puts.
+        let lens = [1usize, 63, 64, 65, 200, 7, 128, 3];
+        for kind in [
+            NodeStoreKind::Packed,
+            NodeStoreKind::Auto,
+            NodeStoreKind::Sorted,
+        ] {
+            let mut w = NodeStoreWriter::new(kind, dir.path()).unwrap();
+            let mut i = 0i64;
+            for (k, &n) in lens.iter().enumerate() {
+                let nodes: Vec<(i64, u64)> = (i..i + n as i64).map(node).collect();
+                i += n as i64;
+                if k % 3 == 2 {
+                    for &(id, p) in &nodes {
+                        w.put(id, p).unwrap();
+                    }
+                } else {
+                    let run = PackedRun::encode(&nodes).unwrap();
+                    assert!(run.nodes().eq(nodes.iter().copied()));
+                    w.put_run(&run).unwrap();
+                }
+            }
+            let s = w.finish().unwrap();
+            assert_eq!(s.len(), i as u64, "{kind:?}");
+            for j in 0..i {
+                assert_eq!(s.get(j * 3), Some(node(j).1), "{kind:?} node {j}");
+                assert_eq!(s.get(j * 3 + 1), None);
+            }
+            assert_eq!(s.get(i * 3), None);
+            assert_eq!(s.get(-1), None);
+        }
+        assert!(PackedRun::encode(&[(5, 1), (5, 2)]).is_none());
+        assert!(PackedRun::encode(&[]).is_none());
+    }
+
+    #[test]
+    fn auto_moves_runs_to_the_sparse_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |i: i64| pack(i as i32, -(i as i32));
+        let mut w = NodeStoreWriter::new(NodeStoreKind::Auto, dir.path()).unwrap();
+        let a: Vec<_> = (100..300).map(|i| (i, p(i))).collect();
+        let b: Vec<_> = (10..50).map(|i| (i, p(i))).collect();
+        w.put_run(&PackedRun::encode(&a).unwrap()).unwrap();
+        w.put_run(&PackedRun::encode(&b).unwrap()).unwrap();
+        let s = w.finish().unwrap();
+        assert_eq!(s.kind(), NodeStoreKind::Sparse);
+        for i in (10..50).chain(100..300) {
+            assert_eq!(s.get(i), Some(p(i)));
+        }
+        let mut w = NodeStoreWriter::new(NodeStoreKind::Packed, dir.path()).unwrap();
+        w.put_run(&PackedRun::encode(&a).unwrap()).unwrap();
+        assert!(w.put_run(&PackedRun::encode(&b).unwrap()).is_err());
     }
 
     #[test]

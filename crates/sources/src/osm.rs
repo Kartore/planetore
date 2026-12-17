@@ -32,7 +32,7 @@ use planetore_core::{
 use rayon::prelude::*;
 
 use crate::multipolygon::{MemberWay, assemble};
-use crate::nodestore::{NodeStore, NodeStoreKind, NodeStoreWriter, pack, unpack};
+use crate::nodestore::{NodeStore, NodeStoreKind, NodeStoreWriter, PackedRun, pack, unpack};
 use crate::waystore::{WayStore, WayStoreWriter};
 
 /// How the node store is chosen.
@@ -122,8 +122,30 @@ enum StreamMsg<A, B> {
 /// Pass 2's first stage of a block: its node coordinates, and the block itself if it has ways.
 #[derive(Default)]
 struct NodePart {
-    coords: Vec<(i64, u64)>,
+    coords: NodeCoords,
     ways: Option<PrimitiveBlock>,
+}
+
+/// A block's node coordinates for the node store: encoded already for the packed table (so the
+/// writer thread only appends), or as `(ID, packed coordinates)`.
+enum NodeCoords {
+    Run(PackedRun),
+    List(Vec<(i64, u64)>),
+}
+
+impl Default for NodeCoords {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+impl NodeCoords {
+    fn len(&self) -> usize {
+        match self {
+            Self::Run(r) => r.len(),
+            Self::List(l) => l.len(),
+        }
+    }
 }
 
 /// Bounds the blocks in flight in [`OsmPbfSource::stream_blocks`]: the reader waits for room.
@@ -675,6 +697,8 @@ impl OsmPbfSource {
         let store: OnceLock<NodeStore> = OnceLock::new();
         let stats = PassStats::default();
         let mut late_nodes = 0u64;
+        // The packed table's encoding is done in parallel too.
+        let encode_runs = matches!(kind, NodeStoreKind::Packed | NodeStoreKind::Auto);
         // Nodes: collected in parallel, then sent to the store in block order (to keep the order).
         let first = |index: usize, blob: osmpbf::Blob| -> Result<NodePart> {
             let Some(block) = decode(blob)? else {
@@ -699,6 +723,10 @@ impl OsmPbfSource {
                     &stats,
                     !locations_on_ways,
                 )
+            };
+            let coords = match encode_runs.then(|| PackedRun::encode(&coords)).flatten() {
+                Some(run) => NodeCoords::Run(run),
+                None => NodeCoords::List(coords),
             };
             let has_ways = block.groups().any(|g| g.ways().len() > 0);
             Ok(NodePart {
@@ -1239,8 +1267,8 @@ impl OsmPbfSource {
     }
 }
 
-/// (node ID, packed coordinates) per block.
-type NodeBatch = Vec<Vec<(i64, u64)>>;
+/// Node coordinates per block.
+type NodeBatch = Vec<NodeCoords>;
 
 /// Writes node coordinates to the node store on a dedicated thread. Writing is single-threaded (to
 /// keep ID order), so it overlaps with decompressing and processing the next blocks.
@@ -1256,9 +1284,14 @@ impl NodeWriterThread {
             .name("node-store".into())
             .spawn(move || -> Result<NodeStore> {
                 for batch in rx {
-                    for list in batch {
-                        for (id, p) in list {
-                            writer.put(id, p)?;
+                    for coords in batch {
+                        match coords {
+                            NodeCoords::Run(run) => writer.put_run(&run)?,
+                            NodeCoords::List(list) => {
+                                for (id, p) in list {
+                                    writer.put(id, p)?;
+                                }
+                            }
                         }
                     }
                 }
