@@ -537,47 +537,43 @@ impl AssembleCounters {
         }
     }
 
-    /// Adds the time since the last lap, less the tiles this thread assembled meanwhile, and resets
-    /// the lap start to now.
+    /// Adds the time since the last lap, corrected by [`credit_stage`] meanwhile, and resets the lap
+    /// start to now.
     fn lap(c: &AtomicU64, t: &mut StageClock) {
         let now = Instant::now();
-        let nested = NESTED_TILE_NANOS.get();
-        let own = ((now - t.start).as_nanos() as u64).saturating_sub(nested - t.nested);
-        c.fetch_add(own, Ordering::Relaxed);
-        (t.start, t.nested) = (now, nested);
+        let credit = STAGE_CREDIT_NANOS.get();
+        let own = (now - t.start).as_nanos() as i64 + (credit - t.credit);
+        c.fetch_add(own.max(0) as u64, Ordering::Relaxed);
+        (t.start, t.credit) = (now, credit);
     }
 }
 
 thread_local! {
-    /// Time this thread spent assembling tiles, counted when each finishes. A stage running in
-    /// parallel within a dense tile (building merging) waits for its parts by working on others,
-    /// sometimes whole tiles; subtracting those keeps the stage times from counting them twice.
-    static NESTED_TILE_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Running total of [`credit_stage`] on this thread.
+    static STAGE_CREDIT_NANOS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Corrects the time of the tile assembly stage running on this thread: a stage that has other
+/// threads help (building merging) credits their time and debits the time it waited for them, so
+/// that stage times stay thread time.
+pub(crate) fn credit_stage(helped: Duration, waited: Duration) {
+    let d = helped.as_nanos() as i64 - waited.as_nanos() as i64;
+    STAGE_CREDIT_NANOS.set(STAGE_CREDIT_NANOS.get() + d);
 }
 
 /// Start of the current assembly stage of a tile on this thread.
 struct StageClock {
     start: Instant,
-    /// [`NESTED_TILE_NANOS`] at `start`.
-    nested: u64,
+    /// [`STAGE_CREDIT_NANOS`] at `start`.
+    credit: i64,
 }
 
 impl StageClock {
     fn now() -> Self {
         Self {
             start: Instant::now(),
-            nested: NESTED_TILE_NANOS.get(),
+            credit: STAGE_CREDIT_NANOS.get(),
         }
-    }
-}
-
-/// Adds a tile's whole assembly time to [`NESTED_TILE_NANOS`] when dropped.
-struct TileTimer(StageClock);
-
-impl Drop for TileTimer {
-    fn drop(&mut self) {
-        // Tiles assembled within this one are included in its time.
-        NESTED_TILE_NANOS.set(self.0.nested + self.0.start.elapsed().as_nanos() as u64);
     }
 }
 
@@ -1007,7 +1003,6 @@ impl Pipeline {
         range: (usize, usize),
         times: &AssembleCounters,
     ) -> Result<Option<Vec<u8>>> {
-        let _timer = TileTimer(StageClock::now());
         let mut t = StageClock::now();
         let mut layers: Vec<LayerData> = Vec::new();
         let patches = self.patches(tile);
