@@ -1223,8 +1223,8 @@ impl Pipeline {
         let keys: Vec<Option<Vec<u8>>> = match fill_cache {
             Some(_) => batch
                 .tiles
-                .par_iter()
-                .zip(batch.fill_only.par_iter())
+                .iter()
+                .zip(&batch.fill_only)
                 .map(|(&(id, s, e), &fill_only)| {
                     let tile = TileCoord::from_tile_id(id);
                     // Patched tiles depend on their position.
@@ -1264,12 +1264,11 @@ impl Pipeline {
                 Some(g) => first[g] == i && done[g].is_none(),
             })
             .collect();
+        // One thread per batch: batches are small, and a dense tile is a batch of its own. Waiting
+        // for parallel parts would have this thread run other batches meanwhile, holding up the
+        // batch that writing waits for (see `map_helped` in merge.rs).
         let built: Result<Vec<Option<Vec<u8>>>> = todo
-            .par_iter()
-            // Heavy tiles (e.g. building-dense z13) are adjacent in Hilbert order, so let threads
-            // steal one tile at a time; the default splitting leaves one thread with a run of heavy
-            // tiles.
-            .with_max_len(1)
+            .iter()
             .map(|&i| {
                 let (id, s, e) = batch.tiles[i];
                 self.assemble_tile(TileCoord::from_tile_id(id), batch, (s, e), times)
