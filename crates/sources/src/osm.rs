@@ -468,7 +468,9 @@ impl OsmPbfSource {
             reader.seek(start)?;
         }
         let file_len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        let mut dropper = CacheDropper::new(&self.path, file_len);
+        // Only a read of the whole file drops it: pass 1 reads just the relations at the end, and
+        // pass 2 reads everything again right after.
+        let mut dropper = CacheDropper::new(&self.path, if start.is_none() { file_len } else { 0 });
         let progress = ctx.progress();
         progress.start(format!("[{}] {stage}", self.name), file_len, Unit::Bytes);
         let flow = BlockFlow::new(rayon::current_num_threads().max(1) * IN_FLIGHT_PER_THREAD);
