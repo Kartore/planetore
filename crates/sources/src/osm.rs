@@ -358,14 +358,72 @@ impl OsmPbfSource {
     }
 
     /// In a type-sorted PBF (nodes, ways, relations), the offset of the first data blob containing
-    /// relations and the number of data blobs before it. Offset is `None` without relations (count is
-    /// then the total number of data blobs).
-    fn first_relation_blob(&self) -> Result<(Option<ByteOffset>, usize)> {
-        let offsets = self.data_blob_offsets()?;
+    /// relations (`None` without relations).
+    fn first_relation_blob(&self) -> Result<Option<ByteOffset>> {
         // Blocks with relations are grouped at the end.
-        let lo =
-            self.first_blob_where(&offsets, |b| b.groups().any(|g| g.relations().len() > 0))?;
-        Ok((offsets.get(lo).copied(), lo))
+        let pred = |b: &PrimitiveBlock| b.groups().any(|g| g.relations().len() > 0);
+        if let Some(found) = self.first_blob_by_bytes(pred)? {
+            return Ok(found);
+        }
+        let offsets = self.data_blob_offsets()?;
+        let lo = self.first_blob_where(&offsets, pred)?;
+        Ok(offsets.get(lo).copied())
+    }
+
+    /// Like [`Self::first_blob_where`] but binary searching byte positions, finding a blob at each
+    /// with [`crate::pbf_scan::data_blob_from`], so that not every blob header is read (a walk
+    /// over all of them is one small read per blob: Japan, 47,000 blobs, took 4.7 s when the file
+    /// was not cached). `None` if this file's headers do not suit that search.
+    fn first_blob_by_bytes(
+        &self,
+        pred: impl Fn(&PrimitiveBlock) -> bool,
+    ) -> Result<Option<Option<ByteOffset>>> {
+        let open = || {
+            std::fs::File::open(&self.path).with_context(|| format!("open {}", self.path.display()))
+        };
+        let mut file = open()?;
+        let len = file.metadata()?.len();
+        let mut reader = BlobReader::seekable_from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        // The first data blob, read the usual way, must be found by the search too.
+        let mut first = None;
+        while let Some(h) = reader.next_header_skip_blob() {
+            let (header, offset) = h.with_context(|| after(None))?;
+            if matches!(header.blob_type(), BlobType::OsmData) {
+                first = offset;
+                break;
+            }
+        }
+        let Some(first) = first else {
+            return Ok(Some(None));
+        };
+        let find = |file: &mut std::fs::File, pos: u64, end: u64| {
+            crate::pbf_scan::data_blob_from(file, len, pos, end)
+                .with_context(|| format!("read {}", self.path.display()))
+        };
+        if find(&mut file, 0, len)? != Some(first.0) {
+            return Ok(None);
+        }
+        // Every blob before `lo` fails `pred`; `best` passes it, and no blob in [hi, best) exists.
+        let (mut lo, mut hi, mut best) = (first.0, len, None);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(b) = find(&mut file, mid, hi)? else {
+                hi = mid;
+                continue;
+            };
+            let block = reader
+                .blob_from_offset(ByteOffset(b))
+                .and_then(|b| b.to_primitiveblock())
+                .with_context(|| at(ByteOffset(b)))?;
+            if pred(&block) {
+                best = Some(ByteOffset(b));
+                hi = mid;
+            } else {
+                lo = b + 1;
+            }
+        }
+        Ok(Some(best))
     }
 
     /// Computes bounds (lon/lat `[west, south, east, north]`) by reading nodes, for PBFs without a
@@ -586,20 +644,19 @@ impl OsmPbfSource {
     /// Pass 1: plugin relation preprocessing and multipolygon collection.
     ///
     /// PBFs are usually sorted by type (nodes, ways, relations) with relations grouped at the end,
-    /// so only that part is read. Returns the number of data blobs skipped (pass 2 verifies they
-    /// contain no relations).
+    /// so only that part is read. Returns where it starts (pass 2 verifies the blobs before
+    /// contain no relations; the file length without relations).
     fn relation_pass(
         &self,
         ctx: &SourceContext<'_>,
         plugins: bool,
-    ) -> Result<(Vec<MpRelation>, usize)> {
+    ) -> Result<(Vec<MpRelation>, u64)> {
         let t = Instant::now();
         let count = AtomicU64::new(0);
         let mut multipolygons = Vec::new();
-        let (start, skipped) = self.first_relation_blob()?;
-        let Some(start) = start else {
+        let Some(start) = self.first_relation_blob()? else {
             log::info!("[{}] pass 1: no relations", self.name);
-            return Ok((Vec::new(), skipped));
+            return Ok((Vec::new(), u64::MAX));
         };
         let first = |_: usize, blob: osmpbf::Blob| -> Result<Vec<MpRelation>> {
             let Some(block) = decode(blob)? else {
@@ -662,14 +719,14 @@ impl OsmPbfSource {
             |_, ()| Ok(()),
         )?;
         log::info!(
-            "[{}] pass 1: {} relations ({} multipolygons) in {:.1}s (from data block {})",
+            "[{}] pass 1: {} relations ({} multipolygons) in {:.1}s (from byte {})",
             self.name,
             count.load(Ordering::Relaxed),
             multipolygons.len(),
             t.elapsed().as_secs_f64(),
-            skipped
+            start.0
         );
-        Ok((multipolygons, skipped))
+        Ok((multipolygons, start.0))
     }
 
     /// Pass 2: emits nodes and ways and returns the coordinates of multipolygon members (`members`,
@@ -679,7 +736,7 @@ impl OsmPbfSource {
         ctx: &SourceContext<'_>,
         kind: NodeStoreKind,
         members: &[i64],
-        skipped: usize,
+        relations_at: u64,
         locations_on_ways: bool,
     ) -> Result<WayStore> {
         let plugins = ctx.wants_relations();
@@ -702,13 +759,14 @@ impl OsmPbfSource {
         // The packed table's encoding is done in parallel too.
         let encode_runs = matches!(kind, NodeStoreKind::Packed | NodeStoreKind::Auto);
         // Nodes: collected in parallel, then sent to the store in block order (to keep the order).
-        let first = |index: usize, blob: osmpbf::Blob| -> Result<NodePart> {
+        let first = |_: usize, blob: osmpbf::Blob| -> Result<NodePart> {
+            let offset = blob.offset().map_or(u64::MAX, |o| o.0);
             let Some(block) = decode(blob)? else {
                 return Ok(NodePart::default());
             };
             // If the data blocks skipped in pass 1 contain relations, the PBF is not type-sorted
             // (and those relations were missed).
-            if index < skipped && block.groups().any(|g| g.relations().len() > 0) {
+            if offset < relations_at && block.groups().any(|g| g.relations().len() > 0) {
                 anyhow::bail!(
                     "{}: relations come before nodes or ways; the PBF is not sorted by type \
                      (sort it with `osmium sort`)",
@@ -1249,7 +1307,7 @@ impl OsmPbfSource {
             }
         };
         let plugins = ctx.wants_relations();
-        let (relations, skipped) = if plugins || self.multipolygons {
+        let (relations, relations_at) = if plugins || self.multipolygons {
             self.relation_pass(ctx, plugins)?
         } else {
             (Vec::new(), 0)
@@ -1260,7 +1318,7 @@ impl OsmPbfSource {
             .collect();
         members.sort_unstable();
         members.dedup();
-        let ways = self.main_pass(ctx, kind, &members, skipped, locations_on_ways)?;
+        let ways = self.main_pass(ctx, kind, &members, relations_at, locations_on_ways)?;
         drop(members);
         if !relations.is_empty() {
             self.multipolygon_pass(ctx, &relations, &ways);
@@ -1636,15 +1694,58 @@ mod tests {
         let path = dir.path().join("sorted.osm.pbf");
         write_pbf(&path, &[node_block(), way_block(), relation_block()]);
         let source = OsmPbfSource::new("osm", &path, dir.path());
-        let (start, skipped) = source.first_relation_blob().unwrap();
-        assert!(start.is_some());
-        assert_eq!(skipped, 2);
+        let start = source.first_relation_blob().unwrap();
+        let walk = source.data_blob_offsets().unwrap();
+        assert_eq!(start, Some(walk[2]));
         run(&path, dir.path()).unwrap();
 
         // Without relations pass 1 reads nothing.
         write_pbf(&path, &[node_block(), way_block()]);
         let source = OsmPbfSource::new("osm", &path, dir.path());
-        assert_eq!(source.first_relation_blob().unwrap(), (None, 2));
+        assert_eq!(source.first_relation_blob().unwrap(), None);
+        run(&path, dir.path()).unwrap();
+    }
+
+    /// The byte search finds the same blobs as walking the headers, from any position, even with
+    /// something like a blob header inside a blob.
+    #[test]
+    fn blobs_are_found_from_any_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.osm.pbf");
+        // A string with what looks like a blob header (its next "blob" does not parse).
+        let decoy = {
+            let mut st = Vec::new();
+            field_bytes(&mut st, 1, b"");
+            field_bytes(&mut st, 1, b"\x00\x00\x00\x0b\x0a\x07OSMData\x18\x05");
+            let mut b = Vec::new();
+            field_bytes(&mut b, 1, &st);
+            field_bytes(&mut b, 2, &[]);
+            b
+        };
+        let mut blocks = vec![node_block(), decoy.clone(), node_block()];
+        blocks.extend((0..5).map(|_| way_block()));
+        blocks.push(decoy);
+        blocks.extend((0..4).map(|_| relation_block()));
+        write_pbf(&path, &blocks);
+        let source = OsmPbfSource::new("osm", &path, dir.path());
+        let walk: Vec<u64> = source
+            .data_blob_offsets()
+            .unwrap()
+            .iter()
+            .map(|o| o.0)
+            .collect();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        for pos in 0..len {
+            let want = walk.iter().copied().find(|&o| o >= pos);
+            let got = crate::pbf_scan::data_blob_from(&mut file, len, pos, len).unwrap();
+            assert_eq!(got, want, "from byte {pos}");
+            // Not past `end`.
+            let got = crate::pbf_scan::data_blob_from(&mut file, len, pos, pos + 1).unwrap();
+            assert_eq!(got, want.filter(|&o| o == pos), "at byte {pos}");
+        }
+        let start = source.first_relation_blob().unwrap();
+        assert_eq!(start.map(|o| o.0), Some(walk[9]));
         run(&path, dir.path()).unwrap();
     }
 
