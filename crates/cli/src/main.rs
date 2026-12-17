@@ -2400,6 +2400,7 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
                 "batches": stats.encode_loop.batches,
                 "threads": stats.encode_loop.threads,
                 "wall": stats.encode_loop.wall.as_secs_f64(),
+                "cpu": stats.encode_loop.cpu.as_secs_f64(),
                 "read": stats.encode_loop.read.as_secs_f64(),
                 "encoders_idle": stats.encode_loop.encoders_idle.as_secs_f64(),
                 "write": stats.encode_loop.write.as_secs_f64(),

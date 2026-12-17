@@ -506,6 +506,9 @@ pub fn merge_multi_where(
 /// One polygon in tile coordinates (exterior and holes; rings are closed).
 type TilePolygon = Vec<Vec<[i32; 2]>>;
 
+/// Polygons in one feature from which [`merge_nearby_polygons`] merges clusters in parallel.
+const PARALLEL_MERGE_POLYGONS: usize = 1000;
+
 /// Merges nearby polygons (an approximation of Planetiler's `FeatureMerge.mergeNearbyPolygons`).
 ///
 /// Polygons with identical attributes within `dist` (extent units) of each other form clusters;
@@ -525,17 +528,27 @@ pub fn merge_nearby_polygons(
             return true;
         };
         let polys = std::mem::take(polys);
-        let mut merged: Vec<TilePolygon> = Vec::with_capacity(polys.len());
-        for cluster in clusters_by_proximity(polys, dist) {
+        let n = polys.len();
+        let clusters = clusters_by_proximity(polys, dist);
+        let merge = |cluster: Vec<TilePolygon>| -> Vec<TilePolygon> {
             if cluster.len() > 1 && dist > 0.0 {
                 // Simplification and integer rounding can make edges cross, so re-fill to make them
                 // valid (Planetiler fixes every polygon with snapAndFixPolygon before encoding).
                 let shapes = grow_and_shrink(&cluster, dist);
-                merged.extend(fix_polygons(&shapes).unwrap_or(shapes));
+                fix_polygons(&shapes).unwrap_or(shapes)
             } else {
-                merged.extend(cluster);
+                cluster
             }
-        }
+        };
+        // A dense tile (a city's z13 buildings) takes seconds alone; merge its clusters in parallel
+        // so that idle threads help instead of waiting for it. Output order is kept.
+        let merged: Vec<TilePolygon> = if n >= PARALLEL_MERGE_POLYGONS {
+            use rayon::prelude::*;
+            let parts: Vec<Vec<TilePolygon>> = clusters.into_par_iter().map(merge).collect();
+            parts.into_iter().flatten().collect()
+        } else {
+            clusters.into_iter().flat_map(merge).collect()
+        };
         let out: Vec<TilePolygon> = merged
             .into_iter()
             .filter(|p| (ring_area2(&p[0]).abs() as f64) / 2.0 >= min_area)
