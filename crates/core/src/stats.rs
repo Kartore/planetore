@@ -35,6 +35,30 @@ pub fn available_memory_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
+/// Drops the first `len` bytes of `file` (all of it for 0) from the page cache, writing them back
+/// first if `write_back`. For files read or written once that would otherwise push out files read
+/// at random (the node store). Linux only; failures change nothing.
+pub fn drop_page_cache(file: &std::fs::File, len: u64, write_back: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if write_back && file.sync_data().is_err() {
+            return;
+        }
+        // SAFETY: advice on an open file descriptor; no memory is touched.
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                0,
+                len as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, len, write_back);
+}
+
 /// Current RSS (`VmRSS` in Linux `/proc/self/status`), or `None` if unavailable.
 pub fn current_rss_bytes() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
