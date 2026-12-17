@@ -1165,6 +1165,149 @@ fn shrink_shape(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<[f64; 2]>>
     Some(rings)
 }
 
+/// Turns to the left under this (in a ring offset to the left) join the offset edges at the
+/// intersection of their lines; sharper ones go through the original corner (see [`shrink_raw`]).
+const RAW_SLIGHT_TURN: f64 = 15.0 * std::f64::consts::PI / 180.0;
+
+/// Shrinks a union result (exterior and holes, open rings) like [`shrink_shape`] for the shapes it
+/// leaves: large ones, ones splitting at a neck, rings meeting. Each ring is replaced by its raw
+/// offset (Clipper's method): offset edges joined by the mitre at corners turning away from the
+/// offset and through the original corner at ones turning into it, so the region swept by each
+/// edge is a full strip. Where the raw rings wind positively is the shrunk shape, found by
+/// [`positive_area`]. `None` where that cannot handle it. Unlike offset_ring, edges reversing
+/// between a reflex and a convex corner are kept, so tiny zigzags (from rounding the union) can
+/// cut a longer mitre notch, as i_overlay's do at notches.
+fn shrink_raw(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
+    let sharp = -MITER_MIN_ANGLE.cos();
+    let clip = 1.0 / (MITER_MIN_ANGLE / 2.0).tan();
+    let slight = RAW_SLIGHT_TURN.cos();
+    // positive_area's units over extent units.
+    let scale = OUTLINE_SCALE * PERTURB as f64;
+    let max = (1i64 << 17) * PERTURB;
+    let mut raw: Vec<Vec<[i64; 2]>> = Vec::with_capacity(shape.len());
+    let mut corners = 0usize;
+    for (ri, ring) in shape.iter().enumerate() {
+        let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+        for &q in ring {
+            if pts.last() != Some(&q) {
+                pts.push(q);
+            }
+        }
+        while pts.len() > 1 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        let n = pts.len();
+        if n < 3 {
+            return None;
+        }
+        // Exteriors positive, holes negative: the shape is on the left of travel.
+        let area2: f64 = (0..n).map(|i| cross(pts[i], pts[(i + 1) % n])).sum();
+        if area2 == 0.0 {
+            return None;
+        }
+        if (area2 > 0.0) != (ri == 0) {
+            pts.reverse();
+        }
+        let mut u = Vec::with_capacity(n);
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dy);
+            u.push([dx / len, dy / len]);
+        }
+        // Each edge's offset differs by a few units of the perturbation, so that walls on one line
+        // (on either side of a notch) are not offset onto one line; edges continuing almost
+        // straight keep the amount, or their offset lines would meet far away.
+        let mut extra = vec![0.0; n];
+        let straight = 5f64.to_radians().cos();
+        let first = (1..=n)
+            .find(|&k| dot(u[k - 1], u[k % n]) < straight)
+            .unwrap_or(0)
+            % n;
+        for j in 0..n {
+            let k = (first + j) % n;
+            let prev = (k + n - 1) % n;
+            extra[k] = if j > 0 && dot(u[prev], u[k]) >= straight {
+                extra[prev]
+            } else {
+                corners += 1;
+                (8 + corners * 53 % 109) as f64 / scale
+            };
+        }
+        let off = |i: usize, p: [f64; 2]| {
+            let t = dist + extra[i];
+            [p[0] - u[i][1] * t, p[1] + u[i][0] * t]
+        };
+        let mut out: Vec<[i64; 2]> = Vec::with_capacity(n * 2);
+        let mut push = |q: [f64; 2]| {
+            let q = [(q[0] * scale).round() as i64, (q[1] * scale).round() as i64];
+            if q[0].abs() > max || q[1].abs() > max {
+                return false;
+            }
+            if out.last() != Some(&q) {
+                out.push(q);
+            }
+            true
+        };
+        for k in 0..n {
+            let i = (k + n - 1) % n;
+            let (c, d) = (cross(u[i], u[k]), dot(u[i], u[k]));
+            let p = pts[k];
+            let (e, s) = (off(i, p), off(k, p));
+            let ok = if c > 0.0 && d <= slight {
+                // Into the offset: through the corner, moved out by a few units of the
+                // perturbation (different per corner) so that such detours along one wall are
+                // not collinear.
+                corners += 1;
+                let m = (8 + corners * 37 % 113) as f64 / scale;
+                let q = [
+                    p[0] + (u[i][0] - u[k][0]) * m,
+                    p[1] + (u[i][1] - u[k][1]) * m,
+                ];
+                push(e) && push(q) && push(s)
+            } else if c < 0.0 && d < sharp {
+                // Sharp corner away from the offset: mitre cut at clip * dist from the corner.
+                let t = clip * dist;
+                push([e[0] + u[i][0] * t, e[1] + u[i][1] * t])
+                    && push([s[0] - u[k][0] * t, s[1] - u[k][1] * t])
+            } else if c.abs() < 1e-12 {
+                d >= 0.0 && push(e) && push(s)
+            } else {
+                // Mitre: where the offset lines meet.
+                let t = cross([s[0] - e[0], s[1] - e[1]], u[k]) / c;
+                push([e[0] + u[i][0] * t, e[1] + u[i][1] * t])
+            };
+            if !ok {
+                return None;
+            }
+        }
+        while out.len() > 1 && out.first() == out.last() {
+            out.pop();
+        }
+        if out.len() < 3 {
+            return None;
+        }
+        raw.push(out);
+    }
+    let boxes: Vec<[i64; 4]> = raw
+        .iter()
+        .map(|r| {
+            r.iter()
+                .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| {
+                    [
+                        b[0].min(q[0]),
+                        b[1].min(q[1]),
+                        b[2].max(q[0]),
+                        b[3].max(q[1]),
+                    ]
+                })
+        })
+        .collect();
+    positive_area(&raw, &overlapping(&boxes))
+}
+
 /// Squared distance from point p to segment ab.
 fn seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -1193,16 +1336,43 @@ fn point_in_ring_f(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
     inside
 }
 
+/// For each bbox (`[min x, min y, max x, max y]`), the others it overlaps, ascending: a sweep over
+/// x, as dense blocks group thousands of rings.
+fn overlapping(boxes: &[[i64; 4]]) -> Vec<Vec<usize>> {
+    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); boxes.len()];
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_unstable_by_key(|&r| boxes[r][0]);
+    let mut active: Vec<usize> = Vec::new();
+    for &r in &order {
+        let b = boxes[r];
+        active.retain(|&s| boxes[s][2] >= b[0]);
+        for &s in &active {
+            if !apart(b, boxes[s]) {
+                near[r].push(s);
+                near[s].push(r);
+            }
+        }
+        active.push(r);
+    }
+    for n in &mut near {
+        n.sort_unstable();
+    }
+    near
+}
+
+/// Scale of [`positive_area`]'s coordinates over 1/OUTLINE_SCALE units.
+const PERTURB: i64 = 4096;
+
 /// Unions grown rings (open, integers in 1/OUTLINE_SCALE units; exteriors with positive area,
 /// holes negative) without i_overlay, about 3-5 times faster on z13 buildings (i_overlay's setup
 /// dominates small groups, and its sweep slows on dense blocks of thousands of buildings). Cuts
 /// each edge at intersections and links the parts on the boundary of the area with positive
-/// winding. Returns `None` (leave it to i_overlay) for self-intersecting rings, rings touching
-/// themselves or another ring after the slight growth, or zero-width spikes. The result is rounded to 1/OUTLINE_SCALE units like
-/// i_overlay; exteriors have positive area, holes negative, and coordinates are divided by
-/// OUTLINE_SCALE.
+/// winding (rings may cross themselves). Returns `None` (leave it to i_overlay) for rings touching
+/// themselves or another ring after the slight growth, or zero-width spikes. The result is
+/// rounded to 1/OUTLINE_SCALE units like i_overlay; exteriors have positive area, holes negative,
+/// and coordinates are divided by OUTLINE_SCALE.
 fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
-    let total: usize = rings.iter().map(Vec::len).sum();
     // Max coordinate such that orientation tests (products of differences) fit in i64 after scaling
     // by PERTURB.
     const MAX_COORD: i32 = 1 << 17;
@@ -1218,47 +1388,25 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
     // by scaling coordinates by PERTURB and growing each ring by a slightly different amount (8-120
     // in 1/PERTURB units, under 0.002 px). Growing rather than shifting means exactly touching
     // rings overlap and join.
-    const PERTURB: i64 = 4096;
     // Largest move of a corner relative to the growth (the mitre of a 162° turn, 1 + dot = 0.05).
     const MAX_SHIFT: f64 = 6.324_555_320_336_759;
-    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
-    // Rings whose bboxes (widened by the growth, under 1 unit) overlap, ascending: a sweep over x,
-    // as dense blocks group thousands of rings.
-    let mut near: Vec<Vec<usize>> = vec![Vec::new(); rings.len()];
-    {
-        let wide: Vec<[i64; 4]> = rings
-            .iter()
-            .map(|r| {
-                r.iter()
-                    .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| {
-                        let (x, y) = (q.x as i64, q.y as i64);
-                        [
-                            b[0].min(x - 1),
-                            b[1].min(y - 1),
-                            b[2].max(x + 1),
-                            b[3].max(y + 1),
-                        ]
-                    })
-            })
-            .collect();
-        let mut order: Vec<usize> = (0..rings.len()).collect();
-        order.sort_unstable_by_key(|&r| wide[r][0]);
-        let mut active: Vec<usize> = Vec::new();
-        for &r in &order {
-            let b = wide[r];
-            active.retain(|&s| wide[s][2] >= b[0]);
-            for &s in &active {
-                if !apart(b, wide[s]) {
-                    near[r].push(s);
-                    near[s].push(r);
-                }
-            }
-            active.push(r);
-        }
-        for n in &mut near {
-            n.sort_unstable();
-        }
-    }
+    // Rings whose bboxes (widened by the growth, under 1 unit) overlap.
+    let wide: Vec<[i64; 4]> = rings
+        .iter()
+        .map(|r| {
+            r.iter()
+                .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| {
+                    let (x, y) = (q.x as i64, q.y as i64);
+                    [
+                        b[0].min(x - 1),
+                        b[1].min(y - 1),
+                        b[2].max(x + 1),
+                        b[3].max(y + 1),
+                    ]
+                })
+        })
+        .collect();
+    let near = overlapping(&wide);
     // Growth per ring. Neighbors growing by the same amount leave aligned walls (common in blocks
     // of buildings) exactly collinear, so take another amount where an earlier neighbor has it.
     let mut grow: Vec<i64> = Vec::with_capacity(rings.len());
@@ -1297,13 +1445,24 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
         }
         pts.push(out);
     }
+    positive_area(&pts, &near)
+}
+
+/// The boundary of where `pts` (rings in 1/(OUTLINE_SCALE·PERTURB) units, perturbed so that no
+/// vertex lies on another edge) wind positively, as shapes (exterior positive, holes negative)
+/// rounded to 1/OUTLINE_SCALE units and in extent units. `near[r]` lists the rings whose bbox may
+/// meet ring r's, ascending. Rings may cross themselves and each other. `None` where an edge
+/// touches another or a corner reverses.
+fn positive_area(pts: &[Vec<[i64; 2]>], near: &[Vec<usize>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    let total: usize = pts.iter().map(Vec::len).sum();
+    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
     let orient = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
     let mut bbox = Vec::with_capacity(pts.len());
     // +1 for exteriors (positive area), -1 for holes.
     let mut sign = Vec::with_capacity(pts.len());
-    for r in &pts {
+    for r in pts {
         let n = r.len();
         let area2: i128 = (0..n)
             .map(|i| orient(r[0], r[i], r[(i + 1) % n]) as i128)
@@ -1327,7 +1486,7 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
     // Edge offs[r] + i runs from point i to the next.
     let mut offs = Vec::with_capacity(pts.len());
     let mut verts: Vec<[f64; 2]> = Vec::with_capacity(total * 2);
-    for r in &pts {
+    for r in pts {
         offs.push(verts.len());
         verts.extend(r.iter().map(|q| [q[0] as f64, q[1] as f64]));
     }
@@ -1397,9 +1556,6 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
                     if (o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0) {
                         continue;
                     }
-                    if r1 == r2 {
-                        return None;
-                    }
                     let t = o3 as f64 / (o3 - o4) as f64;
                     let u = o1 as f64 / (o1 - o2) as f64;
                     let v = verts.len();
@@ -1438,44 +1594,68 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
         }
         splits = sorted;
     }
-    // Winding of the other rings at a point (integer test; vertices never lie on other rings'
-    // boundaries). Only rings whose bbox overlaps r's can contain its points.
-    let depth = |r: usize, m: [i64; 2]| {
-        near[r]
-            .iter()
-            .filter(|&&s| {
-                let (b, q) = (bbox[s], &pts[s]);
-                if m[0] < b[0] || m[0] > b[2] || m[1] < b[1] || m[1] > b[3] {
-                    return false;
+    // Winding number of all rings just right of the start of ring r's first edge: at a point P
+    // beside the edge's midpoint M (coordinates doubled to stay integers), P = M + δ·n for the
+    // edge's right normal n and an infinitesimal δ, less the crossings before the midpoint. `None`
+    // if that is undecided (an edge along n through M).
+    let start_winding = |r: usize| -> Option<i32> {
+        let p = &pts[r];
+        let (a, b) = (p[0], p[1]);
+        let m = [a[0] + b[0], a[1] + b[1]];
+        let nrm = [b[1] - a[1], a[0] - b[0]];
+        // Whether a (doubled) y is at most P's.
+        let below = |y: i64| y < m[1] || (y == m[1] && nrm[1] >= 0);
+        // Side of P relative to c -> d: positive left.
+        let side = |c: [i64; 2], d: [i64; 2]| {
+            let (ex, ey) = ((d[0] - c[0]) as i128, (d[1] - c[1]) as i128);
+            let o = 2 * ex * (m[1] - 2 * c[1]) as i128 - 2 * ey * (m[0] - 2 * c[0]) as i128;
+            if o != 0 {
+                o.signum()
+            } else {
+                (ex * nrm[1] as i128 - ey * nrm[0] as i128).signum()
+            }
+        };
+        let mut w = 0;
+        for s in std::iter::once(r).chain(near[r].iter().copied()) {
+            let bb = bbox[s];
+            if m[0] > 2 * bb[2] || m[1] < 2 * bb[1] - 1 || m[1] > 2 * bb[3] + 1 {
+                continue;
+            }
+            let q = &pts[s];
+            let n = q.len();
+            for i in 0..n {
+                let (c, d) = (q[i], q[(i + 1) % n]);
+                let (cb, db) = (below(2 * c[1]), below(2 * d[1]));
+                if cb == db {
+                    continue;
                 }
-                let mut inside = false;
-                let n = q.len();
-                for i in 0..n {
-                    let (a, c) = (q[i], q[(i + n - 1) % n]);
-                    if (a[1] > m[1]) != (c[1] > m[1]) {
-                        // Whether m is left of edge c->a (when a.y > c.y).
-                        let o = orient(c, a, m);
-                        if (o > 0) == (a[1] > c[1]) {
-                            inside = !inside;
-                        }
-                    }
+                match side(c, d) {
+                    0 => return None,
+                    o if cb && o > 0 => w += 1,
+                    o if db && o < 0 => w -= 1,
+                    _ => {}
                 }
-                inside
-            })
-            .map(|&s| sign[s])
-            .sum::<i32>()
+            }
+        }
+        Some(w)
     };
-    // Cut edges at intersections, keep the parts on the boundary, and link start to end. The other
-    // rings' winding is computed at each ring's first point and updated at each intersection. A part
-    // is on the boundary of the union (winding above 0) where the others' winding is 0 beside an
-    // exterior (inside on its left), or 1 beside a hole (inside on its right).
-    let keep: Vec<i32> = sign.iter().map(|&s| if s > 0 { 0 } else { 1 }).collect();
+    // Cut edges at intersections, keep the parts on the boundary, and link start to end. The
+    // winding just right of each part is computed at each ring's start and updated at each
+    // intersection; a part is on the boundary of the area with positive winding where it is 0 (its
+    // left has 1). Self-intersecting rings work too.
     let mut next = vec![usize::MAX; verts.len()];
     let mut kept = 0;
     let mut k = 0;
     for (r, p) in pts.iter().enumerate() {
         let n = p.len();
-        let mut d = depth(r, p[0]);
+        let first = offs[r];
+        let before_mid: i32 = splits[k..]
+            .iter()
+            .take_while(|s| s.0 == first && s.1 < 0.5)
+            .map(|s| s.3)
+            .sum();
+        let start = start_winding(r)? - before_mid;
+        let mut d = start;
         for i in 0..n {
             let e = offs[r] + i;
             let mut u = e;
@@ -1487,7 +1667,7 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
                     }
                     _ => (offs[r] + (i + 1) % n, 0),
                 };
-                if d == keep[r] {
+                if d == 0 {
                     if next[u] != usize::MAX {
                         return None;
                     }
@@ -1501,7 +1681,7 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
                 }
             }
         }
-        if d != depth(r, p[0]) {
+        if d != start {
             return None;
         }
     }
@@ -1722,14 +1902,18 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
                 .collect(),
         };
     // Shrink: per union result, intersect the offset edge lines (i_overlay's outline resolves
-    // overlaps per shape and is slow; this handles 70% of Hokkaido z13 buildings). Only shapes this
-    // cannot handle go to i_overlay.
+    // overlaps per shape and is slow; this handles 70% of Hokkaido z13 buildings). Most of the
+    // rest (splitting at necks, rings meeting, large blocks) take the raw offset; only shapes
+    // neither can handle go to i_overlay (2% of the points of Tokyo z13 buildings).
     let mut shrunk: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(grown.len());
     let mut rest: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
     for shape in grown {
-        match shrink_shape(&shape, dist) {
-            Some(s) => shrunk.push(s),
-            None => rest.push(shape),
+        if let Some(s) = shrink_shape(&shape, dist) {
+            shrunk.push(s);
+        } else if let Some(s) = shrink_raw(&shape, dist) {
+            shrunk.extend(s);
+        } else {
+            rest.push(shape);
         }
     }
     if !rest.is_empty() {
@@ -2823,6 +3007,137 @@ mod tests {
     }
 
     #[test]
+    fn shapes_are_shrunk_raw_like_i_overlay() {
+        use i_overlay::mesh::float::outline::offset::OutlineOffset;
+        use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+        let area = |r: &[[f64; 2]]| {
+            (0..r.len())
+                .map(|i| {
+                    let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f64>()
+                / 2.0
+        };
+        // Total area (holes negative) and number of parts.
+        let measure = |shapes: &[Vec<Vec<[f64; 2]>>]| {
+            let total: f64 = shapes.iter().flatten().map(|r| area(r)).sum();
+            (total, shapes.len())
+        };
+        let check = |shape: Vec<Vec<[f64; 2]>>, dist: f64| {
+            let raw =
+                shrink_raw(&shape, dist).unwrap_or_else(|| panic!("should handle shape {shape:?}"));
+            for s in &raw {
+                assert!(area(&s[0]) > 0.0 && s[1..].iter().all(|h| area(h) < 0.0));
+            }
+            let style = OutlineStyle::new(-dist).line_join(LineJoin::Miter(MITER_MIN_ANGLE));
+            let oriented: Vec<Vec<[f64; 2]>> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    if (area(r) > 0.0) == (i == 0) {
+                        r.clone()
+                    } else {
+                        r.iter().rev().copied().collect()
+                    }
+                })
+                .collect();
+            let slow = vec![oriented]
+                .outline_fixed_scale(&style, OUTLINE_SCALE)
+                .unwrap();
+            let ((a, n), (b, m)) = (measure(&raw), measure(&slow));
+            assert!(n == m && (a - b).abs() < 0.2, "{raw:?} {slow:?}");
+            n
+        };
+        let sq = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]];
+        assert_eq!(check(sq.clone(), 1.0), 1);
+        // Reflex corners (mitred, a sharp one cut), in either orientation.
+        let l = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![l.clone()], 1.0);
+        check(vec![l.iter().rev().copied().collect()], 1.0);
+        let v = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.5, 10.0],
+            [5.0, 5.0],
+            [4.5, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![v], 0.5);
+        // Collinear walls on either side of a notch and of a bump.
+        let notch = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [9.5, 4.0],
+            [9.5, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![notch], 1.0);
+        let bump = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [10.5, 4.0],
+            [10.5, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![bump], 1.0);
+        // Holes grow.
+        let window = vec![
+            sq[0].clone(),
+            vec![[4.0, 4.0], [4.0, 6.0], [6.0, 6.0], [6.0, 4.0]],
+        ];
+        check(window, 1.0);
+        // Splitting at a neck, a U whose arms stay apart, and vanishing (the hole meets the
+        // exterior; the whole shape).
+        let dumbbell = vec![vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [20.0, 4.0],
+            [20.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 10.0],
+            [20.0, 10.0],
+            [20.0, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ]];
+        assert_eq!(check(dumbbell, 1.0), 2);
+        let u = vec![vec![
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 20.0],
+            [20.0, 20.0],
+            [20.0, 6.0],
+            [10.0, 6.0],
+            [10.0, 20.0],
+            [0.0, 20.0],
+        ]];
+        assert_eq!(check(u, 2.0), 1);
+        let thin_wall = vec![
+            sq[0].clone(),
+            vec![[1.5, 1.5], [1.5, 8.5], [8.5, 8.5], [8.5, 1.5]],
+        ];
+        assert_eq!(check(thin_wall, 1.0), 0);
+        assert_eq!(check(sq, 6.0), 0);
+    }
+
+    #[test]
     fn helped_map_keeps_order_and_panics() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
@@ -2973,8 +3288,25 @@ mod tests {
             .collect();
         assert!(block.iter().map(Vec::len).sum::<usize>() > 1000);
         check(block);
-        // Self-intersecting rings and zero-width spikes are left to i_overlay.
-        assert!(union_rings(&[ring(&[[0, 0], [100, 100], [100, 0], [0, 100]])], 0).is_none());
+        // Self-intersecting rings: a bow tie (one lobe has negative winding), a ring winding twice
+        // around part of itself, and one overlapping another ring.
+        check(vec![ring(&[[0, 0], [100, 100], [100, 0], [0, 100]])]);
+        check(vec![ring(&[
+            [0, 0],
+            [300, 0],
+            [300, 300],
+            [100, 300],
+            [100, 100],
+            [200, 100],
+            [200, 200],
+            [0, 200],
+        ])]);
+        check(vec![
+            ring(&[[0, 0], [300, 0], [300, 100], [50, 100], [50, 300], [0, 300]]),
+            ring(&[[20, 20], [400, 50], [20, 80]]),
+            rect(150, 50, 300, 200),
+        ]);
+        // Zero-width spikes are left to i_overlay.
         assert!(
             union_rings(
                 &[ring(&[
