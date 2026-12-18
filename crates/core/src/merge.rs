@@ -1178,7 +1178,7 @@ const RAW_SLIGHT_TURN: f64 = 15.0 * std::f64::consts::PI / 180.0;
 fn shrink_raw(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     let raw = raw_offset(shape, dist, 0)?;
     let boxes: Vec<[i64; 4]> = raw.iter().map(|r| int_bbox(r)).collect();
-    positive_area(&raw, &overlapping(&boxes))
+    positive_area(&raw, &overlapping(&boxes), &mut None)
 }
 
 /// Bbox (`[min x, min y, max x, max y]`) of a ring.
@@ -1448,14 +1448,16 @@ const PERTURB: i64 = 4096;
 /// holes negative) without i_overlay, about 3-5 times faster on z13 buildings (i_overlay's setup
 /// dominates small groups, and its sweep slows on dense blocks of thousands of buildings). Cuts
 /// each edge at intersections and links the parts on the boundary of the area with positive
-/// winding (rings may cross themselves). Returns `None` (leave it to i_overlay) for rings touching
-/// themselves or another ring after the slight growth, or zero-width spikes. The result is
+/// winding (rings may cross themselves). `raw` holds the [`raw_offset`] by `-dist` of each of
+/// `shapes`; rings still touching after the slight growth are perturbed again a few times. Returns
+/// `None` (leave it to i_overlay) for rings that keep touching, or zero-width spikes. The result is
 /// rounded to 1/OUTLINE_SCALE units like i_overlay; exteriors have positive area, holes negative,
 /// and coordinates are divided by OUTLINE_SCALE.
 fn union_rings(
     rings: &[Vec<IntPoint>],
-    raw: &[Vec<[i64; 2]>],
-    seed: usize,
+    shapes: &[Vec<Vec<[f64; 2]>>],
+    raw: Vec<Vec<Vec<[i64; 2]>>>,
+    dist: f64,
 ) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     // Max coordinate such that orientation tests (products of differences) fit in i64 after scaling
     // by PERTURB.
@@ -1469,13 +1471,15 @@ fn union_rings(
         return None;
     }
     // Collinear edges and vertices on edges are common when growing adjacent buildings. Avoid them
-    // by scaling coordinates by PERTURB and growing each ring by a slightly different amount (8-120
-    // in 1/PERTURB units, under 0.002 px). Growing rather than shifting means exactly touching
-    // rings overlap and join.
+    // by scaling coordinates by PERTURB and growing each ring by a slightly different amount (8-519
+    // in 1/PERTURB units, under 0.001 px), spread widely so that a corner of one ring rarely lands
+    // on another's edge. Growing rather than shifting means exactly touching rings overlap and
+    // join.
     // Largest move of a corner relative to the growth (the mitre of a 162° turn, 1 + dot = 0.05).
     const MAX_SHIFT: f64 = 6.324_555_320_336_759;
     // Rings whose bboxes (widened by the growth, under 1 unit) overlap, in positive_area's units;
-    // `raw` rings (already in them) follow `rings`.
+    // `raw` rings (already in them) follow `rings`, widened by RAW_SLACK so that they stay valid
+    // when a shape's offset is perturbed again.
     let wide: Vec<[i64; 4]> = rings
         .iter()
         .map(|r| {
@@ -1491,21 +1495,34 @@ fn union_rings(
                 })
                 .map(|v| v * PERTURB)
         })
-        .chain(raw.iter().map(|r| int_bbox(r)))
+        .chain(raw.iter().flatten().map(|r| {
+            let b = int_bbox(r);
+            [
+                b[0] - RAW_SLACK,
+                b[1] - RAW_SLACK,
+                b[2] + RAW_SLACK,
+                b[3] + RAW_SLACK,
+            ]
+        }))
         .collect();
     let near = overlapping(&wide);
     // Growth per ring. Neighbors growing by the same amount leave aligned walls (common in blocks
     // of buildings) exactly collinear, so take another amount where an earlier neighbor has it.
+    let pick = |k: usize, m: usize| {
+        let h = ((k + m * 211) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        8 + (h >> 55) as i64
+    };
     let mut grow: Vec<i64> = Vec::with_capacity(rings.len());
     for (k, nk) in near.iter().enumerate().take(rings.len()) {
-        let pick = |m: usize| 8 + ((k + seed * 101 + m * 211) * 37 % 449 / 4) as i64;
         let taken = |e: i64| nk.iter().take_while(|&&j| j < k).any(|&j| grow[j] == e);
-        let e = (0..64).map(pick).find(|&e| !taken(e)).unwrap_or(pick(0));
+        let e = (0..64)
+            .map(|m| pick(k, m))
+            .find(|&e| !taken(e))
+            .unwrap_or(pick(k, 0));
         grow.push(e);
     }
-    let mut pts: Vec<Vec<[i64; 2]>> = Vec::with_capacity(rings.len() + raw.len());
-    for (k, r) in rings.iter().enumerate() {
-        let eps = grow[k] as f64;
+    let grow_ring = |r: &[IntPoint], eps: i64| -> Option<Vec<[i64; 2]>> {
+        let eps = eps as f64;
         let n = r.len();
         let unit = |a: IntPoint, b: IntPoint| {
             let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
@@ -1522,7 +1539,7 @@ fn union_rings(
                 return None;
             }
             // The mitre of a sharp corner (narrow notches are common in grown building outlines)
-            // reaches far; limit the move to that of a 162° turn (under 0.2 units). The ring still
+            // reaches far; limit the move to that of a 162° turn (under 0.8 units). The ring still
             // contains the original.
             let k = eps / (1.0 + dot) * (MAX_SHIFT / (2.0 / (1.0 + dot)).sqrt()).min(1.0);
             out.push([
@@ -1530,18 +1547,80 @@ fn union_rings(
                 r[i].y as i64 * PERTURB + ((a[1] + b[1]) * k).round() as i64,
             ]);
         }
-        pts.push(out);
+        Some(out)
+    };
+    let mut pts: Vec<Vec<[i64; 2]>> = Vec::with_capacity(wide.len());
+    for (r, &e) in rings.iter().zip(&grow) {
+        pts.push(grow_ring(r, e)?);
     }
-    pts.extend(raw.iter().cloned());
-    positive_area(&pts, &near)
+    // The shape of each raw ring, and each shape's first ring.
+    let mut owner = Vec::with_capacity(wide.len() - rings.len());
+    let mut first = Vec::with_capacity(raw.len());
+    for (s, r) in raw.into_iter().enumerate() {
+        first.push(pts.len());
+        owner.extend(std::iter::repeat_n(s, r.len()));
+        pts.extend(r);
+    }
+    // Rings may still touch where coordinates coincide exactly (such as walls on one line offset by
+    // the same amount). Perturb one of the two again (alternating) and retry.
+    let mut tries = vec![0; shapes.len()];
+    for attempt in 0..UNION_ATTEMPTS {
+        let mut touching = None;
+        if let Some(u) = positive_area(&pts, &near, &mut touching) {
+            return Some(u);
+        }
+        let (a, b) = touching?;
+        if attempt + 1 == UNION_ATTEMPTS {
+            break;
+        }
+        let r = if attempt % 2 == 0 { b } else { a };
+        if r < rings.len() {
+            let taken =
+                |e: i64| e == grow[r] || near[r].iter().any(|&j| j < rings.len() && grow[j] == e);
+            let e = (64..128)
+                .map(|m| pick(r, m + attempt * 64))
+                .find(|&e| !taken(e))?;
+            grow[r] = e;
+            pts[r] = grow_ring(&rings[r], e)?;
+        } else {
+            let s = owner[r - rings.len()];
+            tries[s] += 1;
+            let new = raw_offset(&shapes[s], -dist, raw_salt(s, tries[s]))?;
+            for (i, ring) in new.into_iter().enumerate() {
+                let (b, w) = (int_bbox(&ring), wide[first[s] + i]);
+                if b[0] < w[0] || b[1] < w[1] || b[2] > w[2] || b[3] > w[3] {
+                    return None;
+                }
+                pts[first[s] + i] = ring;
+            }
+        }
+    }
+    None
+}
+
+/// How often [`union_rings`] perturbs touching rings again before giving up.
+const UNION_ATTEMPTS: usize = 6;
+
+/// Slack around raw offset rings' bboxes in [`union_rings`], in [`positive_area`]'s units (1
+/// extent unit): another perturbation moves corners far less (the perturbation's 1031 units
+/// spread over a mitre of a 5° turn are about 12k).
+const RAW_SLACK: i64 = OUTLINE_SCALE as i64 * PERTURB;
+
+/// The salt of [`raw_offset`] for shape `k` of a group in its `attempt`th perturbation.
+fn raw_salt(k: usize, attempt: usize) -> usize {
+    1 + k * 13 + attempt * 0x10_0000
 }
 
 /// The boundary of where `pts` (rings in 1/(OUTLINE_SCALE·PERTURB) units, perturbed so that no
 /// vertex lies on another edge) wind positively, as shapes (exterior positive, holes negative)
 /// rounded to 1/OUTLINE_SCALE units and in extent units. `near[r]` lists the rings whose bbox may
 /// meet ring r's, ascending. Rings may cross themselves and each other. `None` where an edge
-/// touches another or a corner reverses.
-fn positive_area(pts: &[Vec<[i64; 2]>], near: &[Vec<usize>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+/// touches another (then `touching` names their rings) or a corner reverses.
+fn positive_area(
+    pts: &[Vec<[i64; 2]>],
+    near: &[Vec<usize>],
+    touching: &mut Option<(usize, usize)>,
+) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     let total: usize = pts.iter().map(Vec::len).sum();
     let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
     let orient = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
@@ -1600,7 +1679,11 @@ fn positive_area(pts: &[Vec<[i64; 2]>], near: &[Vec<usize>]) -> Option<Vec<Vec<V
         if r1 == r2 && (j == i + 1 || (i == 0 && j == n1 - 1)) {
             // Adjacent edges share one point; leave reversing or collinear continuations to
             // i_overlay.
-            return ((if j == i + 1 { o2 } else { o1 }) != 0).then_some(());
+            if (if j == i + 1 { o2 } else { o1 }) == 0 {
+                *touching = Some((r1, r1));
+                return None;
+            }
+            return Some(());
         }
         let (o3, o4) = (orient(c, d, a), orient(c, d, b));
         if o1 == 0 || o2 == 0 || o3 == 0 || o4 == 0 {
@@ -1618,7 +1701,11 @@ fn positive_area(pts: &[Vec<[i64; 2]>], near: &[Vec<usize>]) -> Option<Vec<Vec<V
                 || (o2 == 0 && on(d, a, b))
                 || (o3 == 0 && on(a, c, d))
                 || (o4 == 0 && on(b, c, d));
-            return (!touch).then_some(());
+            if touch {
+                *touching = Some((r1, r2));
+                return None;
+            }
+            return Some(());
         }
         if (o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0) {
             return Some(());
@@ -2019,16 +2106,15 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
     }
     // The others grow by their raw offset, which the union resolves (rings winding over themselves
     // included); i_overlay grows only those it cannot handle.
-    let mut raw: Vec<Vec<[i64; 2]>> = Vec::new();
+    let mut raw: Vec<Vec<Vec<[i64; 2]>>> = Vec::new();
     let mut raw_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
     let mut slow: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-    // Perturbed differently per polygon (and per attempt), so that walls of neighbors on one line
-    // are not offset onto one line.
-    let salt = |k: usize, seed: usize| 1 + k * 13 + seed * 5;
     for shape in rest {
-        match raw_offset(&shape, -dist, salt(raw_shapes.len(), 0)) {
+        // Perturbed differently per polygon, so that walls of neighbors on one line are not
+        // offset onto one line.
+        match raw_offset(&shape, -dist, raw_salt(raw_shapes.len(), 0)) {
             Some(r) => {
-                raw.extend(r);
+                raw.push(r);
                 raw_shapes.push(shape);
             }
             None => slow.push(shape),
@@ -2045,14 +2131,7 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
     // Union the grown polygons with union_rings (all but 0.4% of Tokyo z13 building groups). For
     // the rest, i_overlay's Frag solver is faster for groups with many points (dense blocks), the
     // default for smaller ones.
-    let united = union_rings(&grown, &raw, 0).or_else(|| {
-        let raw: Vec<Vec<[i64; 2]>> = raw_shapes
-            .iter()
-            .enumerate()
-            .flat_map(|(k, s)| raw_offset(s, -dist, salt(k, 1)).unwrap_or_default())
-            .collect();
-        union_rings(&grown, &raw, 1)
-    });
+    let united = union_rings(&grown, &raw_shapes, raw, dist);
     let grown: Vec<Vec<Vec<[f64; 2]>>> = match united {
         Some(u) => u,
         None => {
@@ -3212,8 +3291,8 @@ mod tests {
         let check = |shape: Vec<Vec<[f64; 2]>>, dist: f64| {
             let raw = raw_offset(&shape, -dist, 1)
                 .unwrap_or_else(|| panic!("should handle shape {shape:?}"));
-            let fast =
-                union_rings(&[], &raw, 0).unwrap_or_else(|| panic!("should unite shape {shape:?}"));
+            let fast = union_rings(&[], std::slice::from_ref(&shape), vec![raw], dist)
+                .unwrap_or_else(|| panic!("should unite shape {shape:?}"));
             let style = OutlineStyle::new(dist).line_join(LineJoin::Miter(MITER_MIN_ANGLE));
             let oriented: Vec<Vec<[f64; 2]>> = shape
                 .iter()
@@ -3458,7 +3537,7 @@ mod tests {
             v
         };
         let check = |rings: Vec<Vec<IntPoint>>| {
-            let fast = union_rings(&rings, &[], 0)
+            let fast = union_rings(&rings, &[], Vec::new(), 0.0)
                 .unwrap_or_else(|| panic!("should handle rings {rings:?}"));
             let slow: Vec<Vec<Vec<[f64; 2]>>> = Overlay::new(16)
                 .simplify_source(&rings, FillRule::Positive)
@@ -3591,7 +3670,8 @@ mod tests {
                     [0, 100]
                 ])],
                 &[],
-                0
+                Vec::new(),
+                0.0
             )
             .is_none()
         );
