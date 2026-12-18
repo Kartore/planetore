@@ -1361,6 +1361,59 @@ fn overlapping(boxes: &[[i64; 4]]) -> Vec<Vec<usize>> {
     near
 }
 
+/// A ring's edges ordered by their least x, to find those meeting a box.
+#[derive(Clone)]
+struct EdgeIndex {
+    /// Edge bboxes (`[min x, min y, max x, max y]`) and edge numbers, by min x.
+    edges: Vec<([i64; 4], usize)>,
+    /// Widest edge.
+    width: i64,
+}
+
+impl EdgeIndex {
+    fn new(ring: &[[i64; 2]]) -> EdgeIndex {
+        let n = ring.len();
+        let mut edges: Vec<([i64; 4], usize)> = (0..n)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                (
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[0].max(b[0]),
+                        a[1].max(b[1]),
+                    ],
+                    i,
+                )
+            })
+            .collect();
+        edges.sort_unstable_by_key(|e| e.0[0]);
+        let width = edges.iter().map(|e| e.0[2] - e.0[0]).max().unwrap_or(0);
+        EdgeIndex { edges, width }
+    }
+
+    /// Appends the edges whose bbox meets `b` (touching included), ascending.
+    fn find(&self, b: [i64; 4], out: &mut Vec<usize>) {
+        let from = self
+            .edges
+            .partition_point(|e| e.0[0] < b[0].saturating_sub(self.width));
+        let start = out.len();
+        for (e, i) in &self.edges[from..] {
+            if e[0] > b[2] {
+                break;
+            }
+            if e[2] >= b[0] && e[1] <= b[3] && b[1] <= e[3] {
+                out.push(*i);
+            }
+        }
+        out[start..].sort_unstable();
+    }
+}
+
+/// Points from which [`positive_area`] finds a ring's crossings by a sweep or an [`EdgeIndex`]
+/// rather than testing all pairs of edges.
+const SWEEP_MIN_POINTS: usize = 64;
+
 /// Scale of [`positive_area`]'s coordinates over 1/OUTLINE_SCALE units.
 const PERTURB: i64 = 4096;
 
@@ -1493,82 +1546,142 @@ fn positive_area(pts: &[Vec<[i64; 2]>], near: &[Vec<usize>]) -> Option<Vec<Vec<V
     // Intersections: (edge, position along it, vertex, change in the other ring's winding: +1
     // passing to the left of its edge, -1 to the right).
     let mut splits: Vec<(usize, f64, usize, i32)> = Vec::new();
+    let ebox = |a: [i64; 2], b: [i64; 2]| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+        ]
+    };
+    // Tests edge i of ring r1 against edge j of ring r2 (i < j in one ring), whose bboxes
+    // overlap, recording a crossing. `None` where they touch.
+    let mut test = |r1: usize, i: usize, r2: usize, j: usize| -> Option<()> {
+        let (p1, p2) = (&pts[r1], &pts[r2]);
+        let n1 = p1.len();
+        let (a, b) = (p1[i], p1[(i + 1) % n1]);
+        let (c, d) = (p2[j], p2[(j + 1) % p2.len()]);
+        let (o1, o2) = (orient(a, b, c), orient(a, b, d));
+        if r1 == r2 && (j == i + 1 || (i == 0 && j == n1 - 1)) {
+            // Adjacent edges share one point; leave reversing or collinear continuations to
+            // i_overlay.
+            return ((if j == i + 1 { o2 } else { o1 }) != 0).then_some(());
+        }
+        let (o3, o4) = (orient(c, d, a), orient(c, d, b));
+        if o1 == 0 || o2 == 0 || o3 == 0 || o4 == 0 {
+            // A zero puts an endpoint on the other edge's line. Segments meet only crossing
+            // properly (all nonzero) or with an endpoint on the other segment: leave touching to
+            // i_overlay, and go on when the point lies beyond the segment (such as walls on one
+            // line on either side of a notch).
+            let on = |p: [i64; 2], q: [i64; 2], r: [i64; 2]| {
+                p[0] >= q[0].min(r[0])
+                    && p[0] <= q[0].max(r[0])
+                    && p[1] >= q[1].min(r[1])
+                    && p[1] <= q[1].max(r[1])
+            };
+            let touch = (o1 == 0 && on(c, a, b))
+                || (o2 == 0 && on(d, a, b))
+                || (o3 == 0 && on(a, c, d))
+                || (o4 == 0 && on(b, c, d));
+            return (!touch).then_some(());
+        }
+        if (o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0) {
+            return Some(());
+        }
+        let t = o3 as f64 / (o3 - o4) as f64;
+        let u = o1 as f64 / (o1 - o2) as f64;
+        let v = verts.len();
+        verts.push([
+            a[0] as f64 + t * (b[0] - a[0]) as f64,
+            a[1] as f64 + t * (b[1] - a[1]) as f64,
+        ]);
+        // Rings have positive area, so crossing to the left of the other edge enters the other
+        // ring.
+        splits.push((offs[r1] + i, t, v, if o4 > 0 { 1 } else { -1 }));
+        splits.push((offs[r2] + j, u, v, if o2 > 0 { 1 } else { -1 }));
+        Some(())
+    };
+    let mut boxes: Vec<[i64; 4]> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    // Large rings' edges by x, built when first needed.
+    let mut xindex: Vec<Option<EdgeIndex>> = vec![None; pts.len()];
+    fn index<'a>(
+        r: usize,
+        xindex: &'a mut [Option<EdgeIndex>],
+        pts: &[Vec<[i64; 2]>],
+    ) -> &'a EdgeIndex {
+        xindex[r].get_or_insert_with(|| EdgeIndex::new(&pts[r]))
+    }
+    let (mut found, mut js) = (Vec::new(), Vec::new());
     for (r1, p1) in pts.iter().enumerate() {
         let n1 = p1.len();
         // The ring itself, then overlapping later rings (the order of a scan over all pairs, which
         // numbers the intersections and so decides where output rings start).
-        let later = near[r1].iter().copied().filter(|&r2| r2 > r1);
-        for r2 in std::iter::once(r1).chain(later) {
-            let p2 = &pts[r2];
-            let n2 = p2.len();
-            for i in 0..n1 {
-                let (a, b) = (p1[i], p1[(i + 1) % n1]);
-                let eb = [
-                    a[0].min(b[0]),
-                    a[1].min(b[1]),
-                    a[0].max(b[0]),
-                    a[1].max(b[1]),
-                ];
-                if r1 != r2 && apart(eb, bbox[r2]) {
-                    continue;
+        if n1 >= SWEEP_MIN_POINTS {
+            // Large rings (offsets of dense blocks) against themselves: pairs of edges whose
+            // bboxes overlap from a sweep over x, in scan order.
+            boxes.clear();
+            boxes.extend((0..n1).map(|i| ebox(p1[i], p1[(i + 1) % n1])));
+            order.clear();
+            order.extend(0..n1);
+            order.sort_unstable_by_key(|&i| boxes[i][0]);
+            active.clear();
+            pairs.clear();
+            for &i in &order {
+                let b = boxes[i];
+                active.retain(|&j| boxes[j][2] >= b[0]);
+                for &j in &active {
+                    let c = boxes[j];
+                    if c[1] <= b[3] && b[1] <= c[3] {
+                        pairs.push((i.min(j), i.max(j)));
+                    }
                 }
-                for j in if r1 == r2 { i + 1 } else { 0 }..n2 {
-                    let (c, d) = (p2[j], p2[(j + 1) % n2]);
-                    let fb = [
-                        c[0].min(d[0]),
-                        c[1].min(d[1]),
-                        c[0].max(d[0]),
-                        c[1].max(d[1]),
-                    ];
-                    if apart(eb, fb) {
-                        continue;
+                active.push(i);
+            }
+            pairs.sort_unstable();
+            for &(i, j) in &pairs {
+                test(r1, i, r1, j)?;
+            }
+        } else {
+            for i in 0..n1 {
+                let eb = ebox(p1[i], p1[(i + 1) % n1]);
+                for j in i + 1..n1 {
+                    if !apart(eb, ebox(p1[j], p1[(j + 1) % n1])) {
+                        test(r1, i, r1, j)?;
                     }
-                    let (o1, o2) = (orient(a, b, c), orient(a, b, d));
-                    if r1 == r2 && (j == i + 1 || (i == 0 && j == n1 - 1)) {
-                        // Adjacent edges share one point; leave reversing or collinear
-                        // continuations to i_overlay.
-                        if (if j == i + 1 { o2 } else { o1 }) == 0 {
-                            return None;
-                        }
-                        continue;
-                    }
-                    let (o3, o4) = (orient(c, d, a), orient(c, d, b));
-                    if o1 == 0 || o2 == 0 || o3 == 0 || o4 == 0 {
-                        // A zero puts an endpoint on the other edge's line. Segments meet only
-                        // crossing properly (all nonzero) or with an endpoint on the other segment:
-                        // leave touching to i_overlay, and go on when the point lies beyond the
-                        // segment (such as walls on one line on either side of a notch).
-                        let on = |p: [i64; 2], q: [i64; 2], r: [i64; 2]| {
-                            p[0] >= q[0].min(r[0])
-                                && p[0] <= q[0].max(r[0])
-                                && p[1] >= q[1].min(r[1])
-                                && p[1] <= q[1].max(r[1])
-                        };
-                        if (o1 == 0 && on(c, a, b))
-                            || (o2 == 0 && on(d, a, b))
-                            || (o3 == 0 && on(a, c, d))
-                            || (o4 == 0 && on(b, c, d))
-                        {
-                            return None;
-                        }
-                        continue;
-                    }
-                    if (o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0) {
-                        continue;
-                    }
-                    let t = o3 as f64 / (o3 - o4) as f64;
-                    let u = o1 as f64 / (o1 - o2) as f64;
-                    let v = verts.len();
-                    verts.push([
-                        a[0] as f64 + t * (b[0] - a[0]) as f64,
-                        a[1] as f64 + t * (b[1] - a[1]) as f64,
-                    ]);
-                    // Rings have positive area, so crossing to the left of the other edge enters
-                    // the other ring.
-                    splits.push((offs[r1] + i, t, v, if o4 > 0 { 1 } else { -1 }));
-                    splits.push((offs[r2] + j, u, v, if o2 > 0 { 1 } else { -1 }));
                 }
             }
+        }
+        for r2 in near[r1].iter().copied().filter(|&r2| r2 > r1) {
+            let p2 = &pts[r2];
+            let n2 = p2.len();
+            // Edges of r1 meeting r2's bbox, ascending.
+            let mut is = std::mem::take(&mut found);
+            is.clear();
+            if n1 >= SWEEP_MIN_POINTS {
+                index(r1, &mut xindex, pts).find(bbox[r2], &mut is);
+            } else {
+                is.extend((0..n1).filter(|&i| !apart(ebox(p1[i], p1[(i + 1) % n1]), bbox[r2])));
+            }
+            for &i in &is {
+                let eb = ebox(p1[i], p1[(i + 1) % n1]);
+                if n2 >= SWEEP_MIN_POINTS {
+                    js.clear();
+                    index(r2, &mut xindex, pts).find(eb, &mut js);
+                    for &j in &js {
+                        test(r1, i, r2, j)?;
+                    }
+                } else {
+                    for j in 0..n2 {
+                        if !apart(eb, ebox(p2[j], p2[(j + 1) % n2])) {
+                            test(r1, i, r2, j)?;
+                        }
+                    }
+                }
+            }
+            found = is;
         }
     }
     // Order by edge, then position along it: bucket by edge (a few splits each), then sort.
