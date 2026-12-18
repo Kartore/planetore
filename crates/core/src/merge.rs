@@ -1171,23 +1171,61 @@ const RAW_SLIGHT_TURN: f64 = 15.0 * std::f64::consts::PI / 180.0;
 
 /// Shrinks a union result (exterior and holes, open rings) like [`shrink_shape`] for the shapes it
 /// leaves: large ones, ones splitting at a neck, rings meeting. Each ring is replaced by its raw
-/// offset (Clipper's method): offset edges joined by the mitre at corners turning away from the
-/// offset and through the original corner at ones turning into it, so the region swept by each
-/// edge is a full strip. Where the raw rings wind positively is the shrunk shape, found by
+/// offset ([`raw_offset`]); where the raw rings wind positively is the shrunk shape, found by
 /// [`positive_area`]. `None` where that cannot handle it. Unlike offset_ring, edges reversing
 /// between a reflex and a convex corner are kept, so tiny zigzags (from rounding the union) can
 /// cut a longer mitre notch, as i_overlay's do at notches.
 fn shrink_raw(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    let raw = raw_offset(shape, dist, 0)?;
+    let boxes: Vec<[i64; 4]> = raw.iter().map(|r| int_bbox(r)).collect();
+    positive_area(&raw, &overlapping(&boxes))
+}
+
+/// Bbox (`[min x, min y, max x, max y]`) of a ring.
+fn int_bbox(r: &[[i64; 2]]) -> [i64; 4] {
+    r.iter()
+        .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| {
+            [
+                b[0].min(q[0]),
+                b[1].min(q[1]),
+                b[2].max(q[0]),
+                b[3].max(q[1]),
+            ]
+        })
+}
+
+/// A perturbation for corner or edge `k` of a raw offset, 8 to 1031 in [`positive_area`]'s units
+/// (under 0.02 extent units): spread widely so that walls of neighbors on one line (and on 45°
+/// lines, common in rounded small buildings) rarely end up on one line or touching.
+fn perturbation(k: usize, kind: u64) -> f64 {
+    let h = (k as u64 ^ kind << 40).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (8 + (h >> 54)) as f64
+}
+
+/// Turns under this away from a growing offset join the offset edge ends directly, like
+/// i_overlay (see [`grow_convex_ring`]).
+const RAW_BEVEL_TURN: f64 = 5.0 * std::f64::consts::PI / 180.0;
+
+/// The raw offset (Clipper's method) of each ring of a shape (exterior and holes; open or closed
+/// rings) by `dist` inward (negative: outward), in [`positive_area`]'s units: offset edges joined
+/// by the mitre at corners turning away from the offset (cut at sharp ones) and through the
+/// original corner at ones turning into it, so the region swept by each edge is a full strip.
+/// Where the result winds positively is the offset shape. `salt` varies the perturbation. `None`
+/// for degenerate rings or reversing corners.
+fn raw_offset(shape: &[Vec<[f64; 2]>], dist: f64, salt: usize) -> Option<Vec<Vec<[i64; 2]>>> {
     let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
     let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
     let sharp = -MITER_MIN_ANGLE.cos();
     let clip = 1.0 / (MITER_MIN_ANGLE / 2.0).tan();
     let slight = RAW_SLIGHT_TURN.cos();
+    let bevel = RAW_BEVEL_TURN.cos();
+    // 1 offsetting to the left (inward), -1 to the right.
+    let side = dist.signum();
     // positive_area's units over extent units.
     let scale = OUTLINE_SCALE * PERTURB as f64;
     let max = (1i64 << 17) * PERTURB;
     let mut raw: Vec<Vec<[i64; 2]>> = Vec::with_capacity(shape.len());
-    let mut corners = 0usize;
+    let mut corners = salt * 7;
     for (ri, ring) in shape.iter().enumerate() {
         let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
         for &q in ring {
@@ -1233,11 +1271,11 @@ fn shrink_raw(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<Vec<[f64; 2]
                 extra[prev]
             } else {
                 corners += 1;
-                (8 + corners * 53 % 109) as f64 / scale
+                perturbation(corners, 0) / scale
             };
         }
         let off = |i: usize, p: [f64; 2]| {
-            let t = dist + extra[i];
+            let t = dist + side * extra[i];
             [p[0] - u[i][1] * t, p[1] + u[i][0] * t]
         };
         let mut out: Vec<[i64; 2]> = Vec::with_capacity(n * 2);
@@ -1256,24 +1294,27 @@ fn shrink_raw(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<Vec<[f64; 2]
             let (c, d) = (cross(u[i], u[k]), dot(u[i], u[k]));
             let p = pts[k];
             let (e, s) = (off(i, p), off(k, p));
-            let ok = if c > 0.0 && d <= slight {
+            let ok = if c * side > 0.0 && d <= slight {
                 // Into the offset: through the corner, moved out by a few units of the
                 // perturbation (different per corner) so that such detours along one wall are
                 // not collinear.
                 corners += 1;
-                let m = (8 + corners * 37 % 113) as f64 / scale;
+                let m = perturbation(corners, 1) / scale;
                 let q = [
                     p[0] + (u[i][0] - u[k][0]) * m,
                     p[1] + (u[i][1] - u[k][1]) * m,
                 ];
                 push(e) && push(q) && push(s)
-            } else if c < 0.0 && d < sharp {
+            } else if c * side < 0.0 && d < sharp {
                 // Sharp corner away from the offset: mitre cut at clip * dist from the corner.
-                let t = clip * dist;
+                let t = clip * dist.abs();
                 push([e[0] + u[i][0] * t, e[1] + u[i][1] * t])
                     && push([s[0] - u[k][0] * t, s[1] - u[k][1] * t])
             } else if c.abs() < 1e-12 {
                 d >= 0.0 && push(e) && push(s)
+            } else if side < 0.0 && c * side < 0.0 && d > bevel {
+                // Growing: join the ends of a slight turn directly.
+                push(e) && push(s)
             } else {
                 // Mitre: where the offset lines meet.
                 let t = cross([s[0] - e[0], s[1] - e[1]], u[k]) / c;
@@ -1291,21 +1332,7 @@ fn shrink_raw(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<Vec<[f64; 2]
         }
         raw.push(out);
     }
-    let boxes: Vec<[i64; 4]> = raw
-        .iter()
-        .map(|r| {
-            r.iter()
-                .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| {
-                    [
-                        b[0].min(q[0]),
-                        b[1].min(q[1]),
-                        b[2].max(q[0]),
-                        b[3].max(q[1]),
-                    ]
-                })
-        })
-        .collect();
-    positive_area(&raw, &overlapping(&boxes))
+    Some(raw)
 }
 
 /// Squared distance from point p to segment ab.
@@ -1425,7 +1452,11 @@ const PERTURB: i64 = 4096;
 /// themselves or another ring after the slight growth, or zero-width spikes. The result is
 /// rounded to 1/OUTLINE_SCALE units like i_overlay; exteriors have positive area, holes negative,
 /// and coordinates are divided by OUTLINE_SCALE.
-fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+fn union_rings(
+    rings: &[Vec<IntPoint>],
+    raw: &[Vec<[i64; 2]>],
+    seed: usize,
+) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     // Max coordinate such that orientation tests (products of differences) fit in i64 after scaling
     // by PERTURB.
     const MAX_COORD: i32 = 1 << 17;
@@ -1443,7 +1474,8 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
     // rings overlap and join.
     // Largest move of a corner relative to the growth (the mitre of a 162° turn, 1 + dot = 0.05).
     const MAX_SHIFT: f64 = 6.324_555_320_336_759;
-    // Rings whose bboxes (widened by the growth, under 1 unit) overlap.
+    // Rings whose bboxes (widened by the growth, under 1 unit) overlap, in positive_area's units;
+    // `raw` rings (already in them) follow `rings`.
     let wide: Vec<[i64; 4]> = rings
         .iter()
         .map(|r| {
@@ -1457,19 +1489,21 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
                         b[3].max(y + 1),
                     ]
                 })
+                .map(|v| v * PERTURB)
         })
+        .chain(raw.iter().map(|r| int_bbox(r)))
         .collect();
     let near = overlapping(&wide);
     // Growth per ring. Neighbors growing by the same amount leave aligned walls (common in blocks
     // of buildings) exactly collinear, so take another amount where an earlier neighbor has it.
     let mut grow: Vec<i64> = Vec::with_capacity(rings.len());
-    for (k, nk) in near.iter().enumerate() {
+    for (k, nk) in near.iter().enumerate().take(rings.len()) {
         let pick = |m: usize| 8 + ((k + seed * 101 + m * 211) * 37 % 449 / 4) as i64;
         let taken = |e: i64| nk.iter().take_while(|&&j| j < k).any(|&j| grow[j] == e);
         let e = (0..64).map(pick).find(|&e| !taken(e)).unwrap_or(pick(0));
         grow.push(e);
     }
-    let mut pts: Vec<Vec<[i64; 2]>> = Vec::with_capacity(rings.len());
+    let mut pts: Vec<Vec<[i64; 2]>> = Vec::with_capacity(rings.len() + raw.len());
     for (k, r) in rings.iter().enumerate() {
         let eps = grow[k] as f64;
         let n = r.len();
@@ -1498,6 +1532,7 @@ fn union_rings(rings: &[Vec<IntPoint>], seed: usize) -> Option<Vec<Vec<Vec<[f64;
         }
         pts.push(out);
     }
+    pts.extend(raw.iter().cloned());
     positive_area(&pts, &near)
 }
 
@@ -1944,8 +1979,8 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
             .unwrap_or_else(|_| shapes.outline(&style))
     };
     // Grow: convex hole-free polygons (most buildings) just need their corners pushed out, so
-    // compute them here. i_overlay's outline resolves overlaps per contour and is slow for many
-    // small polygons.
+    // compute them here. (i_overlay's outline resolves overlaps per contour and is slow for many
+    // small polygons.)
     let mut grown: Vec<Vec<IntPoint>> = Vec::new();
     let mut rest: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
     let to_int = |q: [f64; 2]| {
@@ -1959,6 +1994,9 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
             && let Some(g) = grow_convex_ring(ring, dist)
         {
             grown.push(g.into_iter().map(to_int).collect());
+            continue;
+        }
+        if p.first().is_none_or(|r| r.len() < 4) {
             continue;
         }
         // i_overlay contours are open (first point not repeated). Pass exteriors positive and holes
@@ -1979,9 +2017,26 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
                 .collect(),
         );
     }
-    if !rest.is_empty() {
+    // The others grow by their raw offset, which the union resolves (rings winding over themselves
+    // included); i_overlay grows only those it cannot handle.
+    let mut raw: Vec<Vec<[i64; 2]>> = Vec::new();
+    let mut raw_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let mut slow: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    // Perturbed differently per polygon (and per attempt), so that walls of neighbors on one line
+    // are not offset onto one line.
+    let salt = |k: usize, seed: usize| 1 + k * 13 + seed * 5;
+    for shape in rest {
+        match raw_offset(&shape, -dist, salt(raw_shapes.len(), 0)) {
+            Some(r) => {
+                raw.extend(r);
+                raw_shapes.push(shape);
+            }
+            None => slow.push(shape),
+        }
+    }
+    if !slow.is_empty() {
         grown.extend(
-            outline(&rest, dist)
+            outline(&slow, dist)
                 .into_iter()
                 .flatten()
                 .map(|c| c.into_iter().map(to_int).collect()),
@@ -1990,16 +2045,32 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
     // Union the grown polygons with union_rings (all but 0.4% of Tokyo z13 building groups). For
     // the rest, i_overlay's Frag solver is faster for groups with many points (dense blocks), the
     // default for smaller ones.
-    let points: usize = grown.iter().map(Vec::len).sum();
-    let solver = if points >= FRAG_MIN_POINTS {
-        Solver::FRAG
-    } else {
-        Solver::AUTO
-    };
-    let grown: Vec<Vec<Vec<[f64; 2]>>> =
-        match union_rings(&grown, 0).or_else(|| union_rings(&grown, 1)) {
-            Some(u) => u,
-            None => Overlay::new_custom(grown.len(), Default::default(), solver)
+    let united = union_rings(&grown, &raw, 0).or_else(|| {
+        let raw: Vec<Vec<[i64; 2]>> = raw_shapes
+            .iter()
+            .enumerate()
+            .flat_map(|(k, s)| raw_offset(s, -dist, salt(k, 1)).unwrap_or_default())
+            .collect();
+        union_rings(&grown, &raw, 1)
+    });
+    let grown: Vec<Vec<Vec<[f64; 2]>>> = match united {
+        Some(u) => u,
+        None => {
+            if !raw_shapes.is_empty() {
+                grown.extend(
+                    outline(&raw_shapes, dist)
+                        .into_iter()
+                        .flatten()
+                        .map(|c| c.into_iter().map(to_int).collect()),
+                );
+            }
+            let points: usize = grown.iter().map(Vec::len).sum();
+            let solver = if points >= FRAG_MIN_POINTS {
+                Solver::FRAG
+            } else {
+                Solver::AUTO
+            };
+            Overlay::new_custom(grown.len(), Default::default(), solver)
                 .simplify_source(&grown, FillRule::Positive)
                 .into_iter()
                 .map(|shape| {
@@ -2012,8 +2083,9 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
                         })
                         .collect()
                 })
-                .collect(),
-        };
+                .collect()
+        }
+    };
     // Shrink: per union result, intersect the offset edge lines (i_overlay's outline resolves
     // overlaps per shape and is slow; this handles 70% of Hokkaido z13 buildings). Most of the
     // rest (splitting at necks, rings meeting, large blocks) take the raw offset; only shapes
@@ -3120,6 +3192,93 @@ mod tests {
     }
 
     #[test]
+    fn shapes_are_grown_raw_like_i_overlay() {
+        use i_overlay::mesh::float::outline::offset::OutlineOffset;
+        use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+        let area = |r: &[[f64; 2]]| {
+            (0..r.len())
+                .map(|i| {
+                    let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f64>()
+                / 2.0
+        };
+        let measure = |shapes: &[Vec<Vec<[f64; 2]>>]| {
+            let total: f64 = shapes.iter().flatten().map(|r| area(r)).sum();
+            (total, shapes.len())
+        };
+        // Grown by raw_offset and united by union_rings, as grow_and_shrink does.
+        let check = |shape: Vec<Vec<[f64; 2]>>, dist: f64| {
+            let raw = raw_offset(&shape, -dist, 1)
+                .unwrap_or_else(|| panic!("should handle shape {shape:?}"));
+            let fast =
+                union_rings(&[], &raw, 0).unwrap_or_else(|| panic!("should unite shape {shape:?}"));
+            let style = OutlineStyle::new(dist).line_join(LineJoin::Miter(MITER_MIN_ANGLE));
+            let oriented: Vec<Vec<[f64; 2]>> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    if (area(r) > 0.0) == (i == 0) {
+                        r.clone()
+                    } else {
+                        r.iter().rev().copied().collect()
+                    }
+                })
+                .collect();
+            let slow = vec![oriented]
+                .outline_fixed_scale(&style, OUTLINE_SCALE)
+                .unwrap();
+            let ((a, n), (b, m)) = (measure(&fast), measure(&slow));
+            assert!(n == m && (a - b).abs() < 0.3, "{fast:?} {slow:?}");
+            fast
+        };
+        // Reflex corners (through the corner), either orientation, a closed ring.
+        let l = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![l.clone()], 1.0);
+        check(vec![l.iter().rev().copied().collect()], 1.0);
+        let mut closed = l.clone();
+        closed.push(l[0]);
+        check(vec![closed], 1.0);
+        // A sharp corner is cut; a narrow notch fills in.
+        let spike = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.0, 1.0],
+            [0.0, 10.0],
+        ];
+        check(vec![spike], 0.5);
+        let notch = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [5.0, 4.0],
+            [5.0, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        assert_eq!(check(vec![notch], 1.0)[0].len(), 1);
+        // Courtyards shrink, small ones vanish.
+        let sq = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+        let yard = vec![
+            sq.clone(),
+            vec![[5.0, 5.0], [5.0, 15.0], [15.0, 15.0], [15.0, 5.0]],
+        ];
+        assert_eq!(check(yard, 1.0)[0].len(), 2);
+        let small = vec![sq, vec![[9.0, 9.0], [9.0, 11.0], [11.0, 11.0], [11.0, 9.0]]];
+        assert_eq!(check(small, 1.5)[0].len(), 1);
+    }
+
+    #[test]
     fn shapes_are_shrunk_raw_like_i_overlay() {
         use i_overlay::mesh::float::outline::offset::OutlineOffset;
         use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
@@ -3299,8 +3458,8 @@ mod tests {
             v
         };
         let check = |rings: Vec<Vec<IntPoint>>| {
-            let fast =
-                union_rings(&rings, 0).unwrap_or_else(|| panic!("should handle rings {rings:?}"));
+            let fast = union_rings(&rings, &[], 0)
+                .unwrap_or_else(|| panic!("should handle rings {rings:?}"));
             let slow: Vec<Vec<Vec<[f64; 2]>>> = Overlay::new(16)
                 .simplify_source(&rings, FillRule::Positive)
                 .into_iter()
@@ -3431,6 +3590,7 @@ mod tests {
                     [50, 100],
                     [0, 100]
                 ])],
+                &[],
                 0
             )
             .is_none()
