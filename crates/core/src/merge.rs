@@ -1363,24 +1363,66 @@ fn point_in_ring_f(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
     inside
 }
 
-/// For each bbox (`[min x, min y, max x, max y]`), the others it overlaps, ascending: a sweep over
-/// x, as dense blocks group thousands of rings.
+/// For each bbox (`[min x, min y, max x, max y]`), the others it overlaps, ascending: sweeps over
+/// x in bands of y, as dense blocks group thousands of rings (a sweep over the whole height keeps
+/// hundreds of them active).
 fn overlapping(boxes: &[[i64; 4]]) -> Vec<Vec<usize>> {
     let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
-    let mut near: Vec<Vec<usize>> = vec![Vec::new(); boxes.len()];
-    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    let n = boxes.len();
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
+    if n < 2 {
+        return near;
+    }
+    let lo = boxes.iter().map(|b| b[1]).min().unwrap_or(0);
+    let hi = boxes.iter().map(|b| b[3]).max().unwrap_or(0);
+    // About as many bands as rings along y in a square block.
+    let bands = (n.isqrt() / 2).clamp(1, 256) as i64;
+    let span = hi - lo + 1;
+    let band = |y: i64| ((y - lo) as i128 * bands as i128 / span as i128) as usize;
+    let mut order: Vec<usize> = (0..n).collect();
     order.sort_unstable_by_key(|&r| boxes[r][0]);
-    let mut active: Vec<usize> = Vec::new();
+    // Boxes per band, by min x.
+    let mut start = vec![0usize; bands as usize + 1];
+    for b in boxes {
+        for k in band(b[1])..=band(b[3]) {
+            start[k + 1] += 1;
+        }
+    }
+    for k in 0..bands as usize {
+        start[k + 1] += start[k];
+    }
+    let mut fill = start.clone();
+    let mut members = vec![0usize; start[bands as usize]];
     for &r in &order {
         let b = boxes[r];
-        active.retain(|&s| boxes[s][2] >= b[0]);
-        for &s in &active {
-            if !apart(b, boxes[s]) {
-                near[r].push(s);
-                near[s].push(r);
-            }
+        for k in band(b[1])..=band(b[3]) {
+            members[fill[k]] = r;
+            fill[k] += 1;
         }
-        active.push(r);
+    }
+    // Boxes reaching the sweep line, with their rings; those left behind are dropped while testing.
+    let mut active: Vec<([i64; 4], usize)> = Vec::new();
+    for k in 0..bands as usize {
+        active.clear();
+        for &r in &members[start[k]..start[k + 1]] {
+            let b = boxes[r];
+            let mut kept = 0;
+            for m in 0..active.len() {
+                let (c, s) = active[m];
+                if c[2] < b[0] {
+                    continue;
+                }
+                active[kept] = (c, s);
+                kept += 1;
+                // A pair overlapping in several bands counts in the band of its overlap's min y.
+                if !apart(b, c) && band(b[1].max(c[1])) == k {
+                    near[r].push(s);
+                    near[s].push(r);
+                }
+            }
+            active.truncate(kept);
+            active.push((b, r));
+        }
     }
     for n in &mut near {
         n.sort_unstable();
@@ -1653,21 +1695,25 @@ fn positive_area(
     // Edge offs[r] + i runs from point i to the next.
     let mut offs = Vec::with_capacity(pts.len());
     let mut verts: Vec<[f64; 2]> = Vec::with_capacity(total * 2);
+    // Edge bboxes, indexed like the edges.
+    let mut eboxes: Vec<[i64; 4]> = Vec::with_capacity(total);
     for r in pts {
         offs.push(verts.len());
         verts.extend(r.iter().map(|q| [q[0] as f64, q[1] as f64]));
+        let n = r.len();
+        eboxes.extend((0..n).map(|i| {
+            let (a, b) = (r[i], r[(i + 1) % n]);
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ]
+        }));
     }
     // Intersections: (edge, position along it, vertex, change in the other ring's winding: +1
     // passing to the left of its edge, -1 to the right).
     let mut splits: Vec<(usize, f64, usize, i32)> = Vec::new();
-    let ebox = |a: [i64; 2], b: [i64; 2]| {
-        [
-            a[0].min(b[0]),
-            a[1].min(b[1]),
-            a[0].max(b[0]),
-            a[1].max(b[1]),
-        ]
-    };
     // Tests edge i of ring r1 against edge j of ring r2 (i < j in one ring), whose bboxes
     // overlap, recording a crossing. `None` where they touch.
     let mut test = |r1: usize, i: usize, r2: usize, j: usize| -> Option<()> {
@@ -1723,7 +1769,6 @@ fn positive_area(
         splits.push((offs[r2] + j, u, v, if o2 > 0 { 1 } else { -1 }));
         Some(())
     };
-    let mut boxes: Vec<[i64; 4]> = Vec::new();
     let mut order: Vec<usize> = Vec::new();
     let mut active: Vec<usize> = Vec::new();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -1736,16 +1781,16 @@ fn positive_area(
     ) -> &'a EdgeIndex {
         xindex[r].get_or_insert_with(|| EdgeIndex::new(&pts[r]))
     }
-    let (mut found, mut js) = (Vec::new(), Vec::new());
+    let (mut found, mut js, mut cand) = (Vec::new(), Vec::new(), Vec::new());
     for (r1, p1) in pts.iter().enumerate() {
         let n1 = p1.len();
+        let e1 = &eboxes[offs[r1]..offs[r1] + n1];
         // The ring itself, then overlapping later rings (the order of a scan over all pairs, which
         // numbers the intersections and so decides where output rings start).
         if n1 >= SWEEP_MIN_POINTS {
             // Large rings (offsets of dense blocks) against themselves: pairs of edges whose
             // bboxes overlap from a sweep over x, in scan order.
-            boxes.clear();
-            boxes.extend((0..n1).map(|i| ebox(p1[i], p1[(i + 1) % n1])));
+            let boxes = e1;
             order.clear();
             order.extend(0..n1);
             order.sort_unstable_by_key(|&i| boxes[i][0]);
@@ -1768,36 +1813,43 @@ fn positive_area(
             }
         } else {
             for i in 0..n1 {
-                let eb = ebox(p1[i], p1[(i + 1) % n1]);
                 for j in i + 1..n1 {
-                    if !apart(eb, ebox(p1[j], p1[(j + 1) % n1])) {
+                    if !apart(e1[i], e1[j]) {
                         test(r1, i, r1, j)?;
                     }
                 }
             }
         }
         for r2 in near[r1].iter().copied().filter(|&r2| r2 > r1) {
-            let p2 = &pts[r2];
-            let n2 = p2.len();
+            let n2 = pts[r2].len();
+            let e2 = &eboxes[offs[r2]..offs[r2] + n2];
             // Edges of r1 meeting r2's bbox, ascending.
             let mut is = std::mem::take(&mut found);
             is.clear();
             if n1 >= SWEEP_MIN_POINTS {
                 index(r1, &mut xindex, pts).find(bbox[r2], &mut is);
             } else {
-                is.extend((0..n1).filter(|&i| !apart(ebox(p1[i], p1[(i + 1) % n1]), bbox[r2])));
+                is.extend((0..n1).filter(|&i| !apart(e1[i], bbox[r2])));
+            }
+            if is.is_empty() {
+                found = is;
+                continue;
+            }
+            if n2 < SWEEP_MIN_POINTS {
+                // Only r2's edges meeting r1's bbox can meet r1's edges.
+                cand.clear();
+                cand.extend((0..n2).filter(|&j| !apart(e2[j], bbox[r1])));
             }
             for &i in &is {
-                let eb = ebox(p1[i], p1[(i + 1) % n1]);
                 if n2 >= SWEEP_MIN_POINTS {
                     js.clear();
-                    index(r2, &mut xindex, pts).find(eb, &mut js);
+                    index(r2, &mut xindex, pts).find(e1[i], &mut js);
                     for &j in &js {
                         test(r1, i, r2, j)?;
                     }
                 } else {
-                    for j in 0..n2 {
-                        if !apart(eb, ebox(p2[j], p2[(j + 1) % n2])) {
+                    for &j in &cand {
+                        if !apart(e1[i], e2[j]) {
                             test(r1, i, r2, j)?;
                         }
                     }
