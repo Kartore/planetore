@@ -192,6 +192,13 @@ fn from_shapes(shapes: Vec<Vec<Vec<IntPoint>>>) -> Vec<Vec<Vec<IPoint>>> {
 /// (JTS `buffer(0)`, i.e. same as Planetiler). Returns `None` for a single exterior without
 /// intersections. Passing polygons of several features yields their union.
 pub fn fix_polygons(polys: &[Vec<Vec<IPoint>>]) -> Option<Vec<Vec<Vec<IPoint>>>> {
+    // Most are small simple rings (building slices), which i_overlay leaves alone too.
+    if let [poly] = polys
+        && let [ring] = poly.as_slice()
+        && simple_ring(ring)
+    {
+        return None;
+    }
     OVERLAY.with_borrow_mut(|ov| {
         if let [poly] = polys
             && let [ring] = poly.as_slice()
@@ -212,6 +219,75 @@ pub fn fix_polygons(polys: &[Vec<Vec<IPoint>>]) -> Option<Vec<Vec<Vec<IPoint>>>>
             ov.simplify_source(&contours, FillRule::Positive),
         ))
     })
+}
+
+/// Rings with more points go to i_overlay in [`fix_polygons`].
+const SIMPLE_RING_MAX_POINTS: usize = 64;
+
+/// Whether a closed ring of up to [`SIMPLE_RING_MAX_POINTS`] points is one that i_overlay keeps as
+/// it is: no repeated points, no collinear neighbors, and no edges meeting other than neighbors
+/// at their shared point. Larger rings are left to i_overlay (`false`).
+fn simple_ring(ring: &[IPoint]) -> bool {
+    let n = ring.len().wrapping_sub(1);
+    if !(3..=SIMPLE_RING_MAX_POINTS).contains(&n) || ring[0] != ring[n] {
+        return false;
+    }
+    const MAX: i32 = 1 << 28;
+    if ring.iter().any(|p| p[0].abs() > MAX || p[1].abs() > MAX) {
+        return false;
+    }
+    let p = |i: usize| [ring[i][0] as i64, ring[i][1] as i64];
+    let orient = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    if (0..n).any(|i| orient(p((i + n - 1) % n), p(i), p(i + 1)) == 0) {
+        return false;
+    }
+    let on = |q: [i64; 2], a: [i64; 2], b: [i64; 2]| {
+        q[0] >= a[0].min(b[0])
+            && q[0] <= a[0].max(b[0])
+            && q[1] >= a[1].min(b[1])
+            && q[1] <= a[1].max(b[1])
+    };
+    for i in 0..n {
+        let (a, b) = (p(i), p(i + 1));
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (c, d) = (p(j), p(j + 1));
+            if a[0].max(b[0]) < c[0].min(d[0])
+                || c[0].max(d[0]) < a[0].min(b[0])
+                || a[1].max(b[1]) < c[1].min(d[1])
+                || c[1].max(d[1]) < a[1].min(b[1])
+            {
+                continue;
+            }
+            let (o1, o2, o3, o4) = (
+                orient(a, b, c),
+                orient(a, b, d),
+                orient(c, d, a),
+                orient(c, d, b),
+            );
+            if (o1 == 0 && on(c, a, b))
+                || (o2 == 0 && on(d, a, b))
+                || (o3 == 0 && on(a, c, d))
+                || (o4 == 0 && on(b, c, d))
+            {
+                return false;
+            }
+            if (o1 > 0) != (o2 > 0)
+                && (o3 > 0) != (o4 > 0)
+                && o1 != 0
+                && o2 != 0
+                && o3 != 0
+                && o4 != 0
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Contours of tile polygons: exteriors positive, holes negative (rings with fewer than 4 points
@@ -1880,6 +1956,46 @@ mod tests {
         let rev: Vec<IPoint> = sq.iter().rev().copied().collect();
         assert_eq!(fix_polygons(&[vec![sq]]), None);
         assert_eq!(fix_polygons(&[vec![rev]]), None);
+    }
+
+    #[test]
+    fn simple_rings_are_those_i_overlay_keeps() {
+        // Random rings on a small grid (many touching, collinear and repeated points): whenever
+        // simple_ring skips i_overlay, i_overlay would have kept the ring.
+        let mut x = 99u64;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        let (mut simple, mut kept) = (0, 0);
+        for _ in 0..200_000 {
+            let n = 3 + next(8) as usize;
+            let grid = 3 + next(6) as i32;
+            let pts: Vec<IPoint> = (0..n)
+                .map(|_| {
+                    [
+                        next(grid as u64) as i32 * 7 - 9,
+                        next(grid as u64) as i32 * 5 + 3,
+                    ]
+                })
+                .collect();
+            let ring = closed(&pts);
+            if ring_area2(&ring) == 0 {
+                continue;
+            }
+            let slow = OVERLAY.with_borrow_mut(|ov| {
+                ov.simplify_contour(&to_contour(&ring, true), FillRule::Positive)
+            });
+            kept += slow.is_none() as usize;
+            if simple_ring(&ring) {
+                simple += 1;
+                assert_eq!(slow, None, "{ring:?}");
+            }
+        }
+        // Nearly all rings i_overlay keeps take the fast path.
+        assert!(simple * 100 >= kept * 95, "{simple} of {kept}");
     }
 
     #[test]
