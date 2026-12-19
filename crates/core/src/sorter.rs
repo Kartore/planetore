@@ -307,6 +307,12 @@ fn collect(rx: Receiver<RecordBuf>, dir: PathBuf, memory_limit: usize) -> Result
     // Sort and write chunks on another thread, overlapping with receiving.
     let mut writer: Option<JoinHandle<Result<Written>>> = None;
     let mut indexes: Vec<Vec<BlockInfo>> = Vec::new();
+    // Once the chunks outgrow a quarter of the memory they would fill the page cache and push out
+    // what is read at random (the node store), so each chunk is written back and dropped from the
+    // cache (they are read back only once all records are in).
+    let cache_room = crate::stats::available_memory_bytes().map_or(u64::MAX, |m| m / 4);
+    let mut spilled = 0u64;
+    let mut dropping = false;
     for buf in rx {
         records += buf.len() as u64;
         bytes += buf.data.len() as u64;
@@ -321,16 +327,34 @@ fn collect(rx: Receiver<RecordBuf>, dir: PathBuf, memory_limit: usize) -> Result
             }
             let file = chunk_file(&dir)?;
             let out = file.try_clone()?;
+            spilled += chunk.bytes as u64;
+            // The chunk files to drop from the cache after this one is written: from the first
+            // time the chunks outgrow the room, all earlier ones too.
+            let mut drop_files = Vec::new();
+            if spilled > cache_room {
+                let earlier = if dropping { &[][..] } else { &files[..] };
+                drop_files = earlier
+                    .iter()
+                    .map(File::try_clone)
+                    .collect::<Result<_, _>>()?;
+                drop_files.push(file.try_clone()?);
+                dropping = true;
+            }
             files.push(file);
             let mut full = std::mem::replace(&mut chunk, Chunk::new());
             log::debug!("spilling chunk {} ({} records)", files.len(), full.records);
             let pool = pool.clone();
             let dir = dir.clone();
             writer = Some(std::thread::spawn(move || {
-                pool.install(|| {
+                let written = pool.install(|| {
                     full.sort();
                     full.write(out).with_context(|| chunk_write_context(&dir))
-                })
+                })?;
+                drop(full);
+                for f in &drop_files {
+                    crate::stats::drop_page_cache(f, 0, true);
+                }
+                Ok(written)
             }));
         }
     }

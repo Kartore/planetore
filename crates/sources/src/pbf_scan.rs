@@ -83,6 +83,77 @@ pub(crate) fn node_bounds(
     block_bounds(data)
 }
 
+/// What a blob header starts with when the type ("OSMData") is its first field.
+const DATA_HEADER: &[u8] = b"\x0a\x07OSMData";
+
+/// Type and data size of the blob whose header length is at `pos`, and where the next blob starts;
+/// `None` unless it parses and fits in the file.
+fn blob_at(file: &mut File, len: u64, pos: u64, buf: &mut Vec<u8>) -> Option<(bool, u64)> {
+    file.seek(SeekFrom::Start(pos)).ok()?;
+    let mut n = [0u8; 4];
+    file.read_exact(&mut n).ok()?;
+    let n = u32::from_be_bytes(n) as usize;
+    if n > MAX_HEADER {
+        return None;
+    }
+    buf.resize(n, 0);
+    file.read_exact(buf).ok()?;
+    let (mut kind, mut size) = (None, None);
+    fields(buf, |f, v| match (f, v) {
+        (1, Val::Bytes(t)) => kind = Some(t == b"OSMData"),
+        (3, Val::Int(s)) => size = Some(s),
+        _ => {}
+    })?;
+    let size = size.filter(|&s| s <= MAX_BLOB as u64)?;
+    let next = pos + 4 + n as u64 + size;
+    (next <= len).then_some((kind?, next))
+}
+
+/// Start of the first data blob that starts in `[pos, end)`, found without reading the headers
+/// before it: by looking for a header ([`DATA_HEADER`] right after the length) whose blob is
+/// followed by another blob header or the end of the file. Assumes the type is the header's first
+/// field (the caller checks this on the first blob).
+pub(crate) fn data_blob_from(
+    file: &mut File,
+    len: u64,
+    pos: u64,
+    end: u64,
+) -> std::io::Result<Option<u64>> {
+    const WINDOW: usize = 256 << 10;
+    let overlap = (DATA_HEADER.len() + 4) as u64;
+    let (mut window, mut header) = (Vec::with_capacity(WINDOW), Vec::new());
+    let mut at = pos;
+    while at < end {
+        // Candidates start in [at, at + WINDOW); read their first bytes too.
+        let want = (WINDOW as u64 + overlap).min(len - at) as usize;
+        window.resize(want, 0);
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut window)?;
+        let mut from = 0;
+        while let Some(i) = window[from..]
+            .windows(DATA_HEADER.len())
+            .position(|w| w == DATA_HEADER)
+        {
+            let hit = from + i;
+            from = hit + 1;
+            let Some(start) = (at + hit as u64).checked_sub(4).filter(|&s| s >= pos) else {
+                continue;
+            };
+            if start >= end {
+                return Ok(None);
+            }
+            let Some((true, next)) = blob_at(file, len, start, &mut header) else {
+                continue;
+            };
+            if next == len || blob_at(file, len, next, &mut header).is_some() {
+                return Ok(Some(start));
+            }
+        }
+        at += WINDOW as u64;
+    }
+    Ok(None)
+}
+
 /// Bounds of the nodes (dense and plain) in a PrimitiveBlock.
 fn block_bounds(block: &[u8]) -> Option<Option<NanoBounds>> {
     let (mut granularity, mut lat_offset, mut lon_offset) = (100i64, 0i64, 0i64);
