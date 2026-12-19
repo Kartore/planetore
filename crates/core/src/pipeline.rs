@@ -456,6 +456,8 @@ pub struct BuildStats {
     pub peak_rss_bytes: Option<u64>,
     /// CPU time per tile assembly stage (summed over threads).
     pub assemble: AssembleTimes,
+    /// Wall time of the tile encoding loop, by what it was doing.
+    pub encode_loop: EncodeLoopTimes,
     /// Largest tile per zoom (compressed bytes), in zoom order.
     pub largest: Vec<(TileCoord, u64)>,
     /// Number of tiles larger than [`LARGE_TILE_BYTES`].
@@ -473,7 +475,9 @@ pub struct BuildStats {
 /// Warn about tiles larger than this (compressed); the MapLibre / Mapbox guideline (500 KB).
 pub const LARGE_TILE_BYTES: u64 = 500 * 1024;
 
-/// CPU time per tile assembly stage (summed over threads), to find the hot spots.
+/// CPU time per tile assembly stage (summed over threads), to find the hot spots. Measured as each
+/// stage's elapsed time per tile, so a stage that runs in parallel within a dense tile also counts
+/// the work its thread picks up from other tiles while waiting.
 #[derive(Debug, Clone, Default)]
 pub struct AssembleTimes {
     pub decode: Duration,
@@ -484,6 +488,31 @@ pub struct AssembleTimes {
     /// MVT to MLT transcoding (with `tile_type: mlt`).
     pub mlt: Duration,
     pub gzip: Duration,
+}
+
+/// Wall time of the tile encoding loop. The loop's thread reads small batches of tiles from the
+/// sort output and hands each to the thread pool as it goes, while the batches not yet written stay
+/// under [`in_flight_limit`]; it writes the encoded batches in order as they are done. Threads never
+/// wait for each other: one slow tile holds back only the writing, until the limit is reached.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EncodeLoopTimes {
+    /// Batches of tiles (units of work).
+    pub batches: u64,
+    /// Threads encoding tiles.
+    pub threads: usize,
+    /// The whole loop.
+    pub wall: Duration,
+    /// CPU time of the process during the loop (zero where unavailable).
+    pub cpu: Duration,
+    /// Reading batches (the loop's thread).
+    pub read: Duration,
+    /// Writing encoded tiles to the output (the loop's thread).
+    pub write: Duration,
+    /// The loop's thread waiting for a batch to be encoded, with the batches not yet written at the
+    /// in-flight limit (threads busy, or held back by a slow tile).
+    pub waiting_for_encode: Duration,
+    /// Reading while no batch was encoding (all encoding threads idle).
+    pub encoders_idle: Duration,
 }
 
 /// Counters accumulating [`AssembleTimes`] (nanoseconds).
@@ -508,13 +537,47 @@ impl AssembleCounters {
         }
     }
 
-    /// Adds the time since the last lap and resets the lap start to now.
-    fn lap(c: &AtomicU64, t: &mut Instant) {
+    /// Adds the time since the last lap, corrected by [`credit_stage`] meanwhile, and resets the lap
+    /// start to now.
+    fn lap(c: &AtomicU64, t: &mut StageClock) {
         let now = Instant::now();
-        c.fetch_add((now - *t).as_nanos() as u64, Ordering::Relaxed);
-        *t = now;
+        let credit = STAGE_CREDIT_NANOS.get();
+        let own = (now - t.start).as_nanos() as i64 + (credit - t.credit);
+        c.fetch_add(own.max(0) as u64, Ordering::Relaxed);
+        (t.start, t.credit) = (now, credit);
     }
+}
 
+thread_local! {
+    /// Running total of [`credit_stage`] on this thread.
+    static STAGE_CREDIT_NANOS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Corrects the time of the tile assembly stage running on this thread: a stage that has other
+/// threads help (building merging) credits their time and debits the time it waited for them, so
+/// that stage times stay thread time.
+pub(crate) fn credit_stage(helped: Duration, waited: Duration) {
+    let d = helped.as_nanos() as i64 - waited.as_nanos() as i64;
+    STAGE_CREDIT_NANOS.set(STAGE_CREDIT_NANOS.get() + d);
+}
+
+/// Start of the current assembly stage of a tile on this thread.
+struct StageClock {
+    start: Instant,
+    /// [`STAGE_CREDIT_NANOS`] at `start`.
+    credit: i64,
+}
+
+impl StageClock {
+    fn now() -> Self {
+        Self {
+            start: Instant::now(),
+            credit: STAGE_CREDIT_NANOS.get(),
+        }
+    }
+}
+
+impl AssembleCounters {
     fn times(&self, layers: &LayerRegistry) -> AssembleTimes {
         let d = |c: &AtomicU64| Duration::from_nanos(c.load(Ordering::Relaxed));
         AssembleTimes {
@@ -637,6 +700,27 @@ impl std::fmt::Display for BuildStats {
                 .collect();
             if !top.is_empty() {
                 writeln!(f, "slowest layers  : {}", top.join(", "))?;
+            }
+            let e = &self.encode_loop;
+            if e.batches > 0 {
+                let cpu = if e.cpu.is_zero() {
+                    a.decode + layers + a.tile + a.mvt + a.mlt + a.gzip
+                } else {
+                    e.cpu
+                };
+                let busy = cpu.as_secs_f64() / (e.wall.as_secs_f64() * e.threads as f64).max(1e-9);
+                writeln!(
+                    f,
+                    "encode loop     : {} batches in {:.1}s ({:.0}% of {} threads busy); reading {:.1}s (all idle {:.1}s), writing {:.1}s, waiting for tiles {:.1}s",
+                    e.batches,
+                    e.wall.as_secs_f64(),
+                    busy * 100.0,
+                    e.threads,
+                    e.read.as_secs_f64(),
+                    e.encoders_idle.as_secs_f64(),
+                    e.write.as_secs_f64(),
+                    e.waiting_for_encode.as_secs_f64()
+                )?;
             }
         }
         Ok(())
@@ -771,16 +855,42 @@ fn fill_cache_key(z: u8, batch: &TileBatch, range: (usize, usize)) -> Vec<u8> {
     k
 }
 
-const BATCH_BYTES: usize = 32 << 20;
-const BATCH_TILES: usize = 4096;
-/// A dense tile (e.g. a low-zoom tile holding all features) alone exceeds [`BATCH_BYTES`], making
-/// one-tile batches that only one thread can assemble. While a batch has fewer tiles than
-/// threads, keep extending it up to this size.
-const BATCH_BYTES_MAX: usize = 2 * BATCH_BYTES;
+/// Batches are units of work handed to the thread pool: small, so that work is spread evenly (a
+/// dense tile alone exceeds the bytes and makes a batch of its own).
+const BATCH_BYTES: usize = 1 << 20;
+const BATCH_TILES: usize = 1024;
+
+/// Batches read but not yet written: (record bytes, batches). The bytes bound memory and how far
+/// threads run ahead of a slow tile; the count bounds batches of cheap tiles (fill tiles).
+fn in_flight_limit(threads: usize) -> (usize, u64) {
+    (
+        ((threads * 16) << 20).max(256 << 20),
+        (threads as u64 * 64).max(256),
+    )
+}
+
+/// Receives from `rx`. On a pool thread (a library caller inside the pool), runs pending pool work
+/// meanwhile: blocking there could leave no thread to produce what is awaited.
+fn recv_helping<T>(rx: &std::sync::mpsc::Receiver<T>) -> T {
+    if rayon::current_thread_index().is_none() {
+        // The loop holds a sender, so this cannot disconnect.
+        return rx.recv().expect("a sender is held");
+    }
+    loop {
+        if let Ok(v) = rx.try_recv() {
+            return v;
+        }
+        if rayon::yield_now() != Some(rayon::Yield::Executed)
+            && let Ok(v) = rx.recv_timeout(Duration::from_millis(1))
+        {
+            return v;
+        }
+    }
+}
 
 /// Whether to end the batch here (called before the next tile's first record).
-fn batch_is_full(tiles: usize, bytes: usize, threads: usize) -> bool {
-    tiles >= BATCH_TILES || (bytes >= BATCH_BYTES && (tiles >= threads || bytes >= BATCH_BYTES_MAX))
+fn batch_is_full(tiles: usize, bytes: usize) -> bool {
+    tiles >= BATCH_TILES || bytes >= BATCH_BYTES
 }
 
 struct BatchReader {
@@ -790,8 +900,6 @@ struct BatchReader {
     fills: FillIter,
     pending: Option<(SortKey, Vec<u8>, bool)>,
     value: Vec<u8>,
-    /// Number of assembling threads.
-    threads: usize,
 }
 
 impl BatchReader {
@@ -804,7 +912,6 @@ impl BatchReader {
             fills,
             pending: None,
             value: Vec::new(),
-            threads: rayon::current_num_threads(),
         })
     }
 
@@ -840,7 +947,7 @@ impl BatchReader {
                 },
             };
             let new_tile = b.tiles.last().is_none_or(|t| t.0 != key.tile);
-            if new_tile && batch_is_full(b.tiles.len(), b.data.len(), self.threads) {
+            if new_tile && batch_is_full(b.tiles.len(), b.data.len()) {
                 self.pending = Some((key, value, fill));
                 break;
             }
@@ -896,7 +1003,7 @@ impl Pipeline {
         range: (usize, usize),
         times: &AssembleCounters,
     ) -> Result<Option<Vec<u8>>> {
-        let mut t = Instant::now();
+        let mut t = StageClock::now();
         let mut layers: Vec<LayerData> = Vec::new();
         let patches = self.patches(tile);
         for i in range.0..range.1 {
@@ -1072,7 +1179,7 @@ impl Pipeline {
         &self,
         layers: &[LayerData],
         times: &AssembleCounters,
-        t: &mut Instant,
+        t: &mut StageClock,
         cap: Option<usize>,
     ) -> Result<Encoded> {
         let mvt = mvt::encode_tile_with_extent(layers.iter().map(|l| {
@@ -1116,8 +1223,8 @@ impl Pipeline {
         let keys: Vec<Option<Vec<u8>>> = match fill_cache {
             Some(_) => batch
                 .tiles
-                .par_iter()
-                .zip(batch.fill_only.par_iter())
+                .iter()
+                .zip(&batch.fill_only)
                 .map(|(&(id, s, e), &fill_only)| {
                     let tile = TileCoord::from_tile_id(id);
                     // Patched tiles depend on their position.
@@ -1157,12 +1264,11 @@ impl Pipeline {
                 Some(g) => first[g] == i && done[g].is_none(),
             })
             .collect();
+        // One thread per batch: batches are small, and a dense tile is a batch of its own. Waiting
+        // for parallel parts would have this thread run other batches meanwhile, holding up the
+        // batch that writing waits for (see `map_helped` in merge.rs).
         let built: Result<Vec<Option<Vec<u8>>>> = todo
-            .par_iter()
-            // Heavy tiles (e.g. building-dense z13) are adjacent in Hilbert order, so let threads
-            // steal one tile at a time; the default splitting leaves one thread with a run of heavy
-            // tiles.
-            .with_max_len(1)
+            .iter()
             .map(|&i| {
                 let (id, s, e) = batch.tiles[i];
                 self.assemble_tile(TileCoord::from_tile_id(id), batch, (s, e), times)
@@ -1379,36 +1485,104 @@ impl Pipeline {
         progress.start("encode", runs_records + fill_tiles, Unit::Count);
         let mut largest: Vec<Option<(TileCoord, u64)>> = Vec::new();
         let mut large_tiles = 0u64;
-        let mut batch = reader.next()?;
-        while !batch.tiles.is_empty() {
-            let (encoded, next) = rayon::join(
-                || self.encode_batch(&batch, fill_cache.as_ref(), &times),
-                || reader.next(),
-            );
-            for (tile, data) in encoded? {
-                let bytes = data.len() as u64;
-                let z = tile.z as usize;
-                if largest.len() <= z {
-                    largest.resize(z + 1, None);
+        let mut encode_loop = EncodeLoopTimes {
+            threads: rayon::current_num_threads(),
+            ..Default::default()
+        };
+        let loop_start = Instant::now();
+        let cpu_start = crate::stats::process_cpu_time();
+        type BatchResult = std::thread::Result<Result<Vec<(TileCoord, Vec<u8>)>>>;
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, BatchResult)>();
+        let (max_bytes, max_batches) = in_flight_limit(encode_loop.threads);
+        rayon::in_place_scope(|scope| -> Result<()> {
+            // Batches handed to the pool so far, and written so far.
+            let (mut spawned, mut written) = (0u64, 0u64);
+            // Record bytes and record count of the batches not yet written.
+            let mut pending: std::collections::VecDeque<(usize, u64)> = Default::default();
+            let mut pending_bytes = 0usize;
+            let mut finished: BTreeMap<u64, BatchResult> = BTreeMap::new();
+            let mut eof = false;
+            loop {
+                // Write the batches done, in order.
+                while let Some(encoded) = finished.remove(&written) {
+                    written += 1;
+                    let (bytes, records) = pending.pop_front().unwrap();
+                    pending_bytes -= bytes;
+                    let encoded = match encoded {
+                        Ok(r) => r?,
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    };
+                    let t = Instant::now();
+                    for (tile, data) in encoded {
+                        let bytes = data.len() as u64;
+                        let z = tile.z as usize;
+                        if largest.len() <= z {
+                            largest.resize(z + 1, None);
+                        }
+                        if largest[z].is_none_or(|(_, b)| bytes > b) {
+                            largest[z] = Some((tile, bytes));
+                        }
+                        if bytes > LARGE_TILE_BYTES {
+                            large_tiles += 1;
+                            log::debug!(
+                                "tile {}/{}/{} is {:.1} KiB",
+                                tile.z,
+                                tile.x,
+                                tile.y,
+                                bytes as f64 / 1024.0
+                            );
+                        }
+                        writer.add_tile(tile, &data)?;
+                    }
+                    encode_loop.write += t.elapsed();
+                    progress.add(records);
+                    tiles_written.store(writer.tile_count(), Ordering::Relaxed);
                 }
-                if largest[z].is_none_or(|(_, b)| bytes > b) {
-                    largest[z] = Some((tile, bytes));
+                if eof && written == spawned {
+                    return Ok(());
                 }
-                if bytes > LARGE_TILE_BYTES {
-                    large_tiles += 1;
-                    log::debug!(
-                        "tile {}/{}/{} is {:.1} KiB",
-                        tile.z,
-                        tile.x,
-                        tile.y,
-                        bytes as f64 / 1024.0
-                    );
+                // Read ahead while under the limit.
+                if !eof && pending_bytes < max_bytes && spawned - written < max_batches {
+                    let t = Instant::now();
+                    let batch = reader.next()?;
+                    let read = t.elapsed();
+                    encode_loop.read += read;
+                    if spawned == written {
+                        encode_loop.encoders_idle += read;
+                    }
+                    if batch.tiles.is_empty() {
+                        eof = true;
+                        continue;
+                    }
+                    pending.push_back((batch.data.len(), batch.keys.len() as u64));
+                    pending_bytes += batch.data.len();
+                    let (tx, seq) = (tx.clone(), spawned);
+                    let (fill_cache, times) = (fill_cache.as_ref(), &times);
+                    scope.spawn(move |_| {
+                        // Always send, so that the loop never waits for a batch that panicked.
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.encode_batch(&batch, fill_cache, times)
+                        }));
+                        let _ = tx.send((seq, r));
+                    });
+                    spawned += 1;
+                    encode_loop.batches += 1;
+                    // Pick up batches done meanwhile.
+                    while let Ok((seq, r)) = rx.try_recv() {
+                        finished.insert(seq, r);
+                    }
+                    continue;
                 }
-                writer.add_tile(tile, &data)?;
+                // At the limit (or all read): wait for a batch to be done.
+                let t = Instant::now();
+                let (seq, r) = recv_helping(&rx);
+                finished.insert(seq, r);
+                encode_loop.waiting_for_encode += t.elapsed();
             }
-            progress.add(batch.keys.len() as u64);
-            tiles_written.store(writer.tile_count(), Ordering::Relaxed);
-            batch = next?;
+        })?;
+        encode_loop.wall = loop_start.elapsed();
+        if let (Some(a), Some(b)) = (cpu_start, crate::stats::process_cpu_time()) {
+            encode_loop.cpu = b.saturating_sub(a);
         }
         let tiles = writer.tile_count();
 
@@ -1551,6 +1725,7 @@ impl Pipeline {
             setup_time: Duration::ZERO,
             peak_rss_bytes: peak_rss_bytes(),
             assemble: times.times(&self.layers),
+            encode_loop,
         })
     }
 
@@ -1789,17 +1964,14 @@ fn field_type(v: &crate::feature::Value) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Batches end at 4,096 tiles or 32 MiB, but continue up to 64 MiB while there are fewer tiles
-    /// than threads (dense tiles).
+    /// Batches end at 1,024 tiles or 1 MiB (checked before adding a tile, so a dense tile makes a
+    /// batch of its own).
     #[test]
-    fn batches_keep_heavy_tiles_together() {
+    fn batches_are_small() {
         let mib = 1 << 20;
-        assert!(!batch_is_full(10, 31 * mib, 4));
-        assert!(batch_is_full(4096, mib, 4));
-        assert!(batch_is_full(4, 32 * mib, 4));
-        assert!(!batch_is_full(1, 40 * mib, 4));
-        assert!(!batch_is_full(3, 63 * mib, 4));
-        assert!(batch_is_full(1, 64 * mib, 4));
-        assert!(batch_is_full(2, 33 * mib, 1));
+        assert!(!batch_is_full(10, mib - 1));
+        assert!(batch_is_full(1024, 10));
+        assert!(batch_is_full(1, mib));
+        assert!(!batch_is_full(0, 0));
     }
 }

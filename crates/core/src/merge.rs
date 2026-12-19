@@ -506,6 +506,9 @@ pub fn merge_multi_where(
 /// One polygon in tile coordinates (exterior and holes; rings are closed).
 type TilePolygon = Vec<Vec<[i32; 2]>>;
 
+/// Polygons in one feature from which [`merge_nearby_polygons`] merges clusters in parallel.
+const PARALLEL_MERGE_POLYGONS: usize = 1000;
+
 /// Merges nearby polygons (an approximation of Planetiler's `FeatureMerge.mergeNearbyPolygons`).
 ///
 /// Polygons with identical attributes within `dist` (extent units) of each other form clusters;
@@ -525,17 +528,17 @@ pub fn merge_nearby_polygons(
             return true;
         };
         let polys = std::mem::take(polys);
-        let mut merged: Vec<TilePolygon> = Vec::with_capacity(polys.len());
-        for cluster in clusters_by_proximity(polys, dist) {
-            if cluster.len() > 1 && dist > 0.0 {
-                // Simplification and integer rounding can make edges cross, so re-fill to make them
-                // valid (Planetiler fixes every polygon with snapAndFixPolygon before encoding).
-                let shapes = grow_and_shrink(&cluster, dist);
-                merged.extend(fix_polygons(&shapes).unwrap_or(shapes));
-            } else {
-                merged.extend(cluster);
-            }
-        }
+        let n = polys.len();
+        let clusters = clusters_by_proximity(polys, dist);
+        // A dense tile (a city's z13 buildings) takes seconds alone; merge its clusters in parallel
+        // so that idle threads help instead of waiting for it. Output order is kept.
+        let merged: Vec<TilePolygon> = if n >= PARALLEL_MERGE_POLYGONS {
+            let points = |c: &Vec<TilePolygon>| c.iter().flatten().map(Vec::len).sum::<usize>();
+            let parts = map_helped(clusters, points, move |c| merge_cluster(c, dist));
+            parts.into_iter().flatten().collect()
+        } else {
+            clusters.into_iter().flat_map(|c| merge_cluster(c, dist)).collect()
+        };
         let out: Vec<TilePolygon> = merged
             .into_iter()
             .filter(|p| (ring_area2(&p[0]).abs() as f64) / 2.0 >= min_area)
@@ -551,6 +554,101 @@ pub fn merge_nearby_polygons(
         f.geometry = TileGeometry::Polygon(out);
         !f.geometry.is_empty()
     });
+}
+
+/// Grows, unions and shrinks a cluster of 2+ polygons (see [`merge_nearby_polygons`]).
+fn merge_cluster(cluster: Vec<TilePolygon>, dist: f64) -> Vec<TilePolygon> {
+    if cluster.len() > 1 && dist > 0.0 {
+        // Simplification and integer rounding can make edges cross, so re-fill to make them valid
+        // (Planetiler fixes every polygon with snapAndFixPolygon before encoding).
+        let shapes = grow_and_shrink(&cluster, dist);
+        fix_polygons(&shapes).unwrap_or(shapes)
+    } else {
+        cluster
+    }
+}
+
+/// Maps `items` with `f` in parallel and in order: this thread works through them, costliest
+/// first, while idle pool threads help. Unlike `par_iter`, it never picks up unrelated pool work
+/// while it waits for its helpers (rayon would have it finish that first, so a tile that all
+/// writing waits for could wait for others' tiles); it waits at most for the items in progress.
+fn map_helped<T, R, F>(items: Vec<T>, cost: impl Fn(&T) -> usize, f: F) -> Vec<R>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(T) -> R + Send + Sync + 'static,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct Shared<T, R, F> {
+        items: Vec<Mutex<Option<T>>>,
+        order: Vec<usize>,
+        next: AtomicUsize,
+        results: Vec<Mutex<Option<std::thread::Result<R>>>>,
+        /// Items not done, and the time helpers spent on items.
+        left: Mutex<(usize, Duration)>,
+        done: Condvar,
+        f: F,
+    }
+    impl<T, R, F: Fn(T) -> R> Shared<T, R, F> {
+        /// Does items until none are left to claim.
+        fn work(&self, helper: bool) {
+            loop {
+                let k = self.next.fetch_add(1, Ordering::Relaxed);
+                let Some(&i) = self.order.get(k) else { return };
+                let item = self.items[i].lock().unwrap().take().expect("claimed once");
+                let t = Instant::now();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(item)));
+                let took = t.elapsed();
+                *self.results[i].lock().unwrap() = Some(r);
+                let mut left = self.left.lock().unwrap();
+                left.0 -= 1;
+                if helper {
+                    left.1 += took;
+                }
+                if left.0 == 0 {
+                    self.done.notify_all();
+                }
+            }
+        }
+    }
+
+    let n = items.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(cost(&items[i])));
+    let shared = Arc::new(Shared {
+        items: items.into_iter().map(|t| Mutex::new(Some(t))).collect(),
+        order,
+        next: AtomicUsize::new(0),
+        results: (0..n).map(|_| Mutex::new(None)).collect(),
+        left: Mutex::new((n, Duration::ZERO)),
+        done: Condvar::new(),
+        f,
+    });
+    // Helpers that start after all is claimed return at once.
+    for _ in 0..rayon::current_num_threads().saturating_sub(1).min(n.saturating_sub(1)) {
+        let shared = shared.clone();
+        rayon::spawn(move || shared.work(true));
+    }
+    shared.work(false);
+    let t = Instant::now();
+    let mut left = shared.left.lock().unwrap();
+    while left.0 > 0 {
+        left = shared.done.wait(left).unwrap();
+    }
+    let helped = left.1;
+    drop(left);
+    crate::pipeline::credit_stage(helped, t.elapsed());
+    shared
+        .results
+        .iter()
+        .map(|r| match r.lock().unwrap().take().expect("all done") {
+            Ok(r) => r,
+            Err(panic) => std::panic::resume_unwind(panic),
+        })
+        .collect()
 }
 
 /// Clusters polygons within `dist` of each other (union-find; bboxes prune candidates before
@@ -2567,6 +2665,18 @@ mod tests {
         ];
         assert!(shrink_shape(&thin_wall, 1.0).is_none());
         assert!(shrink_shape(&sq, 6.0).is_none());
+    }
+
+    #[test]
+    fn helped_map_keeps_order_and_panics() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let items: Vec<u64> = (0..500).collect();
+        let out = pool.install(|| map_helped(items, |&i| (i % 7) as usize, |i| i * 2));
+        assert_eq!(out, (0..500).map(|i| i * 2).collect::<Vec<_>>());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.install(|| map_helped((0..50).collect(), |_| 0, |i: u32| assert!(i != 30)))
+        }));
+        assert!(r.is_err());
     }
 
     #[test]

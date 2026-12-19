@@ -2396,6 +2396,16 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
                 "tile": format!("{}/{}/{}", t.z, t.x, t.y),
                 "bytes": b,
             })).collect::<Vec<_>>(),
+            "encode_loop_seconds": {
+                "batches": stats.encode_loop.batches,
+                "threads": stats.encode_loop.threads,
+                "wall": stats.encode_loop.wall.as_secs_f64(),
+                "cpu": stats.encode_loop.cpu.as_secs_f64(),
+                "read": stats.encode_loop.read.as_secs_f64(),
+                "encoders_idle": stats.encode_loop.encoders_idle.as_secs_f64(),
+                "write": stats.encode_loop.write.as_secs_f64(),
+                "waiting_for_encode": stats.encode_loop.waiting_for_encode.as_secs_f64(),
+            },
             "encode_cpu_seconds": {
                 "decode": a.decode.as_secs_f64(),
                 "tile_postprocess": a.tile.as_secs_f64(),
