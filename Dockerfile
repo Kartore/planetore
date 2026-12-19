@@ -34,7 +34,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM rust:1.100-slim-bookworm AS licenses
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# Own registry cache: two cargos unpacking into a shared one at the same time fail with "File exists".
+RUN --mount=type=cache,id=cargo-registry-licenses,target=/usr/local/cargo/registry \
     rm rust-toolchain.toml \
     && cargo install --locked --root /tmp/cargo-about cargo-about@0.9.3 --features cli \
     && PATH="/tmp/cargo-about/bin:$PATH" scripts/third-party-licenses.sh /THIRD-PARTY-LICENSES.txt

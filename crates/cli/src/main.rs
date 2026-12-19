@@ -684,6 +684,12 @@ struct BuildArgs {
     /// `auto` uses 1/8 of free memory (64M to 1G)
     #[arg(long, default_value = "auto", value_parser = parse_chunk_size)]
     sort_chunk_size: usize,
+    /// Sorted chunks kept in memory instead of temporary files, in all (e.g. 8G; 0 writes every
+    /// chunk to a file). `auto` keeps up to a quarter of the available memory (of all memory where
+    /// that is unknown)
+    #[arg(long, default_value = "auto", value_parser = parse_memory_size)]
+    // Spelled out so that clap takes the parser's `Option` as the value (`auto` is `None`).
+    sort_memory: std::option::Option<u64>,
     /// Number of threads (default: number of CPUs)
     #[arg(long)]
     threads: Option<usize>,
@@ -2333,6 +2339,7 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
         max_zoom,
         tmp_dir: args.tmp_dir.clone(),
         sort_chunk_bytes: args.sort_chunk_size,
+        sort_memory_bytes: args.sort_memory,
         name: schema.name.clone(),
         description: schema.description.clone(),
         attribution: schema.attribution.clone(),
@@ -2396,6 +2403,17 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
                 "tile": format!("{}/{}/{}", t.z, t.x, t.y),
                 "bytes": b,
             })).collect::<Vec<_>>(),
+            "encode_loop_seconds": {
+                "batches": stats.encode_loop.batches,
+                "threads": stats.encode_loop.threads,
+                "wall": stats.encode_loop.wall.as_secs_f64(),
+                "cpu": stats.encode_loop.cpu.as_secs_f64(),
+                "read": stats.encode_loop.read.as_secs_f64(),
+                "readers": stats.encode_loop.readers,
+                "ranges": stats.encode_loop.ranges,
+                "write": stats.encode_loop.write.as_secs_f64(),
+                "waiting_for_encode": stats.encode_loop.waiting_for_encode.as_secs_f64(),
+            },
             "encode_cpu_seconds": {
                 "decode": a.decode.as_secs_f64(),
                 "tile_postprocess": a.tile.as_secs_f64(),
@@ -2610,6 +2628,14 @@ fn parse_chunk_size(s: &str) -> Result<usize> {
         ))
     } else {
         parse_size(s)
+    }
+}
+
+fn parse_memory_size(s: &str) -> Result<Option<u64>> {
+    if s.trim().eq_ignore_ascii_case("auto") {
+        Ok(None)
+    } else {
+        parse_size(s).map(|b| Some(b as u64))
     }
 }
 

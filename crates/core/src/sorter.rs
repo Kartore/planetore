@@ -1,16 +1,17 @@
 //! External sort.
 //!
 //! Records are sorted in memory-limited batches and written to temporary files (chunks); reading
-//! k-way merges the chunks. Each chunk is a file sorted by tile ID, so in the future it can be
-//! split by tile ID range and read on separate machines.
+//! k-way merges the chunks. Each chunk is sorted by tile ID and indexed by block, so a range of
+//! tile IDs can be read on its own ([`SortedRuns::range`]), and ranges in parallel.
 //!
-//! Chunk files group records into ~1 MiB blocks compressed with LZ4 (each block is
+//! Chunk files group records into ~256 KiB blocks compressed with LZ4 (each block is
 //! `[compressed length u32][LZ4 block with original size]`). Blocks are compressed in parallel.
+//! While memory allows, sorted chunks are instead kept in memory as uncompressed blocks (no LZ4
+//! and no file I/O).
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -148,10 +149,13 @@ impl Chunk {
         self.index = index;
     }
 
-    /// Writes the sorted chunk to a file and returns the bytes written.
-    fn write(&self, f: File) -> Result<u64> {
-        let mut w = BufWriter::with_capacity(1 << 20, f);
-        // Decide block boundaries (~BLOCK_BYTES each) first, then compress blocks in parallel.
+    /// Bytes of the records in block form (key, value length, value).
+    fn raw_bytes(&self) -> usize {
+        self.bufs.iter().map(|b| b.data.len()).sum::<usize>() + self.records * (SortKey::BYTES + 4)
+    }
+
+    /// Block boundaries (~BLOCK_BYTES each) in the sorted index.
+    fn cuts(&self) -> Vec<usize> {
         let mut cuts = vec![0usize];
         let mut size = 0usize;
         for (i, e) in self.index.iter().enumerate() {
@@ -164,46 +168,110 @@ impl Chunk {
         if *cuts.last().unwrap() != self.index.len() {
             cuts.push(self.index.len());
         }
+        cuts
+    }
+
+    /// Appends the records `from..to` of the sorted index in block form.
+    fn put_records(&self, from: usize, to: usize, raw: &mut Vec<u8>) {
+        for e in &self.index[from..to] {
+            raw.extend_from_slice(&e.0.to_bytes());
+            let v = self.value(e);
+            raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            raw.extend_from_slice(v);
+        }
+    }
+
+    /// The sorted chunk as uncompressed blocks in memory.
+    fn to_memory(&self) -> (Vec<u8>, Vec<BlockInfo>) {
+        let cuts = self.cuts();
+        let mut data = Vec::with_capacity(self.raw_bytes());
+        let mut blocks = Vec::with_capacity(cuts.len());
+        for w in cuts.windows(2) {
+            let offset = data.len();
+            self.put_records(w[0], w[1], &mut data);
+            blocks.push(BlockInfo {
+                first_tile: self.index[w[0]].0.tile,
+                offset: offset as u64,
+                len: (data.len() - offset) as u32,
+                raw: (data.len() - offset) as u32,
+            });
+        }
+        (data, blocks)
+    }
+
+    /// Writes the sorted chunk to a file; returns the bytes written and the block index.
+    fn write(&self, f: File) -> Result<Written> {
+        let mut w = BufWriter::with_capacity(1 << 20, f);
+        // Block boundaries first, then compress blocks in parallel.
+        let cuts = self.cuts();
         let mut written = 0u64;
+        let mut blocks = Vec::with_capacity(cuts.len());
         // 64 blocks at a time, to bound the compressed blocks held at once.
         for group in cuts.windows(2).collect::<Vec<_>>().chunks(64) {
-            let blocks: Vec<Vec<u8>> = group
+            let compressed: Vec<(Vec<u8>, usize)> = group
                 .par_iter()
                 .map(|w| {
                     let mut raw = Vec::with_capacity(BLOCK_BYTES + 4096);
-                    for e in &self.index[w[0]..w[1]] {
-                        raw.extend_from_slice(&e.0.to_bytes());
-                        let v = self.value(e);
-                        raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
-                        raw.extend_from_slice(v);
-                    }
-                    lz4_flex::block::compress_prepend_size(&raw)
+                    self.put_records(w[0], w[1], &mut raw);
+                    (lz4_flex::block::compress_prepend_size(&raw), raw.len())
                 })
                 .collect();
-            for b in blocks {
+            for (w2, (b, raw)) in group.iter().zip(compressed) {
                 w.write_all(&(b.len() as u32).to_le_bytes())?;
                 w.write_all(&b)?;
+                blocks.push(BlockInfo {
+                    first_tile: self.index[w2[0]].0.tile,
+                    offset: written + 4,
+                    len: b.len() as u32,
+                    raw: raw as u32,
+                });
                 written += 4 + b.len() as u64;
             }
         }
         w.flush()?;
-        Ok(written)
+        Ok((written, blocks))
     }
 }
 
-/// Uncompressed size of a chunk file block.
-const BLOCK_BYTES: usize = 1 << 20;
+/// A block of a chunk file.
+#[derive(Debug, Clone, Copy)]
+struct BlockInfo {
+    /// Tile of the block's first record.
+    first_tile: u64,
+    /// Position of the compressed data (after its length) and its length.
+    offset: u64,
+    len: u32,
+    /// Uncompressed size.
+    raw: u32,
+}
+
+/// Bytes written for a chunk and its block index.
+type Written = (u64, Vec<BlockInfo>);
+
+/// A sorted chunk: in a file (LZ4 blocks) or in memory (uncompressed blocks; `file` is `None`).
+struct ChunkFile {
+    file: Option<File>,
+    mem: Vec<u8>,
+    blocks: Vec<BlockInfo>,
+}
+
+/// Uncompressed size of a chunk file block. LZ4 looks back 64 KiB at most, so larger blocks
+/// hardly compress better; smaller ones make a range cheaper to start in every chunk.
+const BLOCK_BYTES: usize = 256 << 10;
 
 /// Result of writing all sorted chunks.
 pub struct SortedRuns {
-    /// Chunk files. They are unnamed temporary files, so the OS removes them however the process
-    /// ends (even Ctrl-C or kill).
-    chunk_files: Vec<File>,
+    /// Sorted chunks. Files are unnamed temporary files, so the OS removes them however the
+    /// process ends (even Ctrl-C or kill).
+    chunk_files: Vec<ChunkFile>,
     in_memory: Option<Chunk>,
     pub records: u64,
     pub bytes: u64,
     /// Bytes written to temporary files (compressed).
     pub disk_bytes: u64,
+    /// Chunks kept in memory instead of files, and their bytes.
+    pub memory_chunks: usize,
+    pub memory_bytes: u64,
 }
 
 /// External sorter. Send records via `sink()` and complete the sort with `finish()`.
@@ -216,6 +284,12 @@ impl Sorter {
     /// `memory_limit` is the maximum size in bytes of one in-memory chunk.
     /// Two chunks can be in memory at once: the one being written and the one being filled.
     pub fn new(tmp_dir: &Path, memory_limit: usize) -> Result<Self> {
+        Self::with_memory(tmp_dir, memory_limit, default_keep_bytes())
+    }
+
+    /// Like [`Self::new`], keeping sorted chunks of up to `keep` bytes in all in memory instead of
+    /// writing them to files.
+    pub fn with_memory(tmp_dir: &Path, memory_limit: usize, keep: u64) -> Result<Self> {
         std::fs::create_dir_all(tmp_dir)?;
         // Check up front that the directory is writable.
         drop(
@@ -229,7 +303,7 @@ impl Sorter {
         let (tx, rx) = sync_channel::<RecordBuf>(queue_len(memory_limit));
         let handle = std::thread::Builder::new()
             .name("sorter".into())
-            .spawn(move || collect(rx, dir, memory_limit.max(4 << 10)))?;
+            .spawn(move || collect(rx, dir, memory_limit.max(4 << 10), keep))?;
         Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
@@ -253,6 +327,14 @@ impl Sorter {
     }
 }
 
+/// Bytes of sorted chunks kept in memory: a quarter of the available memory (of all memory where
+/// that is unknown, as on macOS). The rest go to files.
+fn default_keep_bytes() -> u64 {
+    crate::stats::available_memory_bytes()
+        .or_else(crate::stats::total_memory_bytes)
+        .map_or(0, |m| m / 4)
+}
+
 /// Approximate sender buffer size (pipeline's FLUSH_BYTES plus the features pending a send).
 const SENDER_BUF_BYTES: usize = 5 << 20;
 
@@ -261,9 +343,17 @@ fn queue_len(memory_limit: usize) -> usize {
     (memory_limit / 4 / SENDER_BUF_BYTES).clamp(4, 256)
 }
 
-fn collect(rx: Receiver<RecordBuf>, dir: PathBuf, memory_limit: usize) -> Result<SortedRuns> {
+fn collect(
+    rx: Receiver<RecordBuf>,
+    dir: PathBuf,
+    memory_limit: usize,
+    keep: u64,
+) -> Result<SortedRuns> {
     let mut chunk = Chunk::new();
-    let mut files = Vec::new();
+    // Chunks in order: files (data comes from `indexes`) or in memory.
+    let mut files: Vec<File> = Vec::new();
+    let mut stored: Vec<Stored> = Vec::new();
+    let mut kept = 0u64;
     let mut records = 0u64;
     let mut bytes = 0u64;
     let mut disk_bytes = 0u64;
@@ -277,55 +367,152 @@ fn collect(rx: Receiver<RecordBuf>, dir: PathBuf, memory_limit: usize) -> Result
             .context("sorter thread pool")?,
     );
     // Sort and write chunks on another thread, overlapping with receiving.
-    let mut writer: Option<JoinHandle<Result<u64>>> = None;
+    let mut writer: Option<JoinHandle<Result<Stored>>> = None;
+    // Once the chunks outgrow a quarter of the memory they would fill the page cache and push out
+    // what is read at random (the node store), so each chunk is written back and dropped from the
+    // cache (they are read back only once all records are in).
+    let cache_room = crate::stats::available_memory_bytes().map_or(u64::MAX, |m| m / 4);
+    let mut spilled = 0u64;
+    let mut dropping = false;
     for buf in rx {
         records += buf.len() as u64;
         bytes += buf.data.len() as u64;
         chunk.add(buf);
         if chunk.bytes >= memory_limit {
             if let Some(w) = writer.take() {
-                disk_bytes += w
+                let done = w
                     .join()
                     .map_err(|_| anyhow::anyhow!("chunk writer panicked"))??;
+                disk_bytes += done.disk_bytes();
+                stored.push(done);
+            }
+            let raw = chunk.raw_bytes() as u64;
+            if kept + raw <= keep {
+                kept += raw;
+                // Kept chunks take memory too: later chunk files leave the page cache sooner.
+                spilled += raw;
+                let mut full = std::mem::replace(&mut chunk, Chunk::new());
+                log::debug!(
+                    "keeping chunk {} in memory ({} records)",
+                    stored.len() + 1,
+                    full.records
+                );
+                let pool = pool.clone();
+                writer = Some(std::thread::spawn(move || {
+                    let (data, blocks) = pool.install(|| {
+                        full.sort();
+                        full.to_memory()
+                    });
+                    Ok(Stored::Memory(data, blocks))
+                }));
+                continue;
             }
             let file = chunk_file(&dir)?;
             let out = file.try_clone()?;
+            spilled += chunk.bytes as u64;
+            // The chunk files to drop from the cache after this one is written: from the first
+            // time the chunks outgrow the room, all earlier ones too.
+            let mut drop_files = Vec::new();
+            if spilled > cache_room {
+                let earlier = if dropping { &[][..] } else { &files[..] };
+                drop_files = earlier
+                    .iter()
+                    .map(File::try_clone)
+                    .collect::<Result<_, _>>()?;
+                drop_files.push(file.try_clone()?);
+                dropping = true;
+            }
             files.push(file);
             let mut full = std::mem::replace(&mut chunk, Chunk::new());
-            log::debug!("spilling chunk {} ({} records)", files.len(), full.records);
+            log::debug!(
+                "spilling chunk {} ({} records)",
+                stored.len() + 1,
+                full.records
+            );
             let pool = pool.clone();
             let dir = dir.clone();
             writer = Some(std::thread::spawn(move || {
-                pool.install(|| {
+                let written = pool.install(|| {
                     full.sort();
                     full.write(out).with_context(|| chunk_write_context(&dir))
-                })
+                })?;
+                drop(full);
+                for f in &drop_files {
+                    crate::stats::drop_page_cache(f, 0, true);
+                }
+                Ok(Stored::File(written))
             }));
         }
     }
     if let Some(w) = writer.take() {
-        disk_bytes += w
+        let done = w
             .join()
             .map_err(|_| anyhow::anyhow!("chunk writer panicked"))??;
+        disk_bytes += done.disk_bytes();
+        stored.push(done);
     }
     pool.install(|| chunk.sort());
-    let in_memory = if files.is_empty() {
+    let in_memory = if stored.is_empty() {
         Some(chunk)
+    } else if kept + chunk.raw_bytes() as u64 <= keep {
+        let (data, blocks) = pool.install(|| chunk.to_memory());
+        stored.push(Stored::Memory(data, blocks));
+        None
     } else {
         let file = chunk_file(&dir)?;
-        disk_bytes += pool
+        let written = pool
             .install(|| chunk.write(file.try_clone()?))
             .with_context(|| chunk_write_context(&dir))?;
+        disk_bytes += written.0;
+        stored.push(Stored::File(written));
         files.push(file);
         None
     };
+    let mut files = files.into_iter();
+    let (mut memory_chunks, mut memory_bytes) = (0, 0);
+    let chunk_files = stored
+        .into_iter()
+        .map(|s| match s {
+            Stored::File((_, blocks)) => ChunkFile {
+                file: files.next(),
+                mem: Vec::new(),
+                blocks,
+            },
+            Stored::Memory(mem, blocks) => {
+                memory_chunks += 1;
+                memory_bytes += mem.len() as u64;
+                ChunkFile {
+                    file: None,
+                    mem,
+                    blocks,
+                }
+            }
+        })
+        .collect();
     Ok(SortedRuns {
-        chunk_files: files,
+        chunk_files,
         in_memory,
         records,
         bytes,
         disk_bytes,
+        memory_chunks,
+        memory_bytes,
     })
+}
+
+/// A sorted chunk once stored: written to the next file, or kept in memory.
+enum Stored {
+    File(Written),
+    Memory(Vec<u8>, Vec<BlockInfo>),
+}
+
+impl Stored {
+    fn disk_bytes(&self) -> u64 {
+        match self {
+            Stored::File((n, _)) => *n,
+            Stored::Memory(..) => 0,
+        }
+    }
 }
 
 /// Error context when a chunk cannot be written (so a full disk hints at moving the temp dir).
@@ -342,141 +529,296 @@ fn chunk_file(dir: &Path) -> Result<File> {
         .with_context(|| format!("create a sort chunk file in {}", dir.display()))
 }
 
-struct ChunkReader {
-    r: BufReader<File>,
-    /// Decompressed block and the read position in it.
-    block: Vec<u8>,
-    pos: usize,
-    compressed: Vec<u8>,
+/// Reads `buf.len()` bytes at `offset` (positional, so threads can share the file).
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = std::os::windows::fs::FileExt::seek_read(
+                file,
+                &mut buf[done..],
+                offset + done as u64,
+            )?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
 }
 
-impl ChunkReader {
-    fn new(f: File) -> Self {
-        Self {
-            r: BufReader::with_capacity(1 << 16, f),
-            block: Vec::new(),
-            pos: 0,
-            compressed: Vec::new(),
+/// Records of one chunk file in a tile range, block by block.
+struct Stream<'a> {
+    /// The chunk file, or `None` for a chunk in memory (`mem`, uncompressed blocks).
+    file: Option<&'a File>,
+    mem: &'a [u8],
+    /// Start of the current block in `mem`.
+    base: usize,
+    blocks: &'a [BlockInfo],
+    next_block: usize,
+    hi: u64,
+    /// Decompressed block (valid up to `len`; kept at its largest size so it is not re-zeroed).
+    block: Vec<u8>,
+    len: usize,
+    pos: usize,
+    compressed: Vec<u8>,
+    /// Current record: key and value position in `block`.
+    key: SortKey,
+    value: (usize, usize),
+}
+
+impl Stream<'_> {
+    fn value(&self) -> &[u8] {
+        &self.data()[self.value.0..self.value.1]
+    }
+
+    /// The current block (up to `len`).
+    fn data(&self) -> &[u8] {
+        match self.file {
+            Some(_) => &self.block[..self.len],
+            None => &self.mem[self.base..self.base + self.len],
         }
     }
 
-    /// Reads the next block. Returns false at end of file.
-    fn fill(&mut self) -> Result<bool> {
-        let mut lb = [0u8; 4];
-        match self.r.read_exact(&mut lb) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
-            Err(e) => return Err(e.into()),
-        }
-        self.compressed.resize(u32::from_le_bytes(lb) as usize, 0);
-        self.r.read_exact(&mut self.compressed)?;
-        self.block = lz4_flex::block::decompress_size_prepended(&self.compressed)
-            .map_err(|e| anyhow::anyhow!("broken sort chunk: {e}"))?;
-        self.pos = 0;
-        Ok(true)
-    }
-
-    fn next(&mut self, value: &mut Vec<u8>) -> Result<Option<SortKey>> {
-        while self.pos >= self.block.len() {
-            if !self.fill()? {
-                return Ok(None);
+    /// Moves to the next record; false at the end of the range.
+    fn advance(&mut self) -> Result<bool> {
+        while self.pos >= self.len {
+            let Some(b) = self.blocks.get(self.next_block) else {
+                return Ok(false);
+            };
+            if b.first_tile >= self.hi {
+                return Ok(false);
             }
+            self.next_block += 1;
+            let raw = b.raw as usize;
+            let Some(file) = self.file else {
+                anyhow::ensure!(
+                    b.offset as usize + raw <= self.mem.len(),
+                    "broken sort chunk"
+                );
+                (self.base, self.len, self.pos) = (b.offset as usize, raw, 0);
+                continue;
+            };
+            self.compressed.resize(b.len as usize, 0);
+            read_exact_at(file, &mut self.compressed, b.offset)?;
+            if self.block.len() < raw {
+                self.block.resize(raw, 0);
+            }
+            // The data starts with the size again (compress_prepend_size).
+            let n = lz4_flex::block::decompress_into(
+                self.compressed.get(4..).unwrap_or_default(),
+                &mut self.block[..raw],
+            )
+            .map_err(|e| anyhow::anyhow!("broken sort chunk: {e}"))?;
+            anyhow::ensure!(n == raw, "broken sort chunk");
+            (self.len, self.pos) = (raw, 0);
         }
-        let b = &self.block[self.pos..];
+        let b = &self.data()[self.pos..];
         anyhow::ensure!(b.len() >= SortKey::BYTES + 4, "broken sort chunk");
         let key = SortKey::from_bytes(b[..SortKey::BYTES].try_into().unwrap());
         let len =
             u32::from_le_bytes(b[SortKey::BYTES..SortKey::BYTES + 4].try_into().unwrap()) as usize;
-        let start = SortKey::BYTES + 4;
-        anyhow::ensure!(b.len() >= start + len, "broken sort chunk");
+        let start = self.pos + SortKey::BYTES + 4;
+        anyhow::ensure!(start + len <= self.len, "broken sort chunk");
+        if key.tile >= self.hi {
+            (self.pos, self.len) = (0, 0);
+            self.next_block = self.blocks.len();
+            return Ok(false);
+        }
+        self.key = key;
+        self.value = (start, start + len);
+        self.pos = start + len;
+        Ok(true)
+    }
+}
+
+/// Reads the sorted records of a tile range in order (see [`SortedRuns::range`]).
+pub struct RangeIter<'a> {
+    src: Source<'a>,
+}
+
+enum Source<'a> {
+    Memory {
+        chunk: &'a Chunk,
+        pos: usize,
+        end: usize,
+    },
+    /// Streams and a min-heap of stream indices by (key, value, index).
+    Files {
+        streams: Vec<Stream<'a>>,
+        heap: Vec<usize>,
+    },
+}
+
+fn stream_less(streams: &[Stream], a: usize, b: usize) -> bool {
+    let (x, y) = (&streams[a], &streams[b]);
+    match x.key.cmp(&y.key) {
+        Ordering::Equal => (x.value(), a) < (y.value(), b),
+        o => o == Ordering::Less,
+    }
+}
+
+fn sift_down(streams: &[Stream], heap: &mut [usize], mut i: usize) {
+    loop {
+        let l = 2 * i + 1;
+        if l >= heap.len() {
+            return;
+        }
+        let r = l + 1;
+        let c = if r < heap.len() && stream_less(streams, heap[r], heap[l]) {
+            r
+        } else {
+            l
+        };
+        if !stream_less(streams, heap[c], heap[i]) {
+            return;
+        }
+        heap.swap(i, c);
+        i = c;
+    }
+}
+
+impl RangeIter<'_> {
+    /// Key and value of the next record, without consuming it.
+    pub fn peek(&self) -> Option<(SortKey, &[u8])> {
+        match &self.src {
+            Source::Memory { chunk, pos, end } => (pos < end).then(|| {
+                let e = &chunk.index[*pos];
+                (e.0, chunk.value(e))
+            }),
+            Source::Files { streams, heap } => heap.first().map(|&s| {
+                let s = &streams[s];
+                (s.key, s.value())
+            }),
+        }
+    }
+
+    /// Consumes the record [`peek`](Self::peek) shows.
+    pub fn advance(&mut self) -> Result<()> {
+        match &mut self.src {
+            Source::Memory { pos, end, .. } => *pos = (*pos + 1).min(*end),
+            Source::Files { streams, heap } => {
+                let Some(&top) = heap.first() else {
+                    return Ok(());
+                };
+                if !streams[top].advance()? {
+                    let last = heap.pop().unwrap();
+                    if heap.is_empty() {
+                        return Ok(());
+                    }
+                    heap[0] = last;
+                }
+                sift_down(streams, heap, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Next record; its value is written into `value`.
+    pub fn next_into(&mut self, value: &mut Vec<u8>) -> Result<Option<SortKey>> {
+        let Some((key, v)) = self.peek() else {
+            return Ok(None);
+        };
         value.clear();
-        value.extend_from_slice(&b[start..start + len]);
-        self.pos += start + len;
+        value.extend_from_slice(v);
+        self.advance()?;
         Ok(Some(key))
     }
-}
-
-struct HeapItem {
-    key: SortKey,
-    value: Vec<u8>,
-    src: usize,
-}
-
-impl PartialEq for HeapItem {
-    fn eq(&self, o: &Self) -> bool {
-        self.cmp(o) == Ordering::Equal
-    }
-}
-impl Eq for HeapItem {}
-impl PartialOrd for HeapItem {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-impl Ord for HeapItem {
-    fn cmp(&self, o: &Self) -> Ordering {
-        // BinaryHeap is a max-heap, so reverse the order.
-        (o.key, &o.value, o.src).cmp(&(self.key, &self.value, self.src))
-    }
-}
-
-/// Reads the sorted records in order.
-pub struct SortedIter {
-    runs: SortedRuns,
-    pos: usize,
-    readers: Vec<ChunkReader>,
-    heap: BinaryHeap<HeapItem>,
 }
 
 impl SortedRuns {
-    pub fn into_sorted_iter(self) -> Result<SortedIter> {
-        let mut readers = Vec::new();
-        let mut heap = BinaryHeap::new();
-        for (i, file) in self.chunk_files.iter().enumerate() {
-            let mut f = file.try_clone()?;
-            f.seek(SeekFrom::Start(0))?;
-            let mut r = ChunkReader::new(f);
-            let mut value = Vec::new();
-            if let Some(key) = r.next(&mut value)? {
-                heap.push(HeapItem { key, value, src: i });
-            }
-            readers.push(r);
+    /// Reads the records with tiles in `lo..hi` in order. Ranges can be read at the same time.
+    pub fn range(&self, lo: u64, hi: u64) -> Result<RangeIter<'_>> {
+        if let Some(chunk) = &self.in_memory {
+            let pos = chunk.index.partition_point(|e| e.0.tile < lo);
+            let end = chunk.index.partition_point(|e| e.0.tile < hi);
+            return Ok(RangeIter {
+                src: Source::Memory {
+                    chunk,
+                    pos,
+                    end: end.max(pos),
+                },
+            });
         }
-        Ok(SortedIter {
-            runs: self,
-            pos: 0,
-            readers,
-            heap,
+        let mut streams = Vec::with_capacity(self.chunk_files.len());
+        for c in &self.chunk_files {
+            // The range starts in the last block starting before `lo` (or the first block).
+            let first = c
+                .blocks
+                .partition_point(|b| b.first_tile < lo)
+                .saturating_sub(1);
+            let mut s = Stream {
+                file: c.file.as_ref(),
+                mem: &c.mem,
+                base: 0,
+                blocks: &c.blocks,
+                next_block: first,
+                hi,
+                block: Vec::new(),
+                len: 0,
+                pos: 0,
+                compressed: Vec::new(),
+                key: SortKey::default(),
+                value: (0, 0),
+            };
+            let mut more = s.advance()?;
+            while more && s.key.tile < lo {
+                more = s.advance()?;
+            }
+            if more {
+                streams.push(s);
+            }
+        }
+        let mut heap: Vec<usize> = (0..streams.len()).collect();
+        for i in (0..heap.len() / 2).rev() {
+            sift_down(&streams, &mut heap, i);
+        }
+        Ok(RangeIter {
+            src: Source::Files { streams, heap },
         })
     }
 
-    pub fn chunk_count(&self) -> usize {
-        self.chunk_files.len()
+    /// (first tile, uncompressed bytes) of the stored blocks, to divide the records into ranges of
+    /// similar size; not in order.
+    pub fn block_sizes(&self) -> Vec<(u64, u64)> {
+        if let Some(chunk) = &self.in_memory {
+            let mut out = Vec::new();
+            let mut size = 0u64;
+            let mut first = None;
+            for e in &chunk.index {
+                first.get_or_insert(e.0.tile);
+                size += (SortKey::BYTES + 4) as u64 + e.3 as u64;
+                if size >= BLOCK_BYTES as u64 {
+                    out.push((first.take().unwrap(), size));
+                    size = 0;
+                }
+            }
+            if let Some(t) = first {
+                out.push((t, size));
+            }
+            return out;
+        }
+        self.chunk_files
+            .iter()
+            .flat_map(|c| c.blocks.iter().map(|b| (b.first_tile, b.raw as u64)))
+            .collect()
     }
-}
 
-impl SortedIter {
-    /// Next record; its value is written into `value`.
-    pub fn next_into(&mut self, value: &mut Vec<u8>) -> Result<Option<SortKey>> {
-        if let Some(chunk) = &self.runs.in_memory {
-            let Some(e) = chunk.index.get(self.pos) else {
-                return Ok(None);
-            };
-            self.pos += 1;
-            value.clear();
-            value.extend_from_slice(chunk.value(e));
-            return Ok(Some(e.0));
-        }
-        let Some(mut top) = self.heap.pop() else {
-            return Ok(None);
-        };
-        let key = top.key;
-        std::mem::swap(value, &mut top.value);
-        if let Some(k) = self.readers[top.src].next(&mut top.value)? {
-            top.key = k;
-            self.heap.push(top);
-        }
-        Ok(Some(key))
+    /// Chunks written to files (see also `memory_chunks`).
+    pub fn chunk_count(&self) -> usize {
+        self.chunk_files.iter().filter(|c| c.file.is_some()).count()
+    }
+
+    /// Bytes of records worth reading as a range of their own: starting a range reads a block of
+    /// every chunk, so ranges are kept to several times that.
+    pub fn range_bytes(&self) -> u64 {
+        (self.chunk_files.len() as u64 * BLOCK_BYTES as u64 * 4).max(16 << 20)
     }
 }
 
@@ -492,9 +834,9 @@ mod tests {
         assert_eq!(queue_len(64 << 30), 256);
     }
 
-    fn run(limit: usize, n: u64) -> (Vec<(SortKey, Vec<u8>)>, usize) {
+    fn run(limit: usize, n: u64, keep: u64) -> (Vec<(SortKey, Vec<u8>)>, usize) {
         let dir = tempfile::tempdir().unwrap();
-        let sorter = Sorter::new(dir.path(), limit).unwrap();
+        let sorter = Sorter::with_memory(dir.path(), limit, keep).unwrap();
         std::thread::scope(|s| {
             for t in 0..4u64 {
                 let sink = sorter.sink();
@@ -515,15 +857,28 @@ mod tests {
             }
         });
         let runs = sorter.finish().unwrap();
-        let chunks = runs.chunk_count();
+        let chunks = runs.chunk_count() + runs.memory_chunks;
         // Chunks are unnamed temp files, so nothing is visible in the directory (nothing left if killed).
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        let mut it = runs.into_sorted_iter().unwrap();
+        let mut it = runs.range(0, u64::MAX).unwrap();
         let mut out = Vec::new();
         let mut v = Vec::new();
         while let Some(k) = it.next_into(&mut v).unwrap() {
             out.push((k, v.clone()));
         }
+        // Ranges read the same records.
+        let mut parts = Vec::new();
+        let cuts = [0, 1, 250, 251, 600, 999, u64::MAX];
+        for w in cuts.windows(2) {
+            let mut it = runs.range(w[0], w[1]).unwrap();
+            while let Some(k) = it.next_into(&mut v).unwrap() {
+                assert!((w[0]..w[1]).contains(&k.tile));
+                parts.push((k, v.clone()));
+            }
+        }
+        assert!(parts == out);
+        let sizes: u64 = runs.block_sizes().iter().map(|b| b.1).sum();
+        assert!(sizes >= runs.bytes, "{sizes} {}", runs.bytes);
         (out, chunks)
     }
 
@@ -533,7 +888,7 @@ mod tests {
     fn senders_on_the_rayon_pool_do_not_deadlock() {
         use rayon::prelude::*;
         let dir = tempfile::tempdir().unwrap();
-        let sorter = Sorter::new(dir.path(), 64 << 10).unwrap();
+        let sorter = Sorter::with_memory(dir.path(), 64 << 10, 0).unwrap();
         let sink = sorter.sink();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -583,8 +938,8 @@ mod tests {
 
     #[test]
     fn sorts_in_memory_and_on_disk() {
-        let (mem, c1) = run(1 << 30, 5000);
-        let (disk, c2) = run(1 << 20, 50_000);
+        let (mem, c1) = run(1 << 30, 5000, 0);
+        let (disk, c2) = run(1 << 20, 50_000, 0);
         assert_eq!(c1, 0);
         assert!(c2 > 1, "expected several chunks, got {c2}");
         assert_eq!(mem.len(), 20_000);
@@ -594,5 +949,31 @@ mod tests {
                 assert!((w[0].0, &w[0].1) <= (w[1].0, &w[1].1));
             }
         }
+        // Sorted chunks kept in memory (all, or the first few) read the same.
+        for keep in [u64::MAX, 3 << 20] {
+            let (out, c) = run(1 << 20, 50_000, keep);
+            assert!(c > 1);
+            assert!(out == disk);
+        }
+    }
+
+    #[test]
+    fn keeps_chunks_in_memory_within_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let sorter = Sorter::with_memory(dir.path(), 1 << 20, 3 << 20).unwrap();
+        let sink = sorter.sink();
+        for i in 0..400u64 {
+            let mut buf = RecordBuf::default();
+            for j in 0..100u64 {
+                buf.push(SortKey::new((i * 31 + j) % 5000, 0, 0, 0), &[7u8; 64]);
+            }
+            sink.send(buf);
+        }
+        drop(sink);
+        let runs = sorter.finish().unwrap();
+        assert!(runs.memory_chunks >= 1, "{}", runs.memory_chunks);
+        assert!(runs.memory_bytes <= 3 << 20);
+        assert!(runs.disk_bytes > 0);
+        assert!(runs.chunk_count() > 0);
     }
 }

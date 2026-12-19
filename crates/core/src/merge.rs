@@ -506,6 +506,9 @@ pub fn merge_multi_where(
 /// One polygon in tile coordinates (exterior and holes; rings are closed).
 type TilePolygon = Vec<Vec<[i32; 2]>>;
 
+/// Polygons in one feature from which [`merge_nearby_polygons`] merges clusters in parallel.
+const PARALLEL_MERGE_POLYGONS: usize = 1000;
+
 /// Merges nearby polygons (an approximation of Planetiler's `FeatureMerge.mergeNearbyPolygons`).
 ///
 /// Polygons with identical attributes within `dist` (extent units) of each other form clusters;
@@ -525,17 +528,20 @@ pub fn merge_nearby_polygons(
             return true;
         };
         let polys = std::mem::take(polys);
-        let mut merged: Vec<TilePolygon> = Vec::with_capacity(polys.len());
-        for cluster in clusters_by_proximity(polys, dist) {
-            if cluster.len() > 1 && dist > 0.0 {
-                // Simplification and integer rounding can make edges cross, so re-fill to make them
-                // valid (Planetiler fixes every polygon with snapAndFixPolygon before encoding).
-                let shapes = grow_and_shrink(&cluster, dist);
-                merged.extend(fix_polygons(&shapes).unwrap_or(shapes));
-            } else {
-                merged.extend(cluster);
-            }
-        }
+        let n = polys.len();
+        let clusters = clusters_by_proximity(polys, dist);
+        // A dense tile (a city's z13 buildings) takes seconds alone; merge its clusters in parallel
+        // so that idle threads help instead of waiting for it. Output order is kept.
+        let merged: Vec<TilePolygon> = if n >= PARALLEL_MERGE_POLYGONS {
+            let points = |c: &Vec<TilePolygon>| c.iter().flatten().map(Vec::len).sum::<usize>();
+            let parts = map_helped(clusters, points, move |c| merge_cluster(c, dist));
+            parts.into_iter().flatten().collect()
+        } else {
+            clusters
+                .into_iter()
+                .flat_map(|c| merge_cluster(c, dist))
+                .collect()
+        };
         let out: Vec<TilePolygon> = merged
             .into_iter()
             .filter(|p| (ring_area2(&p[0]).abs() as f64) / 2.0 >= min_area)
@@ -551,6 +557,104 @@ pub fn merge_nearby_polygons(
         f.geometry = TileGeometry::Polygon(out);
         !f.geometry.is_empty()
     });
+}
+
+/// Grows, unions and shrinks a cluster of 2+ polygons (see [`merge_nearby_polygons`]).
+fn merge_cluster(cluster: Vec<TilePolygon>, dist: f64) -> Vec<TilePolygon> {
+    if cluster.len() > 1 && dist > 0.0 {
+        // Simplification and integer rounding can make edges cross, so re-fill to make them valid
+        // (Planetiler fixes every polygon with snapAndFixPolygon before encoding).
+        let shapes = grow_and_shrink(&cluster, dist);
+        fix_polygons(&shapes).unwrap_or(shapes)
+    } else {
+        cluster
+    }
+}
+
+/// Maps `items` with `f` in parallel and in order: this thread works through them, costliest
+/// first, while idle pool threads help. Unlike `par_iter`, it never picks up unrelated pool work
+/// while it waits for its helpers (rayon would have it finish that first, so a tile that all
+/// writing waits for could wait for others' tiles); it waits at most for the items in progress.
+fn map_helped<T, R, F>(items: Vec<T>, cost: impl Fn(&T) -> usize, f: F) -> Vec<R>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(T) -> R + Send + Sync + 'static,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct Shared<T, R, F> {
+        items: Vec<Mutex<Option<T>>>,
+        order: Vec<usize>,
+        next: AtomicUsize,
+        results: Vec<Mutex<Option<std::thread::Result<R>>>>,
+        /// Items not done, and the time helpers spent on items.
+        left: Mutex<(usize, Duration)>,
+        done: Condvar,
+        f: F,
+    }
+    impl<T, R, F: Fn(T) -> R> Shared<T, R, F> {
+        /// Does items until none are left to claim.
+        fn work(&self, helper: bool) {
+            loop {
+                let k = self.next.fetch_add(1, Ordering::Relaxed);
+                let Some(&i) = self.order.get(k) else { return };
+                let item = self.items[i].lock().unwrap().take().expect("claimed once");
+                let t = Instant::now();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(item)));
+                let took = t.elapsed();
+                *self.results[i].lock().unwrap() = Some(r);
+                let mut left = self.left.lock().unwrap();
+                left.0 -= 1;
+                if helper {
+                    left.1 += took;
+                }
+                if left.0 == 0 {
+                    self.done.notify_all();
+                }
+            }
+        }
+    }
+
+    let n = items.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(cost(&items[i])));
+    let shared = Arc::new(Shared {
+        items: items.into_iter().map(|t| Mutex::new(Some(t))).collect(),
+        order,
+        next: AtomicUsize::new(0),
+        results: (0..n).map(|_| Mutex::new(None)).collect(),
+        left: Mutex::new((n, Duration::ZERO)),
+        done: Condvar::new(),
+        f,
+    });
+    // Helpers that start after all is claimed return at once.
+    for _ in 0..rayon::current_num_threads()
+        .saturating_sub(1)
+        .min(n.saturating_sub(1))
+    {
+        let shared = shared.clone();
+        rayon::spawn(move || shared.work(true));
+    }
+    shared.work(false);
+    let t = Instant::now();
+    let mut left = shared.left.lock().unwrap();
+    while left.0 > 0 {
+        left = shared.done.wait(left).unwrap();
+    }
+    let helped = left.1;
+    drop(left);
+    crate::pipeline::credit_stage(helped, t.elapsed());
+    shared
+        .results
+        .iter()
+        .map(|r| match r.lock().unwrap().take().expect("all done") {
+            Ok(r) => r,
+            Err(panic) => std::panic::resume_unwind(panic),
+        })
+        .collect()
 }
 
 /// Clusters polygons within `dist` of each other (union-find; bboxes prune candidates before
@@ -584,23 +688,57 @@ fn clusters_by_proximity(polys: Vec<TilePolygon>, dist: f64) -> Vec<Vec<TilePoly
         }
         i
     }
-    // Sweep by min x and compare y only for overlapping x ranges.
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| bbox[i][0]);
-    let mut active: Vec<usize> = Vec::new();
-    for &i in &order {
-        let b = bbox[i];
-        active.retain(|&j| bbox[j][2] + d >= b[0]);
-        for &j in &active {
-            let c = bbox[j];
-            if c[1] <= b[3] + d && b[1] <= c[3] + d {
+    // Candidates are pairs whose bboxes, extended by d to the right and bottom, overlap. Find them
+    // in a grid of cells about twice the mean spacing (a city tile has tens of thousands of
+    // buildings): each pair is tested in the cell holding the top-left of the overlap.
+    let ext: Vec<[i32; 4]> = bbox
+        .iter()
+        .map(|b| [b[0], b[1], b[2].saturating_add(d), b[3].saturating_add(d)])
+        .collect();
+    let all = ext
+        .iter()
+        .fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        });
+    let (w, h) = (
+        (all[2] - all[0]) as f64 + 1.0,
+        (all[3] - all[1]) as f64 + 1.0,
+    );
+    let cell = ((w * h / n as f64).sqrt() * 2.0).max(16.0);
+    let cols = ((w / cell).ceil() as usize).clamp(1, 4096);
+    let rows = ((h / cell).ceil() as usize).clamp(1, 4096);
+    let col = |x: i32| (((x - all[0]) as f64 / cell) as usize).min(cols - 1);
+    let row = |y: i32| (((y - all[1]) as f64 / cell) as usize).min(rows - 1);
+    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); cols * rows];
+    for (i, e) in ext.iter().enumerate() {
+        for r in row(e[1])..=row(e[3]) {
+            for c in col(e[0])..=col(e[2]) {
+                cells[r * cols + c].push(i);
+            }
+        }
+    }
+    for (k, list) in cells.iter().enumerate() {
+        for (a, &i) in list.iter().enumerate() {
+            let b = ext[i];
+            for &j in &list[a + 1..] {
+                let c = ext[j];
+                if c[0] > b[2] || b[0] > c[2] || c[1] > b[3] || b[1] > c[3] {
+                    continue;
+                }
+                if row(b[1].max(c[1])) * cols + col(b[0].max(c[0])) != k {
+                    continue;
+                }
                 let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                 if ri != rj && polygons_within(&polys[i], &polys[j], dist) {
                     parent[ri] = rj;
                 }
             }
         }
-        active.push(i);
     }
     let mut index: HashMap<usize, usize> = HashMap::default();
     let mut out: Vec<Vec<TilePolygon>> = Vec::new();
@@ -1027,6 +1165,176 @@ fn shrink_shape(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<[f64; 2]>>
     Some(rings)
 }
 
+/// Turns to the left under this (in a ring offset to the left) join the offset edges at the
+/// intersection of their lines; sharper ones go through the original corner (see [`shrink_raw`]).
+const RAW_SLIGHT_TURN: f64 = 15.0 * std::f64::consts::PI / 180.0;
+
+/// Shrinks a union result (exterior and holes, open rings) like [`shrink_shape`] for the shapes it
+/// leaves: large ones, ones splitting at a neck, rings meeting. Each ring is replaced by its raw
+/// offset ([`raw_offset`]); where the raw rings wind positively is the shrunk shape, found by
+/// [`positive_area`]. `None` where that cannot handle it. Unlike offset_ring, edges reversing
+/// between a reflex and a convex corner are kept, so tiny zigzags (from rounding the union) can
+/// cut a longer mitre notch, as i_overlay's do at notches.
+fn shrink_raw(shape: &[Vec<[f64; 2]>], dist: f64) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    let raw = raw_offset(shape, dist, 0)?;
+    let boxes: Vec<[i64; 4]> = raw.iter().map(|r| int_bbox(r)).collect();
+    positive_area(&raw, &overlapping(&boxes), &mut None)
+}
+
+/// Bbox (`[min x, min y, max x, max y]`) of a ring.
+fn int_bbox(r: &[[i64; 2]]) -> [i64; 4] {
+    r.iter()
+        .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| {
+            [
+                b[0].min(q[0]),
+                b[1].min(q[1]),
+                b[2].max(q[0]),
+                b[3].max(q[1]),
+            ]
+        })
+}
+
+/// A perturbation for corner or edge `k` of a raw offset, 8 to 1031 in [`positive_area`]'s units
+/// (under 0.02 extent units): spread widely so that walls of neighbors on one line (and on 45°
+/// lines, common in rounded small buildings) rarely end up on one line or touching.
+fn perturbation(k: usize, kind: u64) -> f64 {
+    let h = (k as u64 ^ kind << 40).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (8 + (h >> 54)) as f64
+}
+
+/// Turns under this away from a growing offset join the offset edge ends directly, like
+/// i_overlay (see [`grow_convex_ring`]).
+const RAW_BEVEL_TURN: f64 = 5.0 * std::f64::consts::PI / 180.0;
+
+/// The raw offset (Clipper's method) of each ring of a shape (exterior and holes; open or closed
+/// rings) by `dist` inward (negative: outward), in [`positive_area`]'s units: offset edges joined
+/// by the mitre at corners turning away from the offset (cut at sharp ones) and through the
+/// original corner at ones turning into it, so the region swept by each edge is a full strip.
+/// Where the result winds positively is the offset shape. `salt` varies the perturbation. `None`
+/// for degenerate rings or reversing corners.
+fn raw_offset(shape: &[Vec<[f64; 2]>], dist: f64, salt: usize) -> Option<Vec<Vec<[i64; 2]>>> {
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
+    let sharp = -MITER_MIN_ANGLE.cos();
+    let clip = 1.0 / (MITER_MIN_ANGLE / 2.0).tan();
+    let slight = RAW_SLIGHT_TURN.cos();
+    let bevel = RAW_BEVEL_TURN.cos();
+    // 1 offsetting to the left (inward), -1 to the right.
+    let side = dist.signum();
+    // positive_area's units over extent units.
+    let scale = OUTLINE_SCALE * PERTURB as f64;
+    let max = (1i64 << 17) * PERTURB;
+    let mut raw: Vec<Vec<[i64; 2]>> = Vec::with_capacity(shape.len());
+    let mut corners = salt * 7;
+    for (ri, ring) in shape.iter().enumerate() {
+        let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+        for &q in ring {
+            if pts.last() != Some(&q) {
+                pts.push(q);
+            }
+        }
+        while pts.len() > 1 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        let n = pts.len();
+        if n < 3 {
+            return None;
+        }
+        // Exteriors positive, holes negative: the shape is on the left of travel.
+        let area2: f64 = (0..n).map(|i| cross(pts[i], pts[(i + 1) % n])).sum();
+        if area2 == 0.0 {
+            return None;
+        }
+        if (area2 > 0.0) != (ri == 0) {
+            pts.reverse();
+        }
+        let mut u = Vec::with_capacity(n);
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dy);
+            u.push([dx / len, dy / len]);
+        }
+        // Each edge's offset differs by a few units of the perturbation, so that walls on one line
+        // (on either side of a notch) are not offset onto one line; edges continuing almost
+        // straight keep the amount, or their offset lines would meet far away.
+        let mut extra = vec![0.0; n];
+        let straight = 5f64.to_radians().cos();
+        let first = (1..=n)
+            .find(|&k| dot(u[k - 1], u[k % n]) < straight)
+            .unwrap_or(0)
+            % n;
+        for j in 0..n {
+            let k = (first + j) % n;
+            let prev = (k + n - 1) % n;
+            extra[k] = if j > 0 && dot(u[prev], u[k]) >= straight {
+                extra[prev]
+            } else {
+                corners += 1;
+                perturbation(corners, 0) / scale
+            };
+        }
+        let off = |i: usize, p: [f64; 2]| {
+            let t = dist + side * extra[i];
+            [p[0] - u[i][1] * t, p[1] + u[i][0] * t]
+        };
+        let mut out: Vec<[i64; 2]> = Vec::with_capacity(n * 2);
+        let mut push = |q: [f64; 2]| {
+            let q = [(q[0] * scale).round() as i64, (q[1] * scale).round() as i64];
+            if q[0].abs() > max || q[1].abs() > max {
+                return false;
+            }
+            if out.last() != Some(&q) {
+                out.push(q);
+            }
+            true
+        };
+        for k in 0..n {
+            let i = (k + n - 1) % n;
+            let (c, d) = (cross(u[i], u[k]), dot(u[i], u[k]));
+            let p = pts[k];
+            let (e, s) = (off(i, p), off(k, p));
+            let ok = if c * side > 0.0 && d <= slight {
+                // Into the offset: through the corner, moved out by a few units of the
+                // perturbation (different per corner) so that such detours along one wall are
+                // not collinear.
+                corners += 1;
+                let m = perturbation(corners, 1) / scale;
+                let q = [
+                    p[0] + (u[i][0] - u[k][0]) * m,
+                    p[1] + (u[i][1] - u[k][1]) * m,
+                ];
+                push(e) && push(q) && push(s)
+            } else if c * side < 0.0 && d < sharp {
+                // Sharp corner away from the offset: mitre cut at clip * dist from the corner.
+                let t = clip * dist.abs();
+                push([e[0] + u[i][0] * t, e[1] + u[i][1] * t])
+                    && push([s[0] - u[k][0] * t, s[1] - u[k][1] * t])
+            } else if c.abs() < 1e-12 {
+                d >= 0.0 && push(e) && push(s)
+            } else if side < 0.0 && c * side < 0.0 && d > bevel {
+                // Growing: join the ends of a slight turn directly.
+                push(e) && push(s)
+            } else {
+                // Mitre: where the offset lines meet.
+                let t = cross([s[0] - e[0], s[1] - e[1]], u[k]) / c;
+                push([e[0] + u[i][0] * t, e[1] + u[i][1] * t])
+            };
+            if !ok {
+                return None;
+            }
+        }
+        while out.len() > 1 && out.first() == out.last() {
+            out.pop();
+        }
+        if out.len() < 3 {
+            return None;
+        }
+        raw.push(out);
+    }
+    Some(raw)
+}
+
 /// Squared distance from point p to segment ab.
 fn seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -1055,22 +1363,184 @@ fn point_in_ring_f(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
     inside
 }
 
-/// Unions grown rings (exteriors of hole-free polygons; open, positive area, integers in
-/// 1/OUTLINE_SCALE units) without i_overlay. For small groups, i_overlay spends more time setting
-/// up than on the union itself (most z13 building groups are small). Cuts each edge at
-/// intersections and links the parts outside all other rings. Returns `None` (leave it to
-/// i_overlay) for too many points, self-intersecting rings, or edges that still overlap or vertices
-/// on edges after the slight growth. The result is rounded to 1/OUTLINE_SCALE units like
-/// i_overlay; exteriors have positive area, holes negative, and coordinates are divided by
-/// OUTLINE_SCALE.
-fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
-    const MAX_POINTS: usize = 256;
-    let total: usize = rings.iter().map(Vec::len).sum();
+/// For each bbox (`[min x, min y, max x, max y]`), the others it overlaps, ascending: sweeps over
+/// x in bands of y, as dense blocks group thousands of rings (a sweep over the whole height keeps
+/// hundreds of them active).
+fn overlapping(boxes: &[[i64; 4]]) -> Near {
+    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
+    let n = boxes.len();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    if n < 2 {
+        return Near::from_pairs(n, &mut pairs);
+    }
+    let lo = boxes.iter().map(|b| b[1]).min().unwrap_or(0);
+    let hi = boxes.iter().map(|b| b[3]).max().unwrap_or(0);
+    // About as many bands as rings along y in a square block.
+    let bands = (n.isqrt() / 2).clamp(1, 256) as i64;
+    let span = hi - lo + 1;
+    let band = |y: i64| ((y - lo) as i128 * bands as i128 / span as i128) as usize;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by_key(|&r| boxes[r][0]);
+    // Boxes per band, by min x.
+    let mut start = vec![0usize; bands as usize + 1];
+    for b in boxes {
+        for k in band(b[1])..=band(b[3]) {
+            start[k + 1] += 1;
+        }
+    }
+    for k in 0..bands as usize {
+        start[k + 1] += start[k];
+    }
+    let mut fill = start.clone();
+    let mut members = vec![0usize; start[bands as usize]];
+    for &r in &order {
+        let b = boxes[r];
+        for k in band(b[1])..=band(b[3]) {
+            members[fill[k]] = r;
+            fill[k] += 1;
+        }
+    }
+    // Boxes reaching the sweep line, with their rings; those left behind are dropped while testing.
+    let mut active: Vec<([i64; 4], usize)> = Vec::new();
+    for k in 0..bands as usize {
+        active.clear();
+        for &r in &members[start[k]..start[k + 1]] {
+            let b = boxes[r];
+            let mut kept = 0;
+            for m in 0..active.len() {
+                let (c, s) = active[m];
+                if c[2] < b[0] {
+                    continue;
+                }
+                active[kept] = (c, s);
+                kept += 1;
+                // A pair overlapping in several bands counts in the band of its overlap's min y.
+                if !apart(b, c) && band(b[1].max(c[1])) == k {
+                    pairs.push((r, s));
+                }
+            }
+            active.truncate(kept);
+            active.push((b, r));
+        }
+    }
+    Near::from_pairs(n, &mut pairs)
+}
+
+/// For each of `n` rings, the rings it may meet, ascending (all lists in one buffer).
+struct Near {
+    start: Vec<usize>,
+    list: Vec<usize>,
+}
+
+impl Near {
+    /// From unordered pairs (each listed once), consumed.
+    fn from_pairs(n: usize, pairs: &mut Vec<(usize, usize)>) -> Near {
+        let mut start = vec![0usize; n + 1];
+        for &(a, b) in pairs.iter() {
+            start[a + 1] += 1;
+            start[b + 1] += 1;
+        }
+        for k in 0..n {
+            start[k + 1] += start[k];
+        }
+        let mut fill = start.clone();
+        let mut list = vec![0usize; start[n]];
+        for &(a, b) in pairs.iter() {
+            list[fill[a]] = b;
+            fill[a] += 1;
+            list[fill[b]] = a;
+            fill[b] += 1;
+        }
+        pairs.clear();
+        for k in 0..n {
+            list[start[k]..start[k + 1]].sort_unstable();
+        }
+        Near { start, list }
+    }
+}
+
+impl std::ops::Index<usize> for Near {
+    type Output = [usize];
+    fn index(&self, r: usize) -> &[usize] {
+        &self.list[self.start[r]..self.start[r + 1]]
+    }
+}
+
+/// A ring's edges ordered by their least x, to find those meeting a box.
+#[derive(Clone)]
+struct EdgeIndex {
+    /// Edge bboxes (`[min x, min y, max x, max y]`) and edge numbers, by min x.
+    edges: Vec<([i64; 4], usize)>,
+    /// Widest edge.
+    width: i64,
+}
+
+impl EdgeIndex {
+    fn new(ring: &[[i64; 2]]) -> EdgeIndex {
+        let n = ring.len();
+        let mut edges: Vec<([i64; 4], usize)> = (0..n)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                (
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[0].max(b[0]),
+                        a[1].max(b[1]),
+                    ],
+                    i,
+                )
+            })
+            .collect();
+        edges.sort_unstable_by_key(|e| e.0[0]);
+        let width = edges.iter().map(|e| e.0[2] - e.0[0]).max().unwrap_or(0);
+        EdgeIndex { edges, width }
+    }
+
+    /// Appends the edges whose bbox meets `b` (touching included), ascending.
+    fn find(&self, b: [i64; 4], out: &mut Vec<usize>) {
+        let from = self
+            .edges
+            .partition_point(|e| e.0[0] < b[0].saturating_sub(self.width));
+        let start = out.len();
+        for (e, i) in &self.edges[from..] {
+            if e[0] > b[2] {
+                break;
+            }
+            if e[2] >= b[0] && e[1] <= b[3] && b[1] <= e[3] {
+                out.push(*i);
+            }
+        }
+        out[start..].sort_unstable();
+    }
+}
+
+/// Points from which [`positive_area`] finds a ring's crossings by a sweep or an [`EdgeIndex`]
+/// rather than testing all pairs of edges.
+const SWEEP_MIN_POINTS: usize = 64;
+
+/// Scale of [`positive_area`]'s coordinates over 1/OUTLINE_SCALE units.
+const PERTURB: i64 = 4096;
+
+/// Unions grown rings (open, integers in 1/OUTLINE_SCALE units; exteriors with positive area,
+/// holes negative) without i_overlay, about 3-5 times faster on z13 buildings (i_overlay's setup
+/// dominates small groups, and its sweep slows on dense blocks of thousands of buildings). Cuts
+/// each edge at intersections and links the parts on the boundary of the area with positive
+/// winding (rings may cross themselves). `raw` holds the [`raw_offset`] by `-dist` of each of
+/// `shapes`; rings still touching after the slight growth are perturbed again a few times. Returns
+/// `None` (leave it to i_overlay) for rings that keep touching, or zero-width spikes. The result is
+/// rounded to 1/OUTLINE_SCALE units like i_overlay; exteriors have positive area, holes negative,
+/// and coordinates are divided by OUTLINE_SCALE.
+fn union_rings(
+    rings: &[Vec<IntPoint>],
+    shapes: &[Vec<Vec<[f64; 2]>>],
+    raw: Vec<Vec<Vec<[i64; 2]>>>,
+    dist: f64,
+) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     // Max coordinate such that orientation tests (products of differences) fit in i64 after scaling
     // by PERTURB.
     const MAX_COORD: i32 = 1 << 17;
-    if total > MAX_POINTS
-        || rings.iter().any(|r| r.len() < 3)
+    if rings.iter().any(|r| r.len() < 3)
         || rings
             .iter()
             .flatten()
@@ -1079,13 +1549,59 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         return None;
     }
     // Collinear edges and vertices on edges are common when growing adjacent buildings. Avoid them
-    // by scaling coordinates by PERTURB and growing each ring by a slightly different amount (8-120
-    // in 1/PERTURB units, under 0.002 px). Growing rather than shifting means exactly touching
-    // rings overlap and join.
-    const PERTURB: i64 = 4096;
-    let mut pts: Vec<Vec<[i64; 2]>> = Vec::with_capacity(rings.len());
-    for (k, r) in rings.iter().enumerate() {
-        let eps = (8 + (k * 37) % 449 / 4) as f64;
+    // by scaling coordinates by PERTURB and growing each ring by a slightly different amount (8-519
+    // in 1/PERTURB units, under 0.001 px), spread widely so that a corner of one ring rarely lands
+    // on another's edge. Growing rather than shifting means exactly touching rings overlap and
+    // join.
+    // Largest move of a corner relative to the growth (the mitre of a 162° turn, 1 + dot = 0.05).
+    const MAX_SHIFT: f64 = 6.324_555_320_336_759;
+    // Rings whose bboxes (widened by the growth, under 1 unit) overlap, in positive_area's units;
+    // `raw` rings (already in them) follow `rings`, widened by RAW_SLACK so that they stay valid
+    // when a shape's offset is perturbed again.
+    let wide: Vec<[i64; 4]> = rings
+        .iter()
+        .map(|r| {
+            r.iter()
+                .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, q| {
+                    let (x, y) = (q.x as i64, q.y as i64);
+                    [
+                        b[0].min(x - 1),
+                        b[1].min(y - 1),
+                        b[2].max(x + 1),
+                        b[3].max(y + 1),
+                    ]
+                })
+                .map(|v| v * PERTURB)
+        })
+        .chain(raw.iter().flatten().map(|r| {
+            let b = int_bbox(r);
+            [
+                b[0] - RAW_SLACK,
+                b[1] - RAW_SLACK,
+                b[2] + RAW_SLACK,
+                b[3] + RAW_SLACK,
+            ]
+        }))
+        .collect();
+    let near = overlapping(&wide);
+    // Growth per ring. Neighbors growing by the same amount leave aligned walls (common in blocks
+    // of buildings) exactly collinear, so take another amount where an earlier neighbor has it.
+    let pick = |k: usize, m: usize| {
+        let h = ((k + m * 211) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        8 + (h >> 55) as i64
+    };
+    let mut grow: Vec<i64> = Vec::with_capacity(rings.len());
+    for k in 0..rings.len() {
+        let nk = &near[k];
+        let taken = |e: i64| nk.iter().take_while(|&&j| j < k).any(|&j| grow[j] == e);
+        let e = (0..64)
+            .map(|m| pick(k, m))
+            .find(|&e| !taken(e))
+            .unwrap_or(pick(k, 0));
+        grow.push(e);
+    }
+    let grow_ring = |r: &[IntPoint], eps: i64| -> Option<Vec<[i64; 2]>> {
+        let eps = eps as f64;
         let n = r.len();
         let unit = |a: IntPoint, b: IntPoint| {
             let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
@@ -1098,27 +1614,187 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
             let (a, b) = (unit(r[(i + n - 1) % n], r[i]), unit(r[i], r[(i + 1) % n]));
             let dot = a[0] * b[0] + a[1] * b[1];
             // Leave reversing corners to i_overlay (including NaN from zero-length edges).
-            if (1.0 + dot).partial_cmp(&0.05) != Some(std::cmp::Ordering::Greater) {
+            if (1.0 + dot).partial_cmp(&1e-6) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
-            let k = eps / (1.0 + dot);
+            // The mitre of a sharp corner (narrow notches are common in grown building outlines)
+            // reaches far; limit the move to that of a 162° turn (under 0.8 units). The ring still
+            // contains the original.
+            let k = eps / (1.0 + dot) * (MAX_SHIFT / (2.0 / (1.0 + dot)).sqrt()).min(1.0);
             out.push([
                 r[i].x as i64 * PERTURB + ((a[0] + b[0]) * k).round() as i64,
                 r[i].y as i64 * PERTURB + ((a[1] + b[1]) * k).round() as i64,
             ]);
         }
-        pts.push(out);
+        Some(out)
+    };
+    let mut pts: Vec<Vec<[i64; 2]>> = Vec::with_capacity(wide.len());
+    for (r, &e) in rings.iter().zip(&grow) {
+        pts.push(grow_ring(r, e)?);
     }
+    // The shape of each raw ring, and each shape's first ring.
+    let mut owner = Vec::with_capacity(wide.len() - rings.len());
+    let mut first = Vec::with_capacity(raw.len());
+    for (s, r) in raw.into_iter().enumerate() {
+        first.push(pts.len());
+        owner.extend(std::iter::repeat_n(s, r.len()));
+        pts.extend(r);
+    }
+    // Rings may still touch where coordinates coincide exactly (such as walls on one line offset by
+    // the same amount). Perturb one of the two again (alternating) and retry.
+    let mut tries = vec![0; shapes.len()];
+    for attempt in 0..UNION_ATTEMPTS {
+        let mut touching = None;
+        if let Some(u) = positive_area(&pts, &near, &mut touching) {
+            return Some(u);
+        }
+        let (a, b) = touching?;
+        if attempt + 1 == UNION_ATTEMPTS {
+            break;
+        }
+        let r = if attempt % 2 == 0 { b } else { a };
+        if r < rings.len() {
+            let taken =
+                |e: i64| e == grow[r] || near[r].iter().any(|&j| j < rings.len() && grow[j] == e);
+            let e = (64..128)
+                .map(|m| pick(r, m + attempt * 64))
+                .find(|&e| !taken(e))?;
+            grow[r] = e;
+            pts[r] = grow_ring(&rings[r], e)?;
+        } else {
+            let s = owner[r - rings.len()];
+            tries[s] += 1;
+            let new = raw_offset(&shapes[s], -dist, raw_salt(s, tries[s]))?;
+            for (i, ring) in new.into_iter().enumerate() {
+                let (b, w) = (int_bbox(&ring), wide[first[s] + i]);
+                if b[0] < w[0] || b[1] < w[1] || b[2] > w[2] || b[3] > w[3] {
+                    return None;
+                }
+                pts[first[s] + i] = ring;
+            }
+        }
+    }
+    None
+}
+
+/// How often [`union_rings`] perturbs touching rings again before giving up.
+const UNION_ATTEMPTS: usize = 6;
+
+/// Slack around raw offset rings' bboxes in [`union_rings`], in [`positive_area`]'s units (1
+/// extent unit): another perturbation moves corners far less (the perturbation's 1031 units
+/// spread over a mitre of a 5° turn are about 12k).
+const RAW_SLACK: i64 = OUTLINE_SCALE as i64 * PERTURB;
+
+/// The salt of [`raw_offset`] for shape `k` of a group in its `attempt`th perturbation.
+fn raw_salt(k: usize, attempt: usize) -> usize {
+    1 + k * 13 + attempt * 0x10_0000
+}
+
+/// The boundary of where `pts` (rings in 1/(OUTLINE_SCALE·PERTURB) units, perturbed so that no
+/// vertex lies on another edge) wind positively, as shapes (exterior positive, holes negative)
+/// rounded to 1/OUTLINE_SCALE units and in extent units. `near[r]` lists the rings whose bbox may
+/// meet ring r's, ascending. Rings may cross themselves and each other. `None` where an edge
+/// touches another (then `touching` names their rings) or a corner reverses.
+fn positive_area(
+    pts: &[Vec<[i64; 2]>],
+    near: &Near,
+    touching: &mut Option<(usize, usize)>,
+) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    AREA_SCRATCH.with_borrow_mut(|scratch| {
+        let out = positive_area_in(pts, near, touching, scratch);
+        scratch.trim();
+        out
+    })
+}
+
+/// Working buffers of [`positive_area`], kept per thread (it runs for many small groups, and
+/// allocating them each time was a few percent of building merge time).
+#[derive(Default)]
+struct AreaScratch {
+    bbox: Vec<[i64; 4]>,
+    offs: Vec<usize>,
+    verts: Vec<[f64; 2]>,
+    eboxes: Vec<[i64; 4]>,
+    splits: Vec<(usize, f64, usize, i32)>,
+    sorted: Vec<(usize, f64, usize, i32)>,
+    order: Vec<usize>,
+    active: Vec<usize>,
+    pairs: Vec<(usize, usize)>,
+    found: Vec<usize>,
+    js: Vec<usize>,
+    cand: Vec<usize>,
+    start: Vec<usize>,
+    fill: Vec<usize>,
+    next: Vec<usize>,
+    used: Vec<bool>,
+    ring: Vec<[i64; 2]>,
+}
+
+impl AreaScratch {
+    /// Frees buffers grown by a very large group.
+    fn trim(&mut self) {
+        const KEEP: usize = 1 << 16;
+        if self.verts.capacity() > KEEP || self.splits.capacity() > KEEP {
+            *self = AreaScratch::default();
+        }
+    }
+}
+
+thread_local! {
+    static AREA_SCRATCH: std::cell::RefCell<AreaScratch> = Default::default();
+}
+
+fn positive_area_in(
+    pts: &[Vec<[i64; 2]>],
+    near: &Near,
+    touching: &mut Option<(usize, usize)>,
+    scratch: &mut AreaScratch,
+) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    let AreaScratch {
+        bbox,
+        offs,
+        verts,
+        eboxes,
+        splits,
+        sorted,
+        order,
+        active,
+        pairs,
+        found,
+        js,
+        cand,
+        start,
+        fill,
+        next,
+        used,
+        ring,
+    } = scratch;
+    for v in [
+        &mut *offs,
+        &mut *order,
+        &mut *active,
+        &mut *found,
+        &mut *js,
+        &mut *cand,
+    ] {
+        v.clear();
+    }
+    bbox.clear();
+    verts.clear();
+    eboxes.clear();
+    splits.clear();
+    pairs.clear();
+    let total: usize = pts.iter().map(Vec::len).sum();
+    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
     let orient = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
-    let mut bbox = Vec::with_capacity(pts.len());
-    for r in &pts {
+    for r in pts {
         let n = r.len();
         let area2: i128 = (0..n)
             .map(|i| orient(r[0], r[i], r[(i + 1) % n]) as i128)
             .sum();
-        if area2 <= 0 {
+        if area2 == 0 {
             return None;
         }
         let mut b = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
@@ -1132,117 +1808,252 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         }
         bbox.push(b);
     }
-    let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
     // Vertices: the original points (point i of ring r is offs[r] + i) followed by intersections.
     // Edge offs[r] + i runs from point i to the next.
-    let mut offs = Vec::with_capacity(pts.len());
-    let mut verts: Vec<[f64; 2]> = Vec::with_capacity(total * 2);
-    for r in &pts {
+    // Edge bboxes (`eboxes`), indexed like the edges.
+    for r in pts {
         offs.push(verts.len());
         verts.extend(r.iter().map(|q| [q[0] as f64, q[1] as f64]));
+        let n = r.len();
+        eboxes.extend((0..n).map(|i| {
+            let (a, b) = (r[i], r[(i + 1) % n]);
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ]
+        }));
     }
-    // Intersections: (edge, position along it, vertex, +1 if passing it enters another ring, -1 if
-    // it leaves).
-    let mut splits: Vec<(usize, f64, usize, i32)> = Vec::new();
+    // Intersections: (edge, position along it, vertex, change in the other ring's winding: +1
+    // passing to the left of its edge, -1 to the right).
+    // Tests edge i of ring r1 against edge j of ring r2 (i < j in one ring), whose bboxes
+    // overlap, recording a crossing. `None` where they touch.
+    let mut test = |r1: usize, i: usize, r2: usize, j: usize| -> Option<()> {
+        let (p1, p2) = (&pts[r1], &pts[r2]);
+        let n1 = p1.len();
+        let (a, b) = (p1[i], p1[(i + 1) % n1]);
+        let (c, d) = (p2[j], p2[(j + 1) % p2.len()]);
+        let (o1, o2) = (orient(a, b, c), orient(a, b, d));
+        if r1 == r2 && (j == i + 1 || (i == 0 && j == n1 - 1)) {
+            // Adjacent edges share one point; leave reversing or collinear continuations to
+            // i_overlay.
+            if (if j == i + 1 { o2 } else { o1 }) == 0 {
+                *touching = Some((r1, r1));
+                return None;
+            }
+            return Some(());
+        }
+        let (o3, o4) = (orient(c, d, a), orient(c, d, b));
+        if o1 == 0 || o2 == 0 || o3 == 0 || o4 == 0 {
+            // A zero puts an endpoint on the other edge's line. Segments meet only crossing
+            // properly (all nonzero) or with an endpoint on the other segment: leave touching to
+            // i_overlay, and go on when the point lies beyond the segment (such as walls on one
+            // line on either side of a notch).
+            let on = |p: [i64; 2], q: [i64; 2], r: [i64; 2]| {
+                p[0] >= q[0].min(r[0])
+                    && p[0] <= q[0].max(r[0])
+                    && p[1] >= q[1].min(r[1])
+                    && p[1] <= q[1].max(r[1])
+            };
+            let touch = (o1 == 0 && on(c, a, b))
+                || (o2 == 0 && on(d, a, b))
+                || (o3 == 0 && on(a, c, d))
+                || (o4 == 0 && on(b, c, d));
+            if touch {
+                *touching = Some((r1, r2));
+                return None;
+            }
+            return Some(());
+        }
+        if (o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0) {
+            return Some(());
+        }
+        let t = o3 as f64 / (o3 - o4) as f64;
+        let u = o1 as f64 / (o1 - o2) as f64;
+        let v = verts.len();
+        verts.push([
+            a[0] as f64 + t * (b[0] - a[0]) as f64,
+            a[1] as f64 + t * (b[1] - a[1]) as f64,
+        ]);
+        // Rings have positive area, so crossing to the left of the other edge enters the other
+        // ring.
+        splits.push((offs[r1] + i, t, v, if o4 > 0 { 1 } else { -1 }));
+        splits.push((offs[r2] + j, u, v, if o2 > 0 { 1 } else { -1 }));
+        Some(())
+    };
+    // Large rings' edges by x, built when first needed.
+    let mut xindex: Vec<Option<EdgeIndex>> = vec![None; pts.len()];
+    fn index<'a>(
+        r: usize,
+        xindex: &'a mut [Option<EdgeIndex>],
+        pts: &[Vec<[i64; 2]>],
+    ) -> &'a EdgeIndex {
+        xindex[r].get_or_insert_with(|| EdgeIndex::new(&pts[r]))
+    }
     for (r1, p1) in pts.iter().enumerate() {
         let n1 = p1.len();
-        for (r2, p2) in pts.iter().enumerate().skip(r1) {
-            if r1 != r2 && apart(bbox[r1], bbox[r2]) {
+        let e1 = &eboxes[offs[r1]..offs[r1] + n1];
+        // The ring itself, then overlapping later rings (the order of a scan over all pairs, which
+        // numbers the intersections and so decides where output rings start).
+        if n1 >= SWEEP_MIN_POINTS {
+            // Large rings (offsets of dense blocks) against themselves: pairs of edges whose
+            // bboxes overlap from a sweep over x, in scan order.
+            let boxes = e1;
+            order.clear();
+            order.extend(0..n1);
+            order.sort_unstable_by_key(|&i| boxes[i][0]);
+            active.clear();
+            pairs.clear();
+            for &i in order.iter() {
+                let b = boxes[i];
+                active.retain(|&j| boxes[j][2] >= b[0]);
+                for &j in active.iter() {
+                    let c = boxes[j];
+                    if c[1] <= b[3] && b[1] <= c[3] {
+                        pairs.push((i.min(j), i.max(j)));
+                    }
+                }
+                active.push(i);
+            }
+            pairs.sort_unstable();
+            for &(i, j) in pairs.iter() {
+                test(r1, i, r1, j)?;
+            }
+        } else {
+            for i in 0..n1 {
+                for j in i + 1..n1 {
+                    if !apart(e1[i], e1[j]) {
+                        test(r1, i, r1, j)?;
+                    }
+                }
+            }
+        }
+        for r2 in near[r1].iter().copied().filter(|&r2| r2 > r1) {
+            let n2 = pts[r2].len();
+            let e2 = &eboxes[offs[r2]..offs[r2] + n2];
+            // Edges of r1 meeting r2's bbox, ascending.
+            let is = &mut *found;
+            is.clear();
+            if n1 >= SWEEP_MIN_POINTS {
+                index(r1, &mut xindex, pts).find(bbox[r2], is);
+            } else {
+                is.extend((0..n1).filter(|&i| !apart(e1[i], bbox[r2])));
+            }
+            if is.is_empty() {
                 continue;
             }
-            let n2 = p2.len();
-            for i in 0..n1 {
-                let (a, b) = (p1[i], p1[(i + 1) % n1]);
-                let eb = [
-                    a[0].min(b[0]),
-                    a[1].min(b[1]),
-                    a[0].max(b[0]),
-                    a[1].max(b[1]),
-                ];
-                if r1 != r2 && apart(eb, bbox[r2]) {
-                    continue;
-                }
-                for j in if r1 == r2 { i + 1 } else { 0 }..n2 {
-                    let (c, d) = (p2[j], p2[(j + 1) % n2]);
-                    let fb = [
-                        c[0].min(d[0]),
-                        c[1].min(d[1]),
-                        c[0].max(d[0]),
-                        c[1].max(d[1]),
-                    ];
-                    if apart(eb, fb) {
-                        continue;
+            if n2 < SWEEP_MIN_POINTS {
+                // Only r2's edges meeting r1's bbox can meet r1's edges.
+                cand.clear();
+                cand.extend((0..n2).filter(|&j| !apart(e2[j], bbox[r1])));
+            }
+            for &i in is.iter() {
+                if n2 >= SWEEP_MIN_POINTS {
+                    js.clear();
+                    index(r2, &mut xindex, pts).find(e1[i], js);
+                    for &j in js.iter() {
+                        test(r1, i, r2, j)?;
                     }
-                    let (o1, o2) = (orient(a, b, c), orient(a, b, d));
-                    if r1 == r2 && (j == i + 1 || (i == 0 && j == n1 - 1)) {
-                        // Adjacent edges share one point; leave reversing or collinear
-                        // continuations to i_overlay.
-                        if (if j == i + 1 { o2 } else { o1 }) == 0 {
-                            return None;
+                } else {
+                    for &j in cand.iter() {
+                        if !apart(e1[i], e2[j]) {
+                            test(r1, i, r2, j)?;
                         }
-                        continue;
                     }
-                    let (o3, o4) = (orient(c, d, a), orient(c, d, b));
-                    if o1 == 0 || o2 == 0 || o3 == 0 || o4 == 0 {
-                        return None;
-                    }
-                    if (o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0) {
-                        continue;
-                    }
-                    if r1 == r2 {
-                        return None;
-                    }
-                    let t = o3 as f64 / (o3 - o4) as f64;
-                    let u = o1 as f64 / (o1 - o2) as f64;
-                    let v = verts.len();
-                    verts.push([
-                        a[0] as f64 + t * (b[0] - a[0]) as f64,
-                        a[1] as f64 + t * (b[1] - a[1]) as f64,
-                    ]);
-                    // Rings have positive area, so crossing to the left of the other edge enters
-                    // the other ring.
-                    splits.push((offs[r1] + i, t, v, if o4 > 0 { 1 } else { -1 }));
-                    splits.push((offs[r2] + j, u, v, if o2 > 0 { 1 } else { -1 }));
                 }
             }
         }
     }
-    splits.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
-    // How many other rings contain a point (integer test; vertices never lie on other rings'
-    // boundaries).
-    let depth = |r: usize, m: [i64; 2]| {
-        pts.iter()
-            .enumerate()
-            .filter(|&(s, q)| {
-                let b = bbox[s];
-                if s == r || m[0] < b[0] || m[0] > b[2] || m[1] < b[1] || m[1] > b[3] {
-                    return false;
+    // Order by edge, then position along it: bucket by edge (a few splits each), then sort.
+    {
+        start.clear();
+        start.resize(total + 1, 0);
+        for s in splits.iter() {
+            start[s.0 + 1] += 1;
+        }
+        for e in 0..total {
+            start[e + 1] += start[e];
+        }
+        fill.clear();
+        fill.extend_from_slice(start);
+        sorted.clear();
+        sorted.resize(splits.len(), (0, 0.0, 0, 0));
+        for s in splits.iter() {
+            sorted[fill[s.0]] = *s;
+            fill[s.0] += 1;
+        }
+        for e in 0..total {
+            let part = &mut sorted[start[e]..start[e + 1]];
+            if part.len() > 1 {
+                part.sort_unstable_by(|x, y| x.1.total_cmp(&y.1));
+            }
+        }
+        std::mem::swap(splits, sorted);
+    }
+    // Winding number of all rings just right of the start of ring r's first edge: at a point P
+    // beside the edge's midpoint M (coordinates doubled to stay integers), P = M + δ·n for the
+    // edge's right normal n and an infinitesimal δ, less the crossings before the midpoint. `None`
+    // if that is undecided (an edge along n through M).
+    let start_winding = |r: usize| -> Option<i32> {
+        let p = &pts[r];
+        let (a, b) = (p[0], p[1]);
+        let m = [a[0] + b[0], a[1] + b[1]];
+        let nrm = [b[1] - a[1], a[0] - b[0]];
+        // Whether a (doubled) y is at most P's.
+        let below = |y: i64| y < m[1] || (y == m[1] && nrm[1] >= 0);
+        // Side of P relative to c -> d: positive left.
+        let side = |c: [i64; 2], d: [i64; 2]| {
+            let (ex, ey) = ((d[0] - c[0]) as i128, (d[1] - c[1]) as i128);
+            let o = 2 * ex * (m[1] - 2 * c[1]) as i128 - 2 * ey * (m[0] - 2 * c[0]) as i128;
+            if o != 0 {
+                o.signum()
+            } else {
+                (ex * nrm[1] as i128 - ey * nrm[0] as i128).signum()
+            }
+        };
+        let mut w = 0;
+        for s in std::iter::once(r).chain(near[r].iter().copied()) {
+            let bb = bbox[s];
+            if m[0] > 2 * bb[2] || m[1] < 2 * bb[1] - 1 || m[1] > 2 * bb[3] + 1 {
+                continue;
+            }
+            let q = &pts[s];
+            let n = q.len();
+            for i in 0..n {
+                let (c, d) = (q[i], q[(i + 1) % n]);
+                let (cb, db) = (below(2 * c[1]), below(2 * d[1]));
+                if cb == db {
+                    continue;
                 }
-                let mut inside = false;
-                let n = q.len();
-                for i in 0..n {
-                    let (a, c) = (q[i], q[(i + n - 1) % n]);
-                    if (a[1] > m[1]) != (c[1] > m[1]) {
-                        // Whether m is left of edge c->a (when a.y > c.y).
-                        let o = orient(c, a, m);
-                        if (o > 0) == (a[1] > c[1]) {
-                            inside = !inside;
-                        }
-                    }
+                match side(c, d) {
+                    0 => return None,
+                    o if cb && o > 0 => w += 1,
+                    o if db && o < 0 => w -= 1,
+                    _ => {}
                 }
-                inside
-            })
-            .count() as i32
+            }
+        }
+        Some(w)
     };
-    // Cut edges at intersections, keep only parts outside all other rings, and link start to end.
-    // The containment depth is computed at each ring's first point and updated at each
-    // intersection.
-    let mut next = vec![usize::MAX; verts.len()];
+    // Cut edges at intersections, keep the parts on the boundary, and link start to end. The
+    // winding just right of each part is computed at each ring's start and updated at each
+    // intersection; a part is on the boundary of the area with positive winding where it is 0 (its
+    // left has 1). Self-intersecting rings work too.
+    next.clear();
+    next.resize(verts.len(), usize::MAX);
     let mut kept = 0;
     let mut k = 0;
     for (r, p) in pts.iter().enumerate() {
         let n = p.len();
-        let mut d = depth(r, p[0]);
+        let first = offs[r];
+        let before_mid: i32 = splits[k..]
+            .iter()
+            .take_while(|s| s.0 == first && s.1 < 0.5)
+            .map(|s| s.3)
+            .sum();
+        let start = start_winding(r)? - before_mid;
+        let mut d = start;
         for i in 0..n {
             let e = offs[r] + i;
             let mut u = e;
@@ -1268,7 +2079,7 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
                 }
             }
         }
-        if d != depth(r, p[0]) {
+        if d != start {
             return None;
         }
     }
@@ -1276,7 +2087,8 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
     let straight = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
         orient(a, b, c) == 0 && (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) > 0
     };
-    let mut used = vec![false; verts.len()];
+    used.clear();
+    used.resize(verts.len(), false);
     let mut outers: Vec<(f64, Vec<[f64; 2]>)> = Vec::new();
     let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut walked = 0;
@@ -1287,7 +2099,7 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         // Round to integers in 1/OUTLINE_SCALE units like i_overlay, removing duplicate and
         // collinear points (this removes the tiny edges from the growth perturbation; without
         // rounding i_overlay's outline can return odd shapes).
-        let mut ring: Vec<[i64; 2]> = Vec::new();
+        ring.clear();
         let mut v = start;
         let mut len = 0;
         while !used[v] {
@@ -1359,19 +2171,37 @@ fn union_rings(rings: &[Vec<IntPoint>]) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
         return None;
     }
     // Each hole goes into the smallest exterior containing it.
-    let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(outers.len());
+    if holes.is_empty() {
+        return Some(outers.into_iter().map(|(_, r)| vec![r]).collect());
+    }
     let mut order: Vec<usize> = (0..outers.len()).collect();
     order.sort_by(|&a, &b| outers[a].0.total_cmp(&outers[b].0));
-    let mut slot = vec![0; outers.len()];
-    for (k, (_, ring)) in outers.iter().enumerate() {
-        slot[k] = shapes.len();
-        shapes.push(vec![ring.clone()]);
-    }
+    let outer_bbox: Vec<[f64; 4]> = outers
+        .iter()
+        .map(|(_, r)| {
+            r.iter()
+                .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| {
+                    [
+                        b[0].min(q[0]),
+                        b[1].min(q[1]),
+                        b[2].max(q[0]),
+                        b[3].max(q[1]),
+                    ]
+                })
+        })
+        .collect();
+    let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = outers.into_iter().map(|(_, r)| vec![r]).collect();
     for h in holes {
-        let k = *order
-            .iter()
-            .find(|&&k| point_in_ring_f(h[0], &outers[k].1))?;
-        shapes[slot[k]].push(h);
+        let p = h[0];
+        let k = *order.iter().find(|&&k| {
+            let b = outer_bbox[k];
+            p[0] >= b[0]
+                && p[0] <= b[2]
+                && p[1] >= b[1]
+                && p[1] <= b[3]
+                && point_in_ring_f(p, &shapes[k][0])
+        })?;
+        shapes[k].push(h);
     }
     Some(shapes)
 }
@@ -1398,8 +2228,8 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
             .unwrap_or_else(|_| shapes.outline(&style))
     };
     // Grow: convex hole-free polygons (most buildings) just need their corners pushed out, so
-    // compute them here. i_overlay's outline resolves overlaps per contour and is slow for many
-    // small polygons.
+    // compute them here. (i_overlay's outline resolves overlaps per contour and is slow for many
+    // small polygons.)
     let mut grown: Vec<Vec<IntPoint>> = Vec::new();
     let mut rest: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
     let to_int = |q: [f64; 2]| {
@@ -1413,6 +2243,9 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
             && let Some(g) = grow_convex_ring(ring, dist)
         {
             grown.push(g.into_iter().map(to_int).collect());
+            continue;
+        }
+        if p.first().is_none_or(|r| r.len() < 4) {
             continue;
         }
         // i_overlay contours are open (first point not repeated). Pass exteriors positive and holes
@@ -1433,50 +2266,80 @@ fn grow_and_shrink(polys: &[TilePolygon], dist: f64) -> Vec<TilePolygon> {
                 .collect(),
         );
     }
-    if !rest.is_empty() {
+    // The others grow by their raw offset, which the union resolves (rings winding over themselves
+    // included); i_overlay grows only those it cannot handle.
+    let mut raw: Vec<Vec<Vec<[i64; 2]>>> = Vec::new();
+    let mut raw_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let mut slow: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    for shape in rest {
+        // Perturbed differently per polygon, so that walls of neighbors on one line are not
+        // offset onto one line.
+        match raw_offset(&shape, -dist, raw_salt(raw_shapes.len(), 0)) {
+            Some(r) => {
+                raw.push(r);
+                raw_shapes.push(shape);
+            }
+            None => slow.push(shape),
+        }
+    }
+    if !slow.is_empty() {
         grown.extend(
-            outline(&rest, dist)
+            outline(&slow, dist)
                 .into_iter()
                 .flatten()
                 .map(|c| c.into_iter().map(to_int).collect()),
         );
     }
-    // Union the grown polygons. Groups with few points (99% of Hokkaido z13 buildings) use
-    // union_rings. For the rest, i_overlay's Frag solver is faster for groups with many points
-    // (dense blocks; ~10% less CPU on Tokyo z13 buildings, same output), the default for smaller
-    // ones.
-    let points: usize = grown.iter().map(Vec::len).sum();
-    let solver = if points >= FRAG_MIN_POINTS {
-        Solver::FRAG
-    } else {
-        Solver::AUTO
-    };
-    let grown: Vec<Vec<Vec<[f64; 2]>>> = match union_rings(&grown) {
+    // Union the grown polygons with union_rings (all but 0.4% of Tokyo z13 building groups). For
+    // the rest, i_overlay's Frag solver is faster for groups with many points (dense blocks), the
+    // default for smaller ones.
+    let united = union_rings(&grown, &raw_shapes, raw, dist);
+    let grown: Vec<Vec<Vec<[f64; 2]>>> = match united {
         Some(u) => u,
-        None => Overlay::new_custom(grown.len(), Default::default(), solver)
-            .simplify_source(&grown, FillRule::Positive)
-            .into_iter()
-            .map(|shape| {
-                shape
-                    .into_iter()
-                    .map(|c| {
-                        c.into_iter()
-                            .map(|q| [q.x as f64 / OUTLINE_SCALE, q.y as f64 / OUTLINE_SCALE])
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect(),
+        None => {
+            if !raw_shapes.is_empty() {
+                grown.extend(
+                    outline(&raw_shapes, dist)
+                        .into_iter()
+                        .flatten()
+                        .map(|c| c.into_iter().map(to_int).collect()),
+                );
+            }
+            let points: usize = grown.iter().map(Vec::len).sum();
+            let solver = if points >= FRAG_MIN_POINTS {
+                Solver::FRAG
+            } else {
+                Solver::AUTO
+            };
+            Overlay::new_custom(grown.len(), Default::default(), solver)
+                .simplify_source(&grown, FillRule::Positive)
+                .into_iter()
+                .map(|shape| {
+                    shape
+                        .into_iter()
+                        .map(|c| {
+                            c.into_iter()
+                                .map(|q| [q.x as f64 / OUTLINE_SCALE, q.y as f64 / OUTLINE_SCALE])
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect()
+        }
     };
     // Shrink: per union result, intersect the offset edge lines (i_overlay's outline resolves
-    // overlaps per shape and is slow; this handles 70% of Hokkaido z13 buildings). Only shapes this
-    // cannot handle go to i_overlay.
+    // overlaps per shape and is slow; this handles 70% of Hokkaido z13 buildings). Most of the
+    // rest (splitting at necks, rings meeting, large blocks) take the raw offset; only shapes
+    // neither can handle go to i_overlay (2% of the points of Tokyo z13 buildings).
     let mut shrunk: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(grown.len());
     let mut rest: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
     for shape in grown {
-        match shrink_shape(&shape, dist) {
-            Some(s) => shrunk.push(s),
-            None => rest.push(shape),
+        if let Some(s) = shrink_shape(&shape, dist) {
+            shrunk.push(s);
+        } else if let Some(s) = shrink_raw(&shape, dist) {
+            shrunk.extend(s);
+        } else {
+            rest.push(shape);
         }
     }
     if !rest.is_empty() {
@@ -2570,6 +3433,239 @@ mod tests {
     }
 
     #[test]
+    fn shapes_are_grown_raw_like_i_overlay() {
+        use i_overlay::mesh::float::outline::offset::OutlineOffset;
+        use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+        let area = |r: &[[f64; 2]]| {
+            (0..r.len())
+                .map(|i| {
+                    let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f64>()
+                / 2.0
+        };
+        let measure = |shapes: &[Vec<Vec<[f64; 2]>>]| {
+            let total: f64 = shapes.iter().flatten().map(|r| area(r)).sum();
+            (total, shapes.len())
+        };
+        // Grown by raw_offset and united by union_rings, as grow_and_shrink does.
+        let check = |shape: Vec<Vec<[f64; 2]>>, dist: f64| {
+            let raw = raw_offset(&shape, -dist, 1)
+                .unwrap_or_else(|| panic!("should handle shape {shape:?}"));
+            let fast = union_rings(&[], std::slice::from_ref(&shape), vec![raw], dist)
+                .unwrap_or_else(|| panic!("should unite shape {shape:?}"));
+            let style = OutlineStyle::new(dist).line_join(LineJoin::Miter(MITER_MIN_ANGLE));
+            let oriented: Vec<Vec<[f64; 2]>> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    if (area(r) > 0.0) == (i == 0) {
+                        r.clone()
+                    } else {
+                        r.iter().rev().copied().collect()
+                    }
+                })
+                .collect();
+            let slow = vec![oriented]
+                .outline_fixed_scale(&style, OUTLINE_SCALE)
+                .unwrap();
+            let ((a, n), (b, m)) = (measure(&fast), measure(&slow));
+            assert!(n == m && (a - b).abs() < 0.3, "{fast:?} {slow:?}");
+            fast
+        };
+        // Reflex corners (through the corner), either orientation, a closed ring.
+        let l = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![l.clone()], 1.0);
+        check(vec![l.iter().rev().copied().collect()], 1.0);
+        let mut closed = l.clone();
+        closed.push(l[0]);
+        check(vec![closed], 1.0);
+        // A sharp corner is cut; a narrow notch fills in.
+        let spike = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.0, 1.0],
+            [0.0, 10.0],
+        ];
+        check(vec![spike], 0.5);
+        let notch = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [5.0, 4.0],
+            [5.0, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        assert_eq!(check(vec![notch], 1.0)[0].len(), 1);
+        // Courtyards shrink, small ones vanish.
+        let sq = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+        let yard = vec![
+            sq.clone(),
+            vec![[5.0, 5.0], [5.0, 15.0], [15.0, 15.0], [15.0, 5.0]],
+        ];
+        assert_eq!(check(yard, 1.0)[0].len(), 2);
+        let small = vec![sq, vec![[9.0, 9.0], [9.0, 11.0], [11.0, 11.0], [11.0, 9.0]]];
+        assert_eq!(check(small, 1.5)[0].len(), 1);
+    }
+
+    #[test]
+    fn shapes_are_shrunk_raw_like_i_overlay() {
+        use i_overlay::mesh::float::outline::offset::OutlineOffset;
+        use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+        let area = |r: &[[f64; 2]]| {
+            (0..r.len())
+                .map(|i| {
+                    let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f64>()
+                / 2.0
+        };
+        // Total area (holes negative) and number of parts.
+        let measure = |shapes: &[Vec<Vec<[f64; 2]>>]| {
+            let total: f64 = shapes.iter().flatten().map(|r| area(r)).sum();
+            (total, shapes.len())
+        };
+        let check = |shape: Vec<Vec<[f64; 2]>>, dist: f64| {
+            let raw =
+                shrink_raw(&shape, dist).unwrap_or_else(|| panic!("should handle shape {shape:?}"));
+            for s in &raw {
+                assert!(area(&s[0]) > 0.0 && s[1..].iter().all(|h| area(h) < 0.0));
+            }
+            let style = OutlineStyle::new(-dist).line_join(LineJoin::Miter(MITER_MIN_ANGLE));
+            let oriented: Vec<Vec<[f64; 2]>> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    if (area(r) > 0.0) == (i == 0) {
+                        r.clone()
+                    } else {
+                        r.iter().rev().copied().collect()
+                    }
+                })
+                .collect();
+            let slow = vec![oriented]
+                .outline_fixed_scale(&style, OUTLINE_SCALE)
+                .unwrap();
+            let ((a, n), (b, m)) = (measure(&raw), measure(&slow));
+            assert!(n == m && (a - b).abs() < 0.2, "{raw:?} {slow:?}");
+            n
+        };
+        let sq = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]];
+        assert_eq!(check(sq.clone(), 1.0), 1);
+        // Reflex corners (mitred, a sharp one cut), in either orientation.
+        let l = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![l.clone()], 1.0);
+        check(vec![l.iter().rev().copied().collect()], 1.0);
+        let v = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.5, 10.0],
+            [5.0, 5.0],
+            [4.5, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![v], 0.5);
+        // Collinear walls on either side of a notch and of a bump.
+        let notch = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [9.5, 4.0],
+            [9.5, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![notch], 1.0);
+        let bump = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [10.5, 4.0],
+            [10.5, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        check(vec![bump], 1.0);
+        // Holes grow.
+        let window = vec![
+            sq[0].clone(),
+            vec![[4.0, 4.0], [4.0, 6.0], [6.0, 6.0], [6.0, 4.0]],
+        ];
+        check(window, 1.0);
+        // Splitting at a neck, a U whose arms stay apart, and vanishing (the hole meets the
+        // exterior; the whole shape).
+        let dumbbell = vec![vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [20.0, 4.0],
+            [20.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 10.0],
+            [20.0, 10.0],
+            [20.0, 5.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ]];
+        assert_eq!(check(dumbbell, 1.0), 2);
+        let u = vec![vec![
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 20.0],
+            [20.0, 20.0],
+            [20.0, 6.0],
+            [10.0, 6.0],
+            [10.0, 20.0],
+            [0.0, 20.0],
+        ]];
+        assert_eq!(check(u, 2.0), 1);
+        let thin_wall = vec![
+            sq[0].clone(),
+            vec![[1.5, 1.5], [1.5, 8.5], [8.5, 8.5], [8.5, 1.5]],
+        ];
+        assert_eq!(check(thin_wall, 1.0), 0);
+        assert_eq!(check(sq, 6.0), 0);
+    }
+
+    #[test]
+    fn helped_map_keeps_order_and_panics() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let items: Vec<u64> = (0..500).collect();
+        let out = pool.install(|| map_helped(items, |&i| (i % 7) as usize, |i| i * 2));
+        assert_eq!(out, (0..500).map(|i| i * 2).collect::<Vec<_>>());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.install(|| map_helped((0..50).collect(), |_| 0, |i: u32| assert!(i != 30)))
+        }));
+        assert!(r.is_err());
+    }
+
+    #[test]
     fn rings_are_unioned_like_i_overlay() {
         use i_overlay::core::fill_rule::FillRule;
         use i_overlay::core::overlay::Overlay;
@@ -2588,21 +3684,23 @@ mod tests {
                 .sum::<f64>()
                 / 2.0
         };
-        // Per polygon (exterior area, hole areas), largest first.
+        // Per polygon (exterior area, hole areas), sorted.
         let summary = |shapes: &[Vec<Vec<[f64; 2]>>]| {
             let mut v: Vec<(i64, Vec<i64>)> = shapes
                 .iter()
                 .map(|s| {
                     let a = |r: &Vec<[f64; 2]>| (area(r) * 256.0).round() as i64;
-                    (a(&s[0]), s[1..].iter().map(a).collect())
+                    let mut holes: Vec<i64> = s[1..].iter().map(a).collect();
+                    holes.sort();
+                    (a(&s[0]), holes)
                 })
                 .collect();
             v.sort();
             v
         };
         let check = |rings: Vec<Vec<IntPoint>>| {
-            let fast =
-                union_rings(&rings).unwrap_or_else(|| panic!("should handle rings {rings:?}"));
+            let fast = union_rings(&rings, &[], Vec::new(), 0.0)
+                .unwrap_or_else(|| panic!("should handle rings {rings:?}"));
             let slow: Vec<Vec<Vec<[f64; 2]>>> = Overlay::new(16)
                 .simplify_source(&rings, FillRule::Positive)
                 .into_iter()
@@ -2659,9 +3757,86 @@ mod tests {
             ring(&[[0, 0], [100, 10], [90, 110], [-10, 100]]),
             ring(&[[50, -20], [160, 40], [100, 150], [0, 60]]),
         ]);
-        // Self-intersecting or reversed rings are left to i_overlay.
-        assert!(union_rings(&[ring(&[[0, 0], [100, 100], [100, 0], [0, 100]])]).is_none());
-        assert!(union_rings(&[ring(&[[0, 0], [0, 100], [100, 100], [100, 0]])]).is_none());
+        // A hole (negative ring) inside its exterior, partly covered by another ring, and a ring
+        // inside the hole.
+        let holed = check(vec![
+            rect(0, 0, 300, 300),
+            ring(&[[100, 100], [100, 200], [200, 200], [200, 100]]),
+            rect(150, 120, 100, 30),
+            rect(120, 160, 20, 20),
+        ]);
+        assert_eq!(holed.len(), 2);
+        assert_eq!(holed.iter().map(Vec::len).sum::<usize>(), 3);
+        // A narrow notch (reflex corners turning over 170°) next to another ring.
+        check(vec![
+            ring(&[
+                [0, 0],
+                [200, 0],
+                [200, 100],
+                [105, 100],
+                [101, 10],
+                [97, 100],
+                [0, 100],
+            ]),
+            rect(150, 50, 100, 100),
+        ]);
+        // Walls on one line on either side of a spike, and a ring on that line beyond the ring.
+        check(vec![
+            ring(&[
+                [0, 0],
+                [300, 0],
+                [300, 100],
+                [200, 100],
+                [150, 160],
+                [100, 100],
+                [0, 100],
+            ]),
+            rect(400, 50, 100, 100),
+        ]);
+        // A block of hundreds of rectangles with aligned walls, touching and overlapping.
+        let block: Vec<Vec<IntPoint>> = (0..20)
+            .flat_map(|i| (0..20).map(move |j| (i, j)))
+            .filter(|(i, j)| (i * 7 + j * 3) % 11 != 0)
+            .map(|(i, j)| rect(i * 100, j * 100, 100 + (i + j) % 3 * 10, 100))
+            .collect();
+        assert!(block.iter().map(Vec::len).sum::<usize>() > 1000);
+        check(block);
+        // Self-intersecting rings: a bow tie (one lobe has negative winding), a ring winding twice
+        // around part of itself, and one overlapping another ring.
+        check(vec![ring(&[[0, 0], [100, 100], [100, 0], [0, 100]])]);
+        check(vec![ring(&[
+            [0, 0],
+            [300, 0],
+            [300, 300],
+            [100, 300],
+            [100, 100],
+            [200, 100],
+            [200, 200],
+            [0, 200],
+        ])]);
+        check(vec![
+            ring(&[[0, 0], [300, 0], [300, 100], [50, 100], [50, 300], [0, 300]]),
+            ring(&[[20, 20], [400, 50], [20, 80]]),
+            rect(150, 50, 300, 200),
+        ]);
+        // Zero-width spikes are left to i_overlay.
+        assert!(
+            union_rings(
+                &[ring(&[
+                    [0, 0],
+                    [100, 0],
+                    [100, 100],
+                    [50, 100],
+                    [50, 200],
+                    [50, 100],
+                    [0, 100]
+                ])],
+                &[],
+                Vec::new(),
+                0.0
+            )
+            .is_none()
+        );
     }
 
     #[test]

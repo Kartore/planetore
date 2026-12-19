@@ -3,7 +3,9 @@
 //! Areas and lengths are measured in world coordinates (`[0, 1]`). To convert to pixels at zoom z,
 //! multiply lengths by `256 * 2^z` and areas by its square.
 
-use crate::geom::{Geometry, Point};
+use std::borrow::Cow;
+
+use crate::geom::{Geometry, Point, clip_to_box};
 
 /// Signed ring area (clockwise is positive with y pointing down).
 fn ring_area(ring: &[Point]) -> f64 {
@@ -352,11 +354,40 @@ fn widest_interior(rings: &[Vec<Point>]) -> Option<(f64, Point)> {
 }
 
 /// Area of the intersection of two polygons.
+///
+/// Only the parts inside both bounding boxes can overlap, so a polygon reaching beyond the other's
+/// box is clipped to the common box first. Matching a small OSM lake against a large Natural Earth
+/// lake (Smallwood Reservoir has 24k vertices) then overlays a few vertices instead of all of them.
 pub fn intersection_area(a: &Geometry, b: &Geometry) -> f64 {
     use i_overlay::core::fill_rule::FillRule;
     use i_overlay::core::overlay_rule::OverlayRule;
     use i_overlay::float::single::SingleFloatOverlay;
-    let (Geometry::Polygon(pa), Geometry::Polygon(pb)) = (a, b) else {
+    let (Geometry::Polygon(_), Geometry::Polygon(_)) = (a, b) else {
+        return 0.0;
+    };
+    let (Some(ba), Some(bb)) = (a.bbox(), b.bbox()) else {
+        return 0.0;
+    };
+    let common = [
+        ba[0].max(bb[0]),
+        ba[1].max(bb[1]),
+        ba[2].min(bb[2]),
+        ba[3].min(bb[3]),
+    ];
+    if common[0] >= common[2] || common[1] >= common[3] {
+        return 0.0;
+    }
+    fn clip<'a>(g: &'a Geometry, b: &[f64; 4], to: [f64; 4]) -> Option<Cow<'a, Geometry>> {
+        if b[0] >= to[0] && b[1] >= to[1] && b[2] <= to[2] && b[3] <= to[3] {
+            Some(Cow::Borrowed(g))
+        } else {
+            clip_to_box(g, to).map(Cow::Owned)
+        }
+    }
+    let (Some(a), Some(b)) = (clip(a, &ba, common), clip(b, &bb, common)) else {
+        return 0.0;
+    };
+    let (Geometry::Polygon(pa), Geometry::Polygon(pb)) = (a.as_ref(), b.as_ref()) else {
         return 0.0;
     };
     let shapes = pa.overlay_as::<i64>(pb, OverlayRule::Intersect, FillRule::EvenOdd);
@@ -853,6 +884,68 @@ mod tests {
         let a = Geometry::Polygon(vec![vec![square(0.0, 0.0, 2.0)]]);
         let b = Geometry::Polygon(vec![vec![square(1.0, 1.0, 2.0)]]);
         assert!((intersection_area(&a, &b) - 1.0).abs() < 1e-6);
+        // Disjoint or only touching
+        let c = Geometry::Polygon(vec![vec![square(2.0, 0.0, 1.0)]]);
+        assert_eq!(intersection_area(&a, &c), 0.0);
+        let d = Geometry::Polygon(vec![vec![square(5.0, 5.0, 1.0)]]);
+        assert_eq!(intersection_area(&a, &d), 0.0);
+    }
+
+    /// Clipping the larger polygon to the common box gives the same area as overlaying it whole:
+    /// a comb (concave, with a hole) against small squares inside, across and outside its teeth.
+    #[test]
+    fn overlap_area_of_a_large_concave_polygon() {
+        let mut outer = vec![[0.0, 0.0]];
+        for i in 0..50 {
+            let x = i as f64 * 2.0;
+            outer.extend([[x, 10.0], [x + 1.0, 10.0], [x + 1.0, 1.0], [x + 2.0, 1.0]]);
+        }
+        outer.extend([[100.0, 0.0], [0.0, 0.0]]);
+        let hole = vec![
+            [40.2, 0.2],
+            [40.2, 0.8],
+            [60.8, 0.8],
+            [60.8, 0.2],
+            [40.2, 0.2],
+        ];
+        let comb = Geometry::Polygon(vec![vec![outer, hole]]);
+        let whole = |s: &Geometry| {
+            use i_overlay::core::fill_rule::FillRule;
+            use i_overlay::core::overlay_rule::OverlayRule;
+            use i_overlay::float::single::SingleFloatOverlay;
+            let (Geometry::Polygon(pa), Geometry::Polygon(pb)) = (&comb, s) else {
+                unreachable!()
+            };
+            pa.overlay_as::<i64>(pb, OverlayRule::Intersect, FillRule::EvenOdd)
+                .iter()
+                .map(|s| {
+                    let rings: Vec<Vec<Point>> = s
+                        .iter()
+                        .map(|r| {
+                            let mut r = r.clone();
+                            r.push(r[0]);
+                            r
+                        })
+                        .collect();
+                    polygon_area(&rings)
+                })
+                .sum::<f64>()
+        };
+        for (x, y, size) in [
+            (0.5, 0.5, 3.0),
+            (10.3, 2.0, 0.5),
+            (11.2, 3.0, 0.5),
+            (39.0, 0.0, 4.0),
+            (50.0, 0.4, 0.3),
+            (98.5, -1.0, 5.0),
+            (-3.0, 4.0, 1.0),
+        ] {
+            let s = Geometry::Polygon(vec![vec![square(x, y, size)]]);
+            let want = whole(&s);
+            for got in [intersection_area(&comb, &s), intersection_area(&s, &comb)] {
+                assert!((got - want).abs() < 1e-9, "{x},{y},{size}: {got} != {want}");
+            }
+        }
     }
 
     #[test]

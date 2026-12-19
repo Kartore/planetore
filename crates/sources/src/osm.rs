@@ -13,9 +13,11 @@
 //! read the rings are assembled and emitted ([`crate::multipolygon`]).
 
 use std::cell::OnceCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, channel, sync_channel};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -30,7 +32,7 @@ use planetore_core::{
 use rayon::prelude::*;
 
 use crate::multipolygon::{MemberWay, assemble};
-use crate::nodestore::{NodeStore, NodeStoreKind, NodeStoreWriter, pack, unpack};
+use crate::nodestore::{NodeStore, NodeStoreKind, NodeStoreWriter, PackedRun, pack, unpack};
 use crate::waystore::{WayStore, WayStoreWriter};
 
 /// How the node store is chosen.
@@ -95,8 +97,143 @@ struct StoredWay {
     coords: Vec<u64>,
 }
 
-/// Blobs decompressed per batch, as a multiple of the thread count.
-const BATCH_PER_THREAD: usize = 4;
+/// Blocks read and not yet processed, as a multiple of the thread count.
+const IN_FLIGHT_PER_THREAD: usize = 8;
+
+/// A block's second stage in [`OsmPbfSource::stream_blocks`].
+type SecondStage<'env, B> = Box<dyn FnOnce() -> Result<B> + Send + 'env>;
+
+/// What the tasks of [`OsmPbfSource::stream_blocks`] send to the calling thread.
+enum StreamMsg<A, B> {
+    First {
+        seq: usize,
+        offset: Option<u64>,
+        value: A,
+    },
+    Second {
+        seq: usize,
+        value: B,
+    },
+    ReadEnd(usize),
+    Failed(anyhow::Error),
+    Panicked(Box<dyn std::any::Any + Send>),
+}
+
+/// Pass 2's first stage of a block: its node coordinates, and the block itself if it has ways.
+#[derive(Default)]
+struct NodePart {
+    coords: NodeCoords,
+    ways: Option<PrimitiveBlock>,
+}
+
+/// A block's node coordinates for the node store: encoded already for the packed table (so the
+/// writer thread only appends), or as `(ID, packed coordinates)`.
+enum NodeCoords {
+    Run(PackedRun),
+    List(Vec<(i64, u64)>),
+}
+
+impl Default for NodeCoords {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+impl NodeCoords {
+    fn len(&self) -> usize {
+        match self {
+            Self::Run(r) => r.len(),
+            Self::List(l) => l.len(),
+        }
+    }
+}
+
+/// Bounds the blocks in flight in [`OsmPbfSource::stream_blocks`]: the reader waits for room.
+struct BlockFlow {
+    /// Blocks in flight, and whether to stop.
+    state: Mutex<(usize, bool)>,
+    room: Condvar,
+    limit: usize,
+}
+
+impl BlockFlow {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new((0, false)),
+            room: Condvar::new(),
+            limit,
+        }
+    }
+
+    /// Waits for room for one more block; false once stopped.
+    fn enter(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        while s.0 >= self.limit && !s.1 {
+            s = self.room.wait(s).unwrap();
+        }
+        s.0 += 1;
+        !s.1
+    }
+
+    fn leave(&self) {
+        self.state.lock().unwrap().0 -= 1;
+        self.room.notify_one();
+    }
+
+    /// Stops the reader when dropped.
+    fn stopper(&self) -> impl Drop + '_ {
+        struct Stop<'a>(&'a BlockFlow);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.state.lock().unwrap().1 = true;
+                self.0.room.notify_all();
+            }
+        }
+        Stop(self)
+    }
+}
+
+/// Drops the part of a PBF already read from the page cache when the file is large next to the
+/// memory, so it does not push out the node store (which ways look up at random).
+struct CacheDropper {
+    file: Option<std::fs::File>,
+    done: u64,
+}
+
+impl CacheDropper {
+    /// Drops in steps of this many bytes.
+    const STEP: u64 = 256 << 20;
+
+    fn new(path: &Path, len: u64) -> Self {
+        let big = planetore_core::stats::available_memory_bytes().is_some_and(|m| len > m / 4);
+        let file = (cfg!(target_os = "linux") && big)
+            .then(|| std::fs::File::open(path).ok())
+            .flatten();
+        Self { file, done: 0 }
+    }
+
+    /// Drops what lies before `offset`.
+    fn drop_before(&mut self, offset: u64) {
+        let Some(file) = &self.file else { return };
+        if offset < self.done + Self::STEP {
+            return;
+        }
+        planetore_core::stats::drop_page_cache(file, offset, false);
+        self.done = offset;
+    }
+}
+
+/// Decompresses a data blob (`None` for other blobs).
+fn decode(blob: osmpbf::Blob) -> Result<Option<PrimitiveBlock>> {
+    let offset = blob.offset();
+    match blob
+        .decode()
+        .with_context(|| offset.map_or_else(String::new, at))?
+    {
+        BlobDecode::OsmData(block) => Ok(Some(block)),
+        _ => Ok(None),
+    }
+}
 
 impl OsmPbfSource {
     pub fn new(name: &str, path: &Path, tmp_dir: &Path) -> Self {
@@ -221,14 +358,72 @@ impl OsmPbfSource {
     }
 
     /// In a type-sorted PBF (nodes, ways, relations), the offset of the first data blob containing
-    /// relations and the number of data blobs before it. Offset is `None` without relations (count is
-    /// then the total number of data blobs).
-    fn first_relation_blob(&self) -> Result<(Option<ByteOffset>, usize)> {
-        let offsets = self.data_blob_offsets()?;
+    /// relations (`None` without relations).
+    fn first_relation_blob(&self) -> Result<Option<ByteOffset>> {
         // Blocks with relations are grouped at the end.
-        let lo =
-            self.first_blob_where(&offsets, |b| b.groups().any(|g| g.relations().len() > 0))?;
-        Ok((offsets.get(lo).copied(), lo))
+        let pred = |b: &PrimitiveBlock| b.groups().any(|g| g.relations().len() > 0);
+        if let Some(found) = self.first_blob_by_bytes(pred)? {
+            return Ok(found);
+        }
+        let offsets = self.data_blob_offsets()?;
+        let lo = self.first_blob_where(&offsets, pred)?;
+        Ok(offsets.get(lo).copied())
+    }
+
+    /// Like [`Self::first_blob_where`] but binary searching byte positions, finding a blob at each
+    /// with [`crate::pbf_scan::data_blob_from`], so that not every blob header is read (a walk
+    /// over all of them is one small read per blob: Japan, 47,000 blobs, took 4.7 s when the file
+    /// was not cached). `None` if this file's headers do not suit that search.
+    fn first_blob_by_bytes(
+        &self,
+        pred: impl Fn(&PrimitiveBlock) -> bool,
+    ) -> Result<Option<Option<ByteOffset>>> {
+        let open = || {
+            std::fs::File::open(&self.path).with_context(|| format!("open {}", self.path.display()))
+        };
+        let mut file = open()?;
+        let len = file.metadata()?.len();
+        let mut reader = BlobReader::seekable_from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        // The first data blob, read the usual way, must be found by the search too.
+        let mut first = None;
+        while let Some(h) = reader.next_header_skip_blob() {
+            let (header, offset) = h.with_context(|| after(None))?;
+            if matches!(header.blob_type(), BlobType::OsmData) {
+                first = offset;
+                break;
+            }
+        }
+        let Some(first) = first else {
+            return Ok(Some(None));
+        };
+        let find = |file: &mut std::fs::File, pos: u64, end: u64| {
+            crate::pbf_scan::data_blob_from(file, len, pos, end)
+                .with_context(|| format!("read {}", self.path.display()))
+        };
+        if find(&mut file, 0, len)? != Some(first.0) {
+            return Ok(None);
+        }
+        // Every blob before `lo` fails `pred`; `best` passes it, and no blob in [hi, best) exists.
+        let (mut lo, mut hi, mut best) = (first.0, len, None);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(b) = find(&mut file, mid, hi)? else {
+                hi = mid;
+                continue;
+            };
+            let block = reader
+                .blob_from_offset(ByteOffset(b))
+                .and_then(|b| b.to_primitiveblock())
+                .with_context(|| at(ByteOffset(b)))?;
+            if pred(&block) {
+                best = Some(ByteOffset(b));
+                hi = mid;
+            } else {
+                lo = b + 1;
+            }
+        }
+        Ok(Some(best))
     }
 
     /// Computes bounds (lon/lat `[west, south, east, north]`) by reading nodes, for PBFs without a
@@ -305,155 +500,233 @@ impl OsmPbfSource {
         Ok((b[0] <= b[2] && b[1] <= b[3]).then_some(b))
     }
 
-    /// Reads blobs on a dedicated thread and passes them to `f` decompressed in groups of
-    /// `BATCH_PER_THREAD × threads`. With `start`, reading starts at that blob. Progress (how far
-    /// into the file) is reported under the name `stage`.
-    fn for_each_batch(
+    /// Streams the data blobs (from `start`, if given): a dedicated thread reads them and hands each
+    /// to `first` on rayon as soon as it is read, so no block waits for a batch. What `first`
+    /// returns goes to `on_first` on the calling thread in block order (the index counts data
+    /// blobs). `on_first` may give the block a second stage, which runs on rayon too; its results
+    /// go to `on_second`, again in block order. At most `IN_FLIGHT_PER_THREAD × threads` blocks are
+    /// in flight. Progress (how far into the file) is reported under the name `stage`.
+    fn stream_blocks<'env, A, B, F>(
         &self,
         ctx: &SourceContext<'_>,
         stage: &str,
         start: Option<ByteOffset>,
-        mut f: impl FnMut(Vec<PrimitiveBlock>) -> Result<()>,
-    ) -> Result<()> {
+        first: &'env F,
+        mut on_first: impl FnMut(usize, A) -> Result<Option<SecondStage<'env, B>>>,
+        mut on_second: impl FnMut(usize, B) -> Result<()>,
+    ) -> Result<()>
+    where
+        A: Send + 'env,
+        B: Send + 'env,
+        F: Fn(usize, osmpbf::Blob) -> Result<A> + Sync,
+    {
         let mut reader = BlobReader::seekable_from_path(&self.path)
             .with_context(|| format!("open {}", self.path.display()))?;
         if let Some(start) = start {
             reader.seek(start)?;
         }
         let file_len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        // Only a read of the whole file drops it: pass 1 reads just the relations at the end, and
+        // pass 2 reads everything again right after.
+        let mut dropper = CacheDropper::new(&self.path, if start.is_none() { file_len } else { 0 });
         let progress = ctx.progress();
         progress.start(format!("[{}] {stage}", self.name), file_len, Unit::Bytes);
-        let batch = rayon::current_num_threads() * BATCH_PER_THREAD;
-        let (tx, rx) = sync_channel(batch * 2);
-        std::thread::scope(|s| -> Result<()> {
-            s.spawn(move || {
-                for blob in reader {
-                    if tx.send(blob).is_err() {
+        let flow = BlockFlow::new(rayon::current_num_threads().max(1) * IN_FLIGHT_PER_THREAD);
+        let (tx, rx) = channel::<StreamMsg<A, B>>();
+        rayon::in_place_scope_fifo(|scope: &rayon::ScopeFifo<'env>| {
+            std::thread::scope(|threads| -> Result<()> {
+                // Stops the reader however this returns.
+                let _stop = flow.stopper();
+                let (reader_tx, flow) = (tx.clone(), &flow);
+                std::thread::Builder::new()
+                    .name("pbf-read".into())
+                    .spawn_scoped(threads, move || {
+                        let tx = reader_tx;
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let (mut seq, mut last) = (0usize, None);
+                            for blob in reader {
+                                let blob = match blob {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        let e =
+                                            anyhow::Error::from(e).context(after(last.as_ref()));
+                                        drop(tx.send(StreamMsg::Failed(e)));
+                                        return;
+                                    }
+                                };
+                                last = blob.offset().or(last);
+                                if !matches!(blob.get_type(), BlobType::OsmData) {
+                                    continue;
+                                }
+                                if !flow.enter() {
+                                    return;
+                                }
+                                let offset = blob.offset().map(|o| o.0);
+                                if let Some(o) = offset {
+                                    dropper.drop_before(o);
+                                }
+                                let tx = tx.clone();
+                                scope.spawn_fifo(move |_| {
+                                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || first(seq, blob),
+                                    ));
+                                    drop(tx.send(match r {
+                                        Ok(Ok(value)) => StreamMsg::First { seq, offset, value },
+                                        Ok(Err(e)) => StreamMsg::Failed(e),
+                                        Err(panic) => StreamMsg::Panicked(panic),
+                                    }));
+                                });
+                                seq += 1;
+                            }
+                            drop(tx.send(StreamMsg::ReadEnd(seq)));
+                        }));
+                        if let Err(panic) = r {
+                            drop(tx.send(StreamMsg::Panicked(panic)));
+                        }
+                    })?;
+                let mut firsts: BTreeMap<usize, (Option<u64>, A)> = BTreeMap::new();
+                let mut seconds: BTreeMap<usize, B> = BTreeMap::new();
+                // Blocks with a second stage whose result is not applied yet, in order.
+                let mut staged: VecDeque<usize> = VecDeque::new();
+                let (mut next, mut end) = (0usize, None);
+                loop {
+                    while let Some((offset, value)) = firsts.remove(&next) {
+                        match on_first(next, value)? {
+                            Some(job) => {
+                                staged.push_back(next);
+                                let (tx, seq) = (tx.clone(), next);
+                                scope.spawn_fifo(move |_| {
+                                    let r =
+                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                                    drop(tx.send(match r {
+                                        Ok(Ok(value)) => StreamMsg::Second { seq, value },
+                                        Ok(Err(e)) => StreamMsg::Failed(e),
+                                        Err(panic) => StreamMsg::Panicked(panic),
+                                    }));
+                                });
+                            }
+                            None => flow.leave(),
+                        }
+                        if let Some(o) = offset {
+                            progress.set(o);
+                        }
+                        next += 1;
+                    }
+                    while let Some(&seq) = staged.front()
+                        && let Some(value) = seconds.remove(&seq)
+                    {
+                        staged.pop_front();
+                        on_second(seq, value)?;
+                    }
+                    if end == Some(next) && staged.is_empty() {
                         break;
                     }
-                }
-            });
-            let mut pending = Vec::with_capacity(batch);
-            let mut run = |pending: &mut Vec<osmpbf::Blob>| -> Result<()> {
-                let pos = pending.last().and_then(|b| b.offset()).map(|o| o.0);
-                let blocks: Vec<Option<PrimitiveBlock>> = pending
-                    .par_drain(..)
-                    .map(|b| {
-                        let offset = b.offset();
-                        match b
-                            .decode()
-                            .with_context(|| offset.map_or_else(String::new, at))?
-                        {
-                            BlobDecode::OsmData(block) => Ok(Some(block)),
-                            _ => Ok(None),
+                    match rx.recv() {
+                        Ok(StreamMsg::First { seq, offset, value }) => {
+                            firsts.insert(seq, (offset, value));
                         }
-                    })
-                    .collect::<Result<_>>()?;
-                f(blocks.into_iter().flatten().collect())?;
-                if let Some(pos) = pos {
-                    progress.set(pos);
+                        Ok(StreamMsg::Second { seq, value }) => {
+                            flow.leave();
+                            seconds.insert(seq, value);
+                        }
+                        Ok(StreamMsg::ReadEnd(n)) => end = Some(n),
+                        Ok(StreamMsg::Failed(e)) => return Err(e),
+                        Ok(StreamMsg::Panicked(panic)) => std::panic::resume_unwind(panic),
+                        Err(_) => unreachable!("this thread holds a sender"),
+                    }
                 }
+                progress.set(file_len);
                 Ok(())
-            };
-            let mut last = None;
-            for blob in rx {
-                let blob = blob.with_context(|| after(last.as_ref()))?;
-                last = blob.offset().or(last);
-                pending.push(blob);
-                if pending.len() >= batch {
-                    run(&mut pending)?;
-                }
-            }
-            if !pending.is_empty() {
-                run(&mut pending)?;
-            }
-            progress.set(file_len);
-            Ok(())
+            })
         })
     }
 
     /// Pass 1: plugin relation preprocessing and multipolygon collection.
     ///
     /// PBFs are usually sorted by type (nodes, ways, relations) with relations grouped at the end,
-    /// so only that part is read. Returns the number of data blobs skipped (pass 2 verifies they
-    /// contain no relations).
+    /// so only that part is read. Returns where it starts (pass 2 verifies the blobs before
+    /// contain no relations; the file length without relations).
     fn relation_pass(
         &self,
         ctx: &SourceContext<'_>,
         plugins: bool,
-    ) -> Result<(Vec<MpRelation>, usize)> {
+    ) -> Result<(Vec<MpRelation>, u64)> {
         let t = Instant::now();
         let count = AtomicU64::new(0);
         let mut multipolygons = Vec::new();
-        let (start, skipped) = self.first_relation_blob()?;
-        let Some(start) = start else {
+        let Some(start) = self.first_relation_blob()? else {
             log::info!("[{}] pass 1: no relations", self.name);
-            return Ok((Vec::new(), skipped));
+            return Ok((Vec::new(), u64::MAX));
         };
-        self.for_each_batch(ctx, "pass 1", Some(start), |blocks| {
-            let found: Vec<Vec<MpRelation>> = blocks
-                .par_iter()
-                .map(|block| {
-                    let mut found = Vec::new();
-                    let mut tags = Vec::new();
-                    let mut members = Vec::new();
-                    for g in block.groups() {
-                        for r in g.relations() {
-                            tags.clear();
-                            tags.extend(r.tags());
-                            count.fetch_add(1, Ordering::Relaxed);
-                            if self.multipolygons && is_area_relation(&tags) {
-                                found.push(MpRelation {
-                                    id: r.id(),
-                                    tags: tags
-                                        .iter()
-                                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                                        .collect(),
-                                    ways: r
-                                        .members()
-                                        .filter(|m| m.member_type == RelMemberType::Way)
-                                        .map(|m| {
-                                            (m.member_id, m.role().is_ok_and(|r| r == "inner"))
-                                        })
-                                        .collect(),
-                                });
-                            }
-                            if !plugins {
-                                continue;
-                            }
-                            members.clear();
-                            members.extend(r.members().map(|m| RelationMember {
-                                kind: match m.member_type {
-                                    RelMemberType::Node => ElementKind::Node,
-                                    RelMemberType::Way => ElementKind::Way,
-                                    RelMemberType::Relation => ElementKind::Relation,
-                                },
-                                id: m.member_id,
-                                role: m.role().unwrap_or(""),
-                            }));
-                            ctx.preprocess_relation(&RelationInfo {
-                                source: &self.name,
-                                id: r.id(),
-                                tags: &tags,
-                                members: &members,
-                            });
-                        }
+        let first = |_: usize, blob: osmpbf::Blob| -> Result<Vec<MpRelation>> {
+            let Some(block) = decode(blob)? else {
+                return Ok(Vec::new());
+            };
+            let mut found = Vec::new();
+            let mut tags = Vec::new();
+            let mut members = Vec::new();
+            for g in block.groups() {
+                for r in g.relations() {
+                    tags.clear();
+                    tags.extend(r.tags());
+                    count.fetch_add(1, Ordering::Relaxed);
+                    if self.multipolygons && is_area_relation(&tags) {
+                        found.push(MpRelation {
+                            id: r.id(),
+                            tags: tags
+                                .iter()
+                                .map(|(k, v)| (k.to_string(), v.to_string()))
+                                .collect(),
+                            ways: r
+                                .members()
+                                .filter(|m| m.member_type == RelMemberType::Way)
+                                .map(|m| (m.member_id, m.role().is_ok_and(|r| r == "inner")))
+                                .collect(),
+                        });
                     }
-                    found
-                })
-                .collect();
-            multipolygons.extend(found.into_iter().flatten());
-            Ok(())
-        })?;
+                    if !plugins {
+                        continue;
+                    }
+                    members.clear();
+                    members.extend(r.members().map(|m| RelationMember {
+                        kind: match m.member_type {
+                            RelMemberType::Node => ElementKind::Node,
+                            RelMemberType::Way => ElementKind::Way,
+                            RelMemberType::Relation => ElementKind::Relation,
+                        },
+                        id: m.member_id,
+                        role: m.role().unwrap_or(""),
+                    }));
+                    ctx.preprocess_relation(&RelationInfo {
+                        source: &self.name,
+                        id: r.id(),
+                        tags: &tags,
+                        members: &members,
+                    });
+                }
+            }
+            Ok(found)
+        };
+        self.stream_blocks(
+            ctx,
+            "pass 1",
+            Some(start),
+            &first,
+            |_, found| {
+                multipolygons.extend(found);
+                Ok(None::<SecondStage<'_, ()>>)
+            },
+            |_, ()| Ok(()),
+        )?;
         log::info!(
-            "[{}] pass 1: {} relations ({} multipolygons) in {:.1}s (from data block {})",
+            "[{}] pass 1: {} relations ({} multipolygons) in {:.1}s (from byte {})",
             self.name,
             count.load(Ordering::Relaxed),
             multipolygons.len(),
             t.elapsed().as_secs_f64(),
-            skipped
+            start.0
         );
-        Ok((multipolygons, skipped))
+        Ok((multipolygons, start.0))
     }
 
     /// Pass 2: emits nodes and ways and returns the coordinates of multipolygon members (`members`,
@@ -463,13 +736,10 @@ impl OsmPbfSource {
         ctx: &SourceContext<'_>,
         kind: NodeStoreKind,
         members: &[i64],
-        skipped: usize,
+        relations_at: u64,
         locations_on_ways: bool,
     ) -> Result<WayStore> {
         let plugins = ctx.wants_relations();
-        // If the first `skipped` data blocks skipped in pass 1 contain relations, the PBF is not
-        // type-sorted (and those relations were missed).
-        let mut block_index = 0usize;
         let t = Instant::now();
         std::fs::create_dir_all(&self.tmp_dir)?;
         let mut kept = WayStoreWriter::new(&self.tmp_dir)
@@ -483,83 +753,94 @@ impl OsmPbfSource {
                     .with_context(|| self.tmp_write("node locations"))?,
             )?)
         };
-        let mut store: Option<NodeStore> = None;
+        let store: OnceLock<NodeStore> = OnceLock::new();
         let stats = PassStats::default();
         let mut late_nodes = 0u64;
-        self.for_each_batch(ctx, "pass 2", None, |blocks| {
-            if block_index < skipped {
-                let early = &blocks[..blocks.len().min(skipped - block_index)];
-                if early
-                    .iter()
-                    .any(|b| b.groups().any(|g| g.relations().len() > 0))
-                {
-                    anyhow::bail!(
-                        "{}: relations come before nodes or ways; the PBF is not sorted by type \
-                         (sort it with `osmium sort`)",
-                        self.path.display()
-                    );
-                }
+        // The packed table's encoding is done in parallel too.
+        let encode_runs = matches!(kind, NodeStoreKind::Packed | NodeStoreKind::Auto);
+        // Nodes: collected in parallel, then sent to the store in block order (to keep the order).
+        let first = |_: usize, blob: osmpbf::Blob| -> Result<NodePart> {
+            let offset = blob.offset().map_or(u64::MAX, |o| o.0);
+            let Some(block) = decode(blob)? else {
+                return Ok(NodePart::default());
+            };
+            // If the data blocks skipped in pass 1 contain relations, the PBF is not type-sorted
+            // (and those relations were missed).
+            if offset < relations_at && block.groups().any(|g| g.relations().len() > 0) {
+                anyhow::bail!(
+                    "{}: relations come before nodes or ways; the PBF is not sorted by type \
+                     (sort it with `osmium sort`)",
+                    self.path.display()
+                );
             }
-            block_index += blocks.len();
-            // Nodes: collect coordinates in parallel, then insert into the store in block order on
-            // one thread (to keep the order).
-            let coords: Vec<Vec<(i64, u64)>> = blocks
-                .par_iter()
-                .map_init(
-                    || (ctx.worker(), Vec::new()),
-                    |(w, tags), block| {
-                        process_nodes(&self.name, block, w, tags, &stats, !locations_on_ways)
-                    },
+            let coords = {
+                let (mut w, mut tags) = (ctx.worker(), Vec::new());
+                process_nodes(
+                    &self.name,
+                    &block,
+                    &mut w,
+                    &mut tags,
+                    &stats,
+                    !locations_on_ways,
                 )
-                .collect();
+            };
+            let coords = match encode_runs.then(|| PackedRun::encode(&coords)).flatten() {
+                Some(run) => NodeCoords::Run(run),
+                None => NodeCoords::List(coords),
+            };
+            let has_ways = block.groups().any(|g| g.ways().len() > 0);
+            Ok(NodePart {
+                coords,
+                ways: has_ways.then_some(block),
+            })
+        };
+        let (store, stats) = (&store, &stats);
+        // Ways: once every node before the first way is stored.
+        let on_first = |_: usize, part: NodePart| -> Result<Option<SecondStage<'_, _>>> {
             if let Some(wr) = writer.as_mut() {
-                wr.send(coords)
+                wr.send(vec![part.coords])
                     .with_context(|| self.tmp_write("node locations"))?;
             } else if !locations_on_ways {
-                late_nodes += coords.iter().map(|c| c.len() as u64).sum::<u64>();
+                late_nodes += part.coords.len() as u64;
             }
-            let has_ways = blocks
-                .iter()
-                .any(|b| b.groups().any(|g| g.ways().len() > 0));
-            if has_ways {
-                if let Some(wr) = writer.take() {
-                    let s = wr
-                        .finish()
-                        .with_context(|| self.tmp_write("node locations"))?;
-                    log::info!(
-                        "[{}] stored {} node locations ({:?}, {:.1} MiB) in {:.1}s",
-                        self.name,
-                        s.len(),
-                        s.kind(),
-                        s.file_bytes() as f64 / (1 << 20) as f64,
-                        t.elapsed().as_secs_f64()
-                    );
-                    store = Some(s);
-                }
-                let store = store.as_ref();
-                let found: Vec<Vec<(i64, StoredWay)>> = blocks
-                    .par_iter()
-                    .map_init(
-                        || (ctx.worker(), Vec::new(), Vec::new(), Vec::new()),
-                        |(w, tags, refs, locs), block| {
-                            let ways = Ways {
-                                source: &self.name,
-                                store,
-                                members,
-                                untagged: plugins,
-                                stats: &stats,
-                            };
-                            ways.process(block, w, tags, refs, locs)
-                        },
-                    )
-                    .collect();
-                for (id, s) in found.into_iter().flatten() {
-                    kept.put(id, s.first, s.last, &s.coords)
-                        .with_context(|| self.tmp_write("multipolygon member ways"))?;
-                }
+            let Some(block) = part.ways else {
+                return Ok(None);
+            };
+            if let Some(wr) = writer.take() {
+                let s = wr
+                    .finish()
+                    .with_context(|| self.tmp_write("node locations"))?;
+                log::info!(
+                    "[{}] stored {} node locations ({:?}, {:.1} MiB) in {:.1}s",
+                    self.name,
+                    s.len(),
+                    s.kind(),
+                    s.file_bytes() as f64 / (1 << 20) as f64,
+                    t.elapsed().as_secs_f64()
+                );
+                drop(store.set(s));
+            }
+            Ok(Some(Box::new(move || {
+                let ways = Ways {
+                    source: &self.name,
+                    store: store.get(),
+                    members,
+                    untagged: plugins,
+                    stats,
+                };
+                let mut w = ctx.worker();
+                let (mut tags, mut refs, mut locs) = (Vec::new(), Vec::new(), Vec::new());
+                Ok(ways.process(&block, &mut w, &mut tags, &mut refs, &mut locs))
+            })))
+        };
+        let on_second = |_: usize, found: Vec<(i64, StoredWay)>| -> Result<()> {
+            for (id, s) in found {
+                kept.put(id, s.first, s.last, &s.coords)
+                    .with_context(|| self.tmp_write("multipolygon member ways"))?;
             }
             Ok(())
-        })?;
+        };
+        self.stream_blocks(ctx, "pass 2", None, &first, on_first, on_second)?;
         if late_nodes > 0 {
             log::warn!(
                 "[{}] {late_nodes} nodes came after ways and were ignored (is the PBF sorted?)",
@@ -813,16 +1094,16 @@ impl WayGeometry<'_> {
     }
 
     /// Packed node coordinates (`None` for missing nodes).
-    fn packed(&self) -> impl Iterator<Item = Option<u64>> + '_ {
+    fn packed(&self) -> Vec<Option<u64>> {
         let n = self.refs.len();
-        let from_way =
-            (self.store.is_none() && self.locations.len() == n).then_some(self.locations);
-        (0..n).map(move |i| match (self.store, from_way) {
-            (Some(store), _) => store.get(self.refs[i]),
-            (None, Some(locs)) => locs[i],
+        let mut out = Vec::with_capacity(n);
+        match self.store {
+            Some(store) => store.get_many(self.refs, &mut out),
+            None if self.locations.len() == n => out.extend_from_slice(self.locations),
             // If the coordinate count does not match, treat every node as missing.
-            (None, None) => None,
-        })
+            None => out.resize(n, None),
+        }
+        out
     }
 
     fn lookup_coords(&self) -> (Vec<[f64; 2]>, usize) {
@@ -847,7 +1128,7 @@ impl WayGeometry<'_> {
 impl WayGeometry<'_> {
     /// Shape kept for multipolygons (`None` if any node is missing).
     fn stored(&self) -> Option<StoredWay> {
-        let coords: Option<Vec<u64>> = self.packed().collect();
+        let coords: Option<Vec<u64>> = self.packed().into_iter().collect();
         let coords = coords?;
         (coords.len() >= 2).then(|| StoredWay {
             first: self.refs[0],
@@ -1026,7 +1307,7 @@ impl OsmPbfSource {
             }
         };
         let plugins = ctx.wants_relations();
-        let (relations, skipped) = if plugins || self.multipolygons {
+        let (relations, relations_at) = if plugins || self.multipolygons {
             self.relation_pass(ctx, plugins)?
         } else {
             (Vec::new(), 0)
@@ -1037,7 +1318,7 @@ impl OsmPbfSource {
             .collect();
         members.sort_unstable();
         members.dedup();
-        let ways = self.main_pass(ctx, kind, &members, skipped, locations_on_ways)?;
+        let ways = self.main_pass(ctx, kind, &members, relations_at, locations_on_ways)?;
         drop(members);
         if !relations.is_empty() {
             self.multipolygon_pass(ctx, &relations, &ways);
@@ -1046,8 +1327,8 @@ impl OsmPbfSource {
     }
 }
 
-/// (node ID, packed coordinates) per block.
-type NodeBatch = Vec<Vec<(i64, u64)>>;
+/// Node coordinates per block.
+type NodeBatch = Vec<NodeCoords>;
 
 /// Writes node coordinates to the node store on a dedicated thread. Writing is single-threaded (to
 /// keep ID order), so it overlaps with decompressing and processing the next blocks.
@@ -1058,14 +1339,19 @@ struct NodeWriterThread {
 
 impl NodeWriterThread {
     fn spawn(mut writer: NodeStoreWriter) -> Result<Self> {
-        let (tx, rx) = sync_channel::<NodeBatch>(2);
+        let (tx, rx) = sync_channel::<NodeBatch>(256);
         let handle = std::thread::Builder::new()
             .name("node-store".into())
             .spawn(move || -> Result<NodeStore> {
                 for batch in rx {
-                    for list in batch {
-                        for (id, p) in list {
-                            writer.put(id, p)?;
+                    for coords in batch {
+                        match coords {
+                            NodeCoords::Run(run) => writer.put_run(&run)?,
+                            NodeCoords::List(list) => {
+                                for (id, p) in list {
+                                    writer.put(id, p)?;
+                                }
+                            }
                         }
                     }
                 }
@@ -1408,15 +1694,58 @@ mod tests {
         let path = dir.path().join("sorted.osm.pbf");
         write_pbf(&path, &[node_block(), way_block(), relation_block()]);
         let source = OsmPbfSource::new("osm", &path, dir.path());
-        let (start, skipped) = source.first_relation_blob().unwrap();
-        assert!(start.is_some());
-        assert_eq!(skipped, 2);
+        let start = source.first_relation_blob().unwrap();
+        let walk = source.data_blob_offsets().unwrap();
+        assert_eq!(start, Some(walk[2]));
         run(&path, dir.path()).unwrap();
 
         // Without relations pass 1 reads nothing.
         write_pbf(&path, &[node_block(), way_block()]);
         let source = OsmPbfSource::new("osm", &path, dir.path());
-        assert_eq!(source.first_relation_blob().unwrap(), (None, 2));
+        assert_eq!(source.first_relation_blob().unwrap(), None);
+        run(&path, dir.path()).unwrap();
+    }
+
+    /// The byte search finds the same blobs as walking the headers, from any position, even with
+    /// something like a blob header inside a blob.
+    #[test]
+    fn blobs_are_found_from_any_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.osm.pbf");
+        // A string with what looks like a blob header (its next "blob" does not parse).
+        let decoy = {
+            let mut st = Vec::new();
+            field_bytes(&mut st, 1, b"");
+            field_bytes(&mut st, 1, b"\x00\x00\x00\x0b\x0a\x07OSMData\x18\x05");
+            let mut b = Vec::new();
+            field_bytes(&mut b, 1, &st);
+            field_bytes(&mut b, 2, &[]);
+            b
+        };
+        let mut blocks = vec![node_block(), decoy.clone(), node_block()];
+        blocks.extend((0..5).map(|_| way_block()));
+        blocks.push(decoy);
+        blocks.extend((0..4).map(|_| relation_block()));
+        write_pbf(&path, &blocks);
+        let source = OsmPbfSource::new("osm", &path, dir.path());
+        let walk: Vec<u64> = source
+            .data_blob_offsets()
+            .unwrap()
+            .iter()
+            .map(|o| o.0)
+            .collect();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        for pos in 0..len {
+            let want = walk.iter().copied().find(|&o| o >= pos);
+            let got = crate::pbf_scan::data_blob_from(&mut file, len, pos, len).unwrap();
+            assert_eq!(got, want, "from byte {pos}");
+            // Not past `end`.
+            let got = crate::pbf_scan::data_blob_from(&mut file, len, pos, pos + 1).unwrap();
+            assert_eq!(got, want.filter(|&o| o == pos), "at byte {pos}");
+        }
+        let start = source.first_relation_blob().unwrap();
+        assert_eq!(start.map(|o| o.0), Some(walk[9]));
         run(&path, dir.path()).unwrap();
     }
 
