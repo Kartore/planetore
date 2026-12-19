@@ -1366,12 +1366,12 @@ fn point_in_ring_f(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
 /// For each bbox (`[min x, min y, max x, max y]`), the others it overlaps, ascending: sweeps over
 /// x in bands of y, as dense blocks group thousands of rings (a sweep over the whole height keeps
 /// hundreds of them active).
-fn overlapping(boxes: &[[i64; 4]]) -> Vec<Vec<usize>> {
+fn overlapping(boxes: &[[i64; 4]]) -> Near {
     let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
     let n = boxes.len();
-    let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
     if n < 2 {
-        return near;
+        return Near::from_pairs(n, &mut pairs);
     }
     let lo = boxes.iter().map(|b| b[1]).min().unwrap_or(0);
     let hi = boxes.iter().map(|b| b[3]).max().unwrap_or(0);
@@ -1416,18 +1416,54 @@ fn overlapping(boxes: &[[i64; 4]]) -> Vec<Vec<usize>> {
                 kept += 1;
                 // A pair overlapping in several bands counts in the band of its overlap's min y.
                 if !apart(b, c) && band(b[1].max(c[1])) == k {
-                    near[r].push(s);
-                    near[s].push(r);
+                    pairs.push((r, s));
                 }
             }
             active.truncate(kept);
             active.push((b, r));
         }
     }
-    for n in &mut near {
-        n.sort_unstable();
+    Near::from_pairs(n, &mut pairs)
+}
+
+/// For each of `n` rings, the rings it may meet, ascending (all lists in one buffer).
+struct Near {
+    start: Vec<usize>,
+    list: Vec<usize>,
+}
+
+impl Near {
+    /// From unordered pairs (each listed once), consumed.
+    fn from_pairs(n: usize, pairs: &mut Vec<(usize, usize)>) -> Near {
+        let mut start = vec![0usize; n + 1];
+        for &(a, b) in pairs.iter() {
+            start[a + 1] += 1;
+            start[b + 1] += 1;
+        }
+        for k in 0..n {
+            start[k + 1] += start[k];
+        }
+        let mut fill = start.clone();
+        let mut list = vec![0usize; start[n]];
+        for &(a, b) in pairs.iter() {
+            list[fill[a]] = b;
+            fill[a] += 1;
+            list[fill[b]] = a;
+            fill[b] += 1;
+        }
+        pairs.clear();
+        for k in 0..n {
+            list[start[k]..start[k + 1]].sort_unstable();
+        }
+        Near { start, list }
     }
-    near
+}
+
+impl std::ops::Index<usize> for Near {
+    type Output = [usize];
+    fn index(&self, r: usize) -> &[usize] {
+        &self.list[self.start[r]..self.start[r + 1]]
+    }
 }
 
 /// A ring's edges ordered by their least x, to find those meeting a box.
@@ -1555,7 +1591,8 @@ fn union_rings(
         8 + (h >> 55) as i64
     };
     let mut grow: Vec<i64> = Vec::with_capacity(rings.len());
-    for (k, nk) in near.iter().enumerate().take(rings.len()) {
+    for k in 0..rings.len() {
+        let nk = &near[k];
         let taken = |e: i64| nk.iter().take_while(|&&j| j < k).any(|&j| grow[j] == e);
         let e = (0..64)
             .map(|m| pick(k, m))
@@ -1660,17 +1697,98 @@ fn raw_salt(k: usize, attempt: usize) -> usize {
 /// touches another (then `touching` names their rings) or a corner reverses.
 fn positive_area(
     pts: &[Vec<[i64; 2]>],
-    near: &[Vec<usize>],
+    near: &Near,
     touching: &mut Option<(usize, usize)>,
 ) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    AREA_SCRATCH.with_borrow_mut(|scratch| {
+        let out = positive_area_in(pts, near, touching, scratch);
+        scratch.trim();
+        out
+    })
+}
+
+/// Working buffers of [`positive_area`], kept per thread (it runs for many small groups, and
+/// allocating them each time was a few percent of building merge time).
+#[derive(Default)]
+struct AreaScratch {
+    bbox: Vec<[i64; 4]>,
+    offs: Vec<usize>,
+    verts: Vec<[f64; 2]>,
+    eboxes: Vec<[i64; 4]>,
+    splits: Vec<(usize, f64, usize, i32)>,
+    sorted: Vec<(usize, f64, usize, i32)>,
+    order: Vec<usize>,
+    active: Vec<usize>,
+    pairs: Vec<(usize, usize)>,
+    found: Vec<usize>,
+    js: Vec<usize>,
+    cand: Vec<usize>,
+    start: Vec<usize>,
+    fill: Vec<usize>,
+    next: Vec<usize>,
+    used: Vec<bool>,
+    ring: Vec<[i64; 2]>,
+}
+
+impl AreaScratch {
+    /// Frees buffers grown by a very large group.
+    fn trim(&mut self) {
+        const KEEP: usize = 1 << 16;
+        if self.verts.capacity() > KEEP || self.splits.capacity() > KEEP {
+            *self = AreaScratch::default();
+        }
+    }
+}
+
+thread_local! {
+    static AREA_SCRATCH: std::cell::RefCell<AreaScratch> = Default::default();
+}
+
+fn positive_area_in(
+    pts: &[Vec<[i64; 2]>],
+    near: &Near,
+    touching: &mut Option<(usize, usize)>,
+    scratch: &mut AreaScratch,
+) -> Option<Vec<Vec<Vec<[f64; 2]>>>> {
+    let AreaScratch {
+        bbox,
+        offs,
+        verts,
+        eboxes,
+        splits,
+        sorted,
+        order,
+        active,
+        pairs,
+        found,
+        js,
+        cand,
+        start,
+        fill,
+        next,
+        used,
+        ring,
+    } = scratch;
+    for v in [
+        &mut *offs,
+        &mut *order,
+        &mut *active,
+        &mut *found,
+        &mut *js,
+        &mut *cand,
+    ] {
+        v.clear();
+    }
+    bbox.clear();
+    verts.clear();
+    eboxes.clear();
+    splits.clear();
+    pairs.clear();
     let total: usize = pts.iter().map(Vec::len).sum();
     let apart = |a: [i64; 4], b: [i64; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
     let orient = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
-    let mut bbox = Vec::with_capacity(pts.len());
-    // +1 for exteriors (positive area), -1 for holes.
-    let mut sign = Vec::with_capacity(pts.len());
     for r in pts {
         let n = r.len();
         let area2: i128 = (0..n)
@@ -1679,7 +1797,6 @@ fn positive_area(
         if area2 == 0 {
             return None;
         }
-        sign.push(if area2 > 0 { 1 } else { -1 });
         let mut b = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
         for q in r {
             b = [
@@ -1693,10 +1810,7 @@ fn positive_area(
     }
     // Vertices: the original points (point i of ring r is offs[r] + i) followed by intersections.
     // Edge offs[r] + i runs from point i to the next.
-    let mut offs = Vec::with_capacity(pts.len());
-    let mut verts: Vec<[f64; 2]> = Vec::with_capacity(total * 2);
-    // Edge bboxes, indexed like the edges.
-    let mut eboxes: Vec<[i64; 4]> = Vec::with_capacity(total);
+    // Edge bboxes (`eboxes`), indexed like the edges.
     for r in pts {
         offs.push(verts.len());
         verts.extend(r.iter().map(|q| [q[0] as f64, q[1] as f64]));
@@ -1713,7 +1827,6 @@ fn positive_area(
     }
     // Intersections: (edge, position along it, vertex, change in the other ring's winding: +1
     // passing to the left of its edge, -1 to the right).
-    let mut splits: Vec<(usize, f64, usize, i32)> = Vec::new();
     // Tests edge i of ring r1 against edge j of ring r2 (i < j in one ring), whose bboxes
     // overlap, recording a crossing. `None` where they touch.
     let mut test = |r1: usize, i: usize, r2: usize, j: usize| -> Option<()> {
@@ -1769,9 +1882,6 @@ fn positive_area(
         splits.push((offs[r2] + j, u, v, if o2 > 0 { 1 } else { -1 }));
         Some(())
     };
-    let mut order: Vec<usize> = Vec::new();
-    let mut active: Vec<usize> = Vec::new();
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
     // Large rings' edges by x, built when first needed.
     let mut xindex: Vec<Option<EdgeIndex>> = vec![None; pts.len()];
     fn index<'a>(
@@ -1781,7 +1891,6 @@ fn positive_area(
     ) -> &'a EdgeIndex {
         xindex[r].get_or_insert_with(|| EdgeIndex::new(&pts[r]))
     }
-    let (mut found, mut js, mut cand) = (Vec::new(), Vec::new(), Vec::new());
     for (r1, p1) in pts.iter().enumerate() {
         let n1 = p1.len();
         let e1 = &eboxes[offs[r1]..offs[r1] + n1];
@@ -1796,10 +1905,10 @@ fn positive_area(
             order.sort_unstable_by_key(|&i| boxes[i][0]);
             active.clear();
             pairs.clear();
-            for &i in &order {
+            for &i in order.iter() {
                 let b = boxes[i];
                 active.retain(|&j| boxes[j][2] >= b[0]);
-                for &j in &active {
+                for &j in active.iter() {
                     let c = boxes[j];
                     if c[1] <= b[3] && b[1] <= c[3] {
                         pairs.push((i.min(j), i.max(j)));
@@ -1808,7 +1917,7 @@ fn positive_area(
                 active.push(i);
             }
             pairs.sort_unstable();
-            for &(i, j) in &pairs {
+            for &(i, j) in pairs.iter() {
                 test(r1, i, r1, j)?;
             }
         } else {
@@ -1824,15 +1933,14 @@ fn positive_area(
             let n2 = pts[r2].len();
             let e2 = &eboxes[offs[r2]..offs[r2] + n2];
             // Edges of r1 meeting r2's bbox, ascending.
-            let mut is = std::mem::take(&mut found);
+            let is = &mut *found;
             is.clear();
             if n1 >= SWEEP_MIN_POINTS {
-                index(r1, &mut xindex, pts).find(bbox[r2], &mut is);
+                index(r1, &mut xindex, pts).find(bbox[r2], is);
             } else {
                 is.extend((0..n1).filter(|&i| !apart(e1[i], bbox[r2])));
             }
             if is.is_empty() {
-                found = is;
                 continue;
             }
             if n2 < SWEEP_MIN_POINTS {
@@ -1840,36 +1948,38 @@ fn positive_area(
                 cand.clear();
                 cand.extend((0..n2).filter(|&j| !apart(e2[j], bbox[r1])));
             }
-            for &i in &is {
+            for &i in is.iter() {
                 if n2 >= SWEEP_MIN_POINTS {
                     js.clear();
-                    index(r2, &mut xindex, pts).find(e1[i], &mut js);
-                    for &j in &js {
+                    index(r2, &mut xindex, pts).find(e1[i], js);
+                    for &j in js.iter() {
                         test(r1, i, r2, j)?;
                     }
                 } else {
-                    for &j in &cand {
+                    for &j in cand.iter() {
                         if !apart(e1[i], e2[j]) {
                             test(r1, i, r2, j)?;
                         }
                     }
                 }
             }
-            found = is;
         }
     }
     // Order by edge, then position along it: bucket by edge (a few splits each), then sort.
     {
-        let mut start = vec![0usize; total + 1];
-        for s in &splits {
+        start.clear();
+        start.resize(total + 1, 0);
+        for s in splits.iter() {
             start[s.0 + 1] += 1;
         }
         for e in 0..total {
             start[e + 1] += start[e];
         }
-        let mut fill = start.clone();
-        let mut sorted = vec![(0, 0.0, 0, 0); splits.len()];
-        for s in &splits {
+        fill.clear();
+        fill.extend_from_slice(start);
+        sorted.clear();
+        sorted.resize(splits.len(), (0, 0.0, 0, 0));
+        for s in splits.iter() {
             sorted[fill[s.0]] = *s;
             fill[s.0] += 1;
         }
@@ -1879,7 +1989,7 @@ fn positive_area(
                 part.sort_unstable_by(|x, y| x.1.total_cmp(&y.1));
             }
         }
-        splits = sorted;
+        std::mem::swap(splits, sorted);
     }
     // Winding number of all rings just right of the start of ring r's first edge: at a point P
     // beside the edge's midpoint M (coordinates doubled to stay integers), P = M + δ·n for the
@@ -1930,7 +2040,8 @@ fn positive_area(
     // winding just right of each part is computed at each ring's start and updated at each
     // intersection; a part is on the boundary of the area with positive winding where it is 0 (its
     // left has 1). Self-intersecting rings work too.
-    let mut next = vec![usize::MAX; verts.len()];
+    next.clear();
+    next.resize(verts.len(), usize::MAX);
     let mut kept = 0;
     let mut k = 0;
     for (r, p) in pts.iter().enumerate() {
@@ -1976,7 +2087,8 @@ fn positive_area(
     let straight = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
         orient(a, b, c) == 0 && (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) > 0
     };
-    let mut used = vec![false; verts.len()];
+    used.clear();
+    used.resize(verts.len(), false);
     let mut outers: Vec<(f64, Vec<[f64; 2]>)> = Vec::new();
     let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut walked = 0;
@@ -1987,7 +2099,7 @@ fn positive_area(
         // Round to integers in 1/OUTLINE_SCALE units like i_overlay, removing duplicate and
         // collinear points (this removes the tiny edges from the growth perturbation; without
         // rounding i_overlay's outline can return odd shapes).
-        let mut ring: Vec<[i64; 2]> = Vec::new();
+        ring.clear();
         let mut v = start;
         let mut len = 0;
         while !used[v] {
@@ -2059,14 +2171,11 @@ fn positive_area(
         return None;
     }
     // Each hole goes into the smallest exterior containing it.
-    let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(outers.len());
+    if holes.is_empty() {
+        return Some(outers.into_iter().map(|(_, r)| vec![r]).collect());
+    }
     let mut order: Vec<usize> = (0..outers.len()).collect();
     order.sort_by(|&a, &b| outers[a].0.total_cmp(&outers[b].0));
-    let mut slot = vec![0; outers.len()];
-    for (k, (_, ring)) in outers.iter().enumerate() {
-        slot[k] = shapes.len();
-        shapes.push(vec![ring.clone()]);
-    }
     let outer_bbox: Vec<[f64; 4]> = outers
         .iter()
         .map(|(_, r)| {
@@ -2081,6 +2190,7 @@ fn positive_area(
                 })
         })
         .collect();
+    let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = outers.into_iter().map(|(_, r)| vec![r]).collect();
     for h in holes {
         let p = h[0];
         let k = *order.iter().find(|&&k| {
@@ -2089,9 +2199,9 @@ fn positive_area(
                 && p[0] <= b[2]
                 && p[1] >= b[1]
                 && p[1] <= b[3]
-                && point_in_ring_f(p, &outers[k].1)
+                && point_in_ring_f(p, &shapes[k][0])
         })?;
-        shapes[slot[k]].push(h);
+        shapes[k].push(h);
     }
     Some(shapes)
 }
