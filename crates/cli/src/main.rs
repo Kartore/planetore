@@ -684,6 +684,12 @@ struct BuildArgs {
     /// `auto` uses 1/8 of free memory (64M to 1G)
     #[arg(long, default_value = "auto", value_parser = parse_chunk_size)]
     sort_chunk_size: usize,
+    /// Sorted chunks kept in memory instead of temporary files, in all (e.g. 8G; 0 writes every
+    /// chunk to a file). `auto` keeps up to a quarter of the available memory (of all memory where
+    /// that is unknown)
+    #[arg(long, default_value = "auto", value_parser = parse_memory_size)]
+    // Spelled out so that clap takes the parser's `Option` as the value (`auto` is `None`).
+    sort_memory: std::option::Option<u64>,
     /// Number of threads (default: number of CPUs)
     #[arg(long)]
     threads: Option<usize>,
@@ -2333,6 +2339,7 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
         max_zoom,
         tmp_dir: args.tmp_dir.clone(),
         sort_chunk_bytes: args.sort_chunk_size,
+        sort_memory_bytes: args.sort_memory,
         name: schema.name.clone(),
         description: schema.description.clone(),
         attribution: schema.attribution.clone(),
@@ -2621,6 +2628,14 @@ fn parse_chunk_size(s: &str) -> Result<usize> {
         ))
     } else {
         parse_size(s)
+    }
+}
+
+fn parse_memory_size(s: &str) -> Result<Option<u64>> {
+    if s.trim().eq_ignore_ascii_case("auto") {
+        Ok(None)
+    } else {
+        parse_size(s).map(|b| Some(b as u64))
     }
 }
 
