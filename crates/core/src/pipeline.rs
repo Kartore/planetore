@@ -72,6 +72,9 @@ pub struct BuildOptions {
     pub tmp_dir: PathBuf,
     /// Size of one external sort chunk (bytes).
     pub sort_chunk_bytes: usize,
+    /// Bytes of sorted chunks kept in memory instead of temporary files; `None` for a quarter of
+    /// the available memory.
+    pub sort_memory_bytes: Option<u64>,
     pub name: String,
     pub description: String,
     pub attribution: String,
@@ -169,6 +172,7 @@ impl Default for BuildOptions {
             max_zoom: 14,
             tmp_dir: std::env::temp_dir(),
             sort_chunk_bytes: 512 << 20,
+            sort_memory_bytes: None,
             name: "planetore".into(),
             description: String::new(),
             attribution: String::new(),
@@ -1515,7 +1519,10 @@ impl Pipeline {
     ) -> Result<BuildStats> {
         let t0 = Instant::now();
         let o = &self.options;
-        let sorter = Sorter::new(&o.tmp_dir, o.sort_chunk_bytes)?;
+        let sorter = match o.sort_memory_bytes {
+            Some(keep) => Sorter::with_memory(&o.tmp_dir, o.sort_chunk_bytes, keep)?,
+            None => Sorter::new(&o.tmp_dir, o.sort_chunk_bytes)?,
+        };
         // Report an unwritable output before spending time on reading and sorting.
         crate::output::compression_for(output, Some(o.tile_compression), o.tile_compression)?;
         let mut writer = crate::output::create(output, o.tile_type)?;
@@ -1631,9 +1638,11 @@ impl Pipeline {
             (runs.bytes, runs.chunk_count(), runs.disk_bytes);
         let sort_time = t1.elapsed();
         log::info!(
-            "sorted {} records ({:.1} MiB, {} chunk files, {:.1} MiB on disk) in {:.1}s",
+            "sorted {} records ({:.1} MiB, {} chunks in memory ({:.1} MiB), {} chunk files, {:.1} MiB on disk) in {:.1}s",
             runs.records,
             sort_bytes as f64 / (1 << 20) as f64,
+            runs.memory_chunks,
+            runs.memory_bytes as f64 / (1 << 20) as f64,
             sort_chunks,
             sort_disk_bytes as f64 / (1 << 20) as f64,
             sort_time.as_secs_f64()
