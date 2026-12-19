@@ -1094,16 +1094,16 @@ impl WayGeometry<'_> {
     }
 
     /// Packed node coordinates (`None` for missing nodes).
-    fn packed(&self) -> impl Iterator<Item = Option<u64>> + '_ {
+    fn packed(&self) -> Vec<Option<u64>> {
         let n = self.refs.len();
-        let from_way =
-            (self.store.is_none() && self.locations.len() == n).then_some(self.locations);
-        (0..n).map(move |i| match (self.store, from_way) {
-            (Some(store), _) => store.get(self.refs[i]),
-            (None, Some(locs)) => locs[i],
+        let mut out = Vec::with_capacity(n);
+        match self.store {
+            Some(store) => store.get_many(self.refs, &mut out),
+            None if self.locations.len() == n => out.extend_from_slice(self.locations),
             // If the coordinate count does not match, treat every node as missing.
-            (None, None) => None,
-        })
+            None => out.resize(n, None),
+        }
+        out
     }
 
     fn lookup_coords(&self) -> (Vec<[f64; 2]>, usize) {
@@ -1128,7 +1128,7 @@ impl WayGeometry<'_> {
 impl WayGeometry<'_> {
     /// Shape kept for multipolygons (`None` if any node is missing).
     fn stored(&self) -> Option<StoredWay> {
-        let coords: Option<Vec<u64>> = self.packed().collect();
+        let coords: Option<Vec<u64>> = self.packed().into_iter().collect();
         let coords = coords?;
         (coords.len() >= 2).then(|| StoredWay {
             first: self.refs[0],

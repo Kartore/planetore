@@ -133,6 +133,15 @@ impl NodeStore {
         }
     }
 
+    /// Packed coordinates of each of `ids`, appended to `out` (faster than [`Self::get`] per ID for
+    /// the nodes of a way, which often share blocks).
+    pub fn get_many(&self, ids: &[i64], out: &mut Vec<Option<u64>>) {
+        match self {
+            NodeStore::Packed(t) => t.get_many(ids, out),
+            _ => out.extend(ids.iter().map(|&id| self.get(id))),
+        }
+    }
+
     pub fn kind(&self) -> NodeStoreKind {
         match self {
             NodeStore::Sorted(_) => NodeStoreKind::Sorted,
@@ -504,12 +513,15 @@ impl PackedTableWriter {
             Ok(Some(unsafe { Mmap::map(f)? }))
         };
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Ok(PackedTable {
+        let mut table = PackedTable {
             data: map(&file)?,
             index: map(&index_file)?,
+            dir: Vec::new(),
             len,
             serial: NEXT.fetch_add(1, Ordering::Relaxed),
-        })
+        };
+        table.dir = table.directory();
+        Ok(table)
     }
 }
 
@@ -517,6 +529,9 @@ pub struct PackedTable {
     data: Option<Mmap>,
     /// Per block, (start ID, data offset) as 8-byte words.
     index: Option<Mmap>,
+    /// Per range of 2^[`DIR_SHIFT`] IDs, the number of blocks starting before it, so that a lookup
+    /// searches only the blocks of its range (the index is too large to stay in cache).
+    dir: Vec<u32>,
     len: u64,
     /// Identifies which table a thread's cached decoded blocks belong to.
     serial: u64,
@@ -549,7 +564,54 @@ thread_local! {
     );
 }
 
+/// IDs per [`PackedTable`] directory entry (Japan has about 25 blocks in each, the planet about
+/// 250).
+const DIR_SHIFT: u32 = 16;
+
 impl PackedTable {
+    fn directory(&self) -> Vec<u32> {
+        let blocks = self.blocks();
+        if blocks == 0 || blocks > u32::MAX as usize {
+            return Vec::new();
+        }
+        let last = self.first_id(blocks - 1);
+        if self.first_id(0) < 0 || last >> DIR_SHIFT > 1 << 28 {
+            return Vec::new();
+        }
+        let ranges = (last >> DIR_SHIFT) as usize + 1;
+        let mut dir = Vec::with_capacity(ranges + 1);
+        let mut b = 0;
+        for k in 0..=ranges {
+            while b < blocks && self.first_id(b) < (k as i64) << DIR_SHIFT {
+                b += 1;
+            }
+            dir.push(b as u32);
+        }
+        dir
+    }
+
+    /// The last block whose start ID is <= `id`.
+    fn find_block(&self, id: i64) -> Option<usize> {
+        let (mut lo, mut hi) = (0, self.blocks());
+        if id >= 0 && !self.dir.is_empty() {
+            let k = (id >> DIR_SHIFT) as usize;
+            if k + 1 < self.dir.len() {
+                (lo, hi) = (self.dir[k] as usize, self.dir[k + 1] as usize);
+            } else {
+                lo = *self.dir.last().unwrap() as usize;
+            }
+        }
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.first_id(mid) <= id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.checked_sub(1)
+    }
+
     fn blocks(&self) -> usize {
         self.index.as_ref().map_or(0, |m| m.len() / 16)
     }
@@ -638,29 +700,45 @@ impl PackedTable {
     }
 
     pub fn get(&self, id: i64) -> Option<u64> {
-        // Last block whose start ID is <= id.
-        let (mut lo, mut hi) = (0, self.blocks());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if self.first_id(mid) <= id {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let block = lo.checked_sub(1)?;
+        let block = self.find_block(id)?;
+        DECODED.with_borrow_mut(|slots| self.get_in(slots, block, id))
+    }
+
+    /// Like [`Self::get`] per ID; consecutive IDs in one block skip the block search.
+    pub fn get_many(&self, ids: &[i64], out: &mut Vec<Option<u64>>) {
         DECODED.with_borrow_mut(|slots| {
-            let d = &mut slots[block % DECODED_SLOTS];
-            if d.serial != self.serial || d.block != block || d.ids.is_empty() {
-                self.start(block, d);
+            // IDs of the current block: [lo, hi).
+            let (mut lo, mut hi, mut block) = (i64::MAX, i64::MIN, 0);
+            for &id in ids {
+                if id < lo || id >= hi {
+                    let Some(b) = self.find_block(id) else {
+                        out.push(None);
+                        continue;
+                    };
+                    block = b;
+                    lo = self.first_id(b);
+                    hi = if b + 1 < self.blocks() {
+                        self.first_id(b + 1)
+                    } else {
+                        i64::MAX
+                    };
+                }
+                out.push(self.get_in(slots, block, id));
             }
-            if d.ids.last().is_some_and(|&last| last < id) {
-                self.advance(d, id);
-                // If decoding stopped at a different ID, the node does not exist.
-                return (d.ids.last() == Some(&id)).then(|| *d.coords.last().unwrap());
-            }
-            d.ids.binary_search(&id).ok().map(|i| d.coords[i])
         })
+    }
+
+    fn get_in(&self, slots: &mut [DecodedBlock], block: usize, id: i64) -> Option<u64> {
+        let d = &mut slots[block % DECODED_SLOTS];
+        if d.serial != self.serial || d.block != block || d.ids.is_empty() {
+            self.start(block, d);
+        }
+        if d.ids.last().is_some_and(|&last| last < id) {
+            self.advance(d, id);
+            // If decoding stopped at a different ID, the node does not exist.
+            return (d.ids.last() == Some(&id)).then(|| *d.coords.last().unwrap());
+        }
+        d.ids.binary_search(&id).ok().map(|i| d.coords[i])
     }
 }
 
@@ -909,6 +987,29 @@ mod tests {
             };
             let want = ids.binary_search(&id).ok().map(|_| coord(id));
             assert_eq!(s.get(id).map(unpack), want, "{id}");
+        }
+        // Batches like ways: runs of consecutive IDs, jumps, missing and negative IDs.
+        for (ids, s) in &tables {
+            let mut x = 777u64;
+            for _ in 0..2000 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let i = (x % ids.len() as u64) as usize;
+                let batch: Vec<i64> = (0..(x >> 50) % 40)
+                    .map(|k| match (x >> (k % 40)) % 9 {
+                        0 => ids[(i * 31 + k as usize * 977) % ids.len()],
+                        1 => ids[i] + 1,
+                        2 => -5,
+                        3 => ids[ids.len() - 1] + 3,
+                        _ => ids[(i + k as usize) % ids.len()],
+                    })
+                    .collect();
+                let mut got = Vec::new();
+                s.get_many(&batch, &mut got);
+                let want: Vec<Option<u64>> = batch.iter().map(|&id| s.get(id)).collect();
+                assert_eq!(got, want, "{batch:?}");
+            }
         }
     }
 
