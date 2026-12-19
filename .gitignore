@@ -6,3 +6,5 @@
 /examples/wasm-plugin/target
 __pycache__/
 /THIRD-PARTY-LICENSES.txt
+*.osm.pbf
+!/tests/**/*.osm.pbf
