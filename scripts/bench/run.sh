@@ -223,7 +223,8 @@ echo
 python3 "$BENCH_DIR/summarize.py" "$run" --html "$run/report.html" || true
 if [ -n "$BENCH_S3" ]; then
     say "copying to ${BENCH_S3%/}/runs/$id/"
-    aws s3 sync --only-show-errors "$run" "${BENCH_S3%/}/runs/$id/" || say "copy to S3 failed"
+    # cp, not sync: a new prefix needs no listing, so s3:PutObject is the only permission it uses
+    aws s3 cp --recursive --only-show-errors "$run" "${BENCH_S3%/}/runs/$id/" || say "copy to S3 failed"
 fi
 echo "run directory: $run"
 exit "$rc"

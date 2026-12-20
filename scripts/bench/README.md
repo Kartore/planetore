@@ -42,7 +42,7 @@ aws iam attach-role-policy --role-name planet-bench --policy-arn arn:aws:iam::aw
 ```
 
 ```bash
-aws iam put-role-policy --role-name planet-bench --policy-name planet-bench-s3 --policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::BUCKET"},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::BUCKET/*"}]}'
+aws iam put-role-policy --role-name planet-bench --policy-name planet-bench-s3 --policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::BUCKET/*"}]}'
 ```
 
 ```bash
@@ -130,7 +130,7 @@ $B/planetiler.sh base
 $B/planetore.sh main base
 ```
 
-The instance profile needs `AmazonSSMManagedInstanceCore` and write access to the bucket. The planet comes from the
+The instance profile needs `AmazonSSMManagedInstanceCore` and `s3:PutObject` on the bucket (the runs are uploaded with `aws s3 cp`, which needs no listing). The planet comes from the
 public `s3://osm-pds` bucket (us-east-1) without credentials. **The instance store is lost when the instance stops**:
 only what was copied to S3 stays.
 
