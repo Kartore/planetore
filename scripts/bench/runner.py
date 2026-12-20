@@ -241,9 +241,12 @@ def main():
     ap.add_argument("--perf-window", type=float, default=60)
     ap.add_argument("--perf-freq", type=int, default=99)
     ap.add_argument("--interval", type=float, default=1.0)
-    ap.add_argument("cmd", nargs=argparse.REMAINDER)
-    a = ap.parse_args()
-    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    argv = sys.argv[1:]
+    if "--" not in argv:
+        ap.error("put the command after --")
+    cut = argv.index("--")
+    a = ap.parse_args(argv[:cut])
+    cmd = argv[cut + 1:]
     if not cmd:
         ap.error("no command")
     run = a.run_dir

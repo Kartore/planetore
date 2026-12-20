@@ -30,13 +30,13 @@ case $s3 in "" | s3://*) ;; *) die "--s3 must start with s3://" ;; esac
 
 install_packages() {
     if command -v dnf >/dev/null; then
-        dnf install -y git gcc gcc-c++ make tar gzip unzip tmux sysstat perf time jq python3 \
+        dnf install -y git gcc gcc-c++ make tar gzip unzip tmux sysstat perf time jq python3 procps-ng \
             mdadm xfsprogs nvme-cli util-linux
         command -v aws >/dev/null || dnf install -y awscli-2
     elif command -v apt-get >/dev/null; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -y
-        apt-get install -y git build-essential curl tar gzip unzip tmux sysstat time jq python3 \
+        apt-get install -y git build-essential curl tar gzip unzip tmux sysstat time jq python3 procps \
             mdadm xfsprogs nvme-cli util-linux
         apt-get install -y linux-tools-common "linux-tools-$(uname -r)" ||
             say "perf could not be installed (needed only for --perf)"
