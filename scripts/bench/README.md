@@ -17,12 +17,12 @@ or Ubuntu, reached with AWS Systems Manager Session Manager, and run as root.
 | `smoke.sh` | A few minutes' check of everything on a small PBF, with steps that must fail |
 | `runner.py` | Used by run.sh: runs the command under `/usr/bin/time -v`, samples `/proc` every second, finds the stages in the log, runs perf |
 | `summarize.py DIR...` | Markdown tables and an HTML report (timelines with the stages shaded, runs compared) |
-| `ec2-user-data.sh` | EC2 user data: runs `setup.sh`, `build.sh main` and `fetch.sh` at first boot (or, in smoke mode, `smoke.sh` and powers off) |
-| `ec2-smoke.sh` | From a laptop: a short-lived instance that runs `smoke.sh` and terminates itself; prints the result |
+| `ec2-bench.sh` | From a laptop: the benchmark on an instance that exists only for it (prepares, runs the steps, copies the record to S3, terminates); follows it and downloads the record |
+| `ec2-user-data.sh` | EC2 user data: at first boot `setup.sh`, `build.sh` and `fetch.sh`, then waits for a login, or (bench and smoke modes) runs the steps or `smoke.sh` and powers off |
 
-## Launching the instance
+## Once: quota, bucket, instance profile
 
-From a laptop with the AWS CLI and the Session Manager plugin. The planet is in us-east-1 (`s3://osm-pds`), so that
+The planet is in us-east-1 (`s3://osm-pds`), so that
 region downloads it fastest. The examples use r8gd.16xlarge (64 vCPU, 512 GiB, 2 x 1900 GB NVMe), which counts against
 the "Running On-Demand Standard" vCPU quota; the X types (x2gd, x9gd) have their own quota, 0 by default. Check that the
 type is offered there and that the quota covers it:
@@ -35,7 +35,7 @@ aws ec2 describe-instance-type-offerings --region us-east-1 --location-type avai
 aws service-quotas get-service-quota --region us-east-1 --service-code ec2 --quota-code L-1216C47A --query Quota.Value
 ```
 
-Once: a bucket for the results and an instance profile that can use Session Manager and write to it (replace
+A bucket for the results and an instance profile that can use Session Manager and write to it (replace
 `BUCKET`):
 
 ```bash
@@ -62,8 +62,97 @@ aws iam create-instance-profile --instance-profile-name planet-bench
 aws iam add-role-to-instance-profile --instance-profile-name planet-bench --role-name planet-bench
 ```
 
-Launch (Amazon Linux 2023 arm64, in the default VPC; it needs outbound internet and no inbound rules). The user data
-prepares everything; the tags say where results go and what to build first:
+## Running the benchmark
+
+`ec2-bench.sh` runs the benchmark on an instance that exists only for it, from a laptop with the AWS CLI, git and
+python3. In a checkout of this branch:
+
+```bash
+scripts/bench/ec2-bench.sh --s3 s3://BUCKET/planet-bench --profile planet-bench
+```
+
+or from any checkout, without switching branches:
+
+```bash
+git fetch origin bench/planet-scripts
+```
+
+```bash
+git show origin/bench/planet-scripts:scripts/bench/ec2-bench.sh > /tmp/ec2-bench.sh
+```
+
+```bash
+bash /tmp/ec2-bench.sh --s3 s3://BUCKET/planet-bench --profile planet-bench
+```
+
+It launches an r8gd.16xlarge (`--type`), Amazon Linux 2023 in the default VPC, with `ec2-user-data.sh` in bench mode. The instance takes these scripts and
+its user data at the commit the branch is at on GitHub (push first), prepares itself (setup, a build of `main` or
+`--ref`, the newest planet or `--planet-date`, the other inputs), runs the steps one after another with `series.sh`,
+copies the record to S3 and powers off, which terminates it. It also powers off after 6 hours (`--max-hours`) whatever
+happens. The default steps, each tool twice, alternating:
+
+```
+planetiler.sh base1
+planetore.sh $PLANETORE_COMMIT base1
+planetore.sh $PLANETORE_COMMIT base2
+planetiler.sh base2
+```
+
+`$PLANETORE_COMMIT` is the commit built from `--ref`, so that every step uses the same one. The preparation takes about
+30 minutes, each run about as long as it takes (Planetiler: about 30 minutes); the script prints the hourly price and
+the most the time limit allows before launching. `--dry-run` only checks that the launch would be allowed.
+
+The script prints the progress (each phase, each step as it starts and ends), and when the instance is gone downloads
+the record to `./bench-results/<UTC time>_<name>/` (`--out`), prints `status.md` and exits 0 when every step
+succeeded. Ctrl-C stops following, not the instance; `--follow i-0123456789abcdef0` follows it again, and
+`--follow s3://BUCKET/planet-bench/ec2/<UTC time>_<name>` only downloads. While it runs, Session Manager works as
+on any instance (`sudo tail -f /var/log/planet-bench-init.log`).
+
+The record, in `s3://BUCKET/planet-bench/ec2/<UTC time>_<name>/`:
+
+| Path | Contents |
+|---|---|
+| `progress.log` | the phases and the steps, with times (copied every 30 s while the steps run) |
+| `init.log` | everything the instance printed: setup, build, downloads, the steps |
+| `series/<UTC time>_<name>/` | the series: `status.md` (each step's result, time, runs and reason of a failure), `NN.log`, `report.html` and `summary.md` of its runs |
+| `runs/<UTC time>_<run>/` | each run (see below) |
+
+Other steps go after `--`, in single quotes (or one per line in a file, `-f FILE`):
+
+```bash
+scripts/bench/ec2-bench.sh --s3 s3://BUCKET/planet-bench --profile planet-bench --name branch -- 'planetore.sh $PLANETORE_COMMIT main1' 'planetore.sh my-branch branch1' 'planetore.sh $PLANETORE_COMMIT main2' 'planetore.sh my-branch branch2'
+```
+
+```bash
+scripts/bench/ec2-bench.sh --s3 s3://BUCKET/planet-bench --profile planet-bench --name mem128 -- 'planetore.sh $PLANETORE_COMMIT mem128 --mem-limit 128G' 'XMX=100g STORAGE=mmap NODEMAP_STORAGE=mmap planetiler.sh mem128 --mem-limit 128G'
+```
+
+The steps run as root from the instance's first-boot service (cloud-init), with the soft limit of open files raised to
+the hard one like in a login shell; `env.txt` of each run records the limits. Runs of different benchmarks are on
+different instances of the same type: compare within one benchmark first. To put several together:
+
+```bash
+python3 scripts/bench/summarize.py bench-results/A/runs bench-results/B/runs --html report.html
+```
+
+### Smoke test
+
+Before a benchmark, and after changing these scripts, try everything on a small instance in about 20 minutes:
+
+```bash
+scripts/bench/ec2-bench.sh --smoke --s3 s3://BUCKET/planet-bench --profile planet-bench
+```
+
+It prepares a c8gd.4xlarge the same way with the Sapporo fixture instead of the planet (`--pbf URL` for another
+extract), then runs `smoke.sh`: both tools, a run under a memory limit, `--perf`, and two steps that must fail (an
+unknown ref, a run over its memory limit). It checks what was recorded (runs, samples, cgroup memory, the limit, flame
+graphs, failure reasons, the instance store) and prints the checks; the time limit is 45 minutes.
+
+## An instance to work on
+
+To run things by hand, launch with `ec2-user-data.sh` as is: it prepares the instance and waits for a login. Amazon
+Linux 2023 arm64, in the default VPC (it needs outbound internet and no inbound rules); the tags say where results go
+and what to build first:
 
 ```bash
 aws ec2 run-instances --region us-east-1 --instance-type r8gd.16xlarge \
@@ -97,24 +186,6 @@ Terminate it when done (the instance store goes with it; the results are in S3):
 ```bash
 aws ec2 terminate-instances --region us-east-1 --instance-ids i-0123456789abcdef0
 ```
-
-## Trying it on a short-lived instance
-
-Before a planet run, and after changing these scripts, check everything on a small instance that terminates itself.
-From a laptop, in this repository (the instance takes the scripts from the pushed branch, so push first):
-
-```bash
-scripts/bench/ec2-smoke.sh --s3 s3://BUCKET/planet-bench --profile INSTANCE_PROFILE
-```
-
-It launches a c8gd.4xlarge (`--type`) with `ec2-user-data.sh` in smoke mode: setup, a build of `main` (`--ref`), the
-inputs with the Sapporo fixture instead of the planet (`--pbf URL` for another extract), then `smoke.sh`: both tools,
-a run under a memory limit, `--perf`, and two steps that must fail (an unknown ref, a run over its memory limit). It
-checks what was recorded (runs, samples, cgroup memory, the limit, flame graphs, failure reasons, the instance store),
-copies everything to `s3://BUCKET/planet-bench/smoke/<instance id>/`, and powers off, which terminates it. It powers
-off after 45 minutes (`--max-minutes`) whatever happens, and Ctrl-C on the laptop terminates it. The script follows its
-progress, then downloads the result to `./smoke-<instance id>/` and prints the checks; it exits 0 when all passed.
-About 20 minutes, most of it the build and the downloads.
 
 ## On the instance
 
