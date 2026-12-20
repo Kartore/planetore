@@ -97,7 +97,7 @@ aws ec2 terminate-instances --region us-east-1 --instance-ids i-0123456789abcdef
 
 ## On the instance
 
-Connect from a laptop, become root and work inside tmux, so that a dropped session (idle timeout, sleep) does not
+Connect from a laptop, become root and work inside screen, so that a dropped session (idle timeout, sleep) does not
 kill a run:
 
 ```bash
@@ -106,10 +106,11 @@ aws ssm start-session --target i-0123456789abcdef0
 
 ```bash
 sudo -i
-tmux new -A -s bench
+screen -S bench
 ```
 
-After a disconnect, connect again and run `sudo -i` and `tmux attach -t bench`.
+`setup.sh` installs screen (and tmux); before it has run, `dnf install -y screen`. Detach with `Ctrl-a d`, scroll back
+with `Ctrl-a Esc`. After a disconnect, connect again and run `sudo -i` and `screen -dr bench`.
 
 An instance launched with `ec2-user-data.sh` has the scripts in `/opt/planet-bench` and is prepared once the log says
 `planet-bench: ready`; go straight to the runs. Otherwise, get the scripts from the branch they are on (no need to merge

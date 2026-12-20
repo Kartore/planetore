@@ -3,7 +3,7 @@
 #
 #   setup.sh [--s3 s3://bucket/prefix] [--planetiler-version v0.11.2]
 #
-# - installs packages (git, gcc, tmux, sysstat, perf, GNU time, ...)
+# - installs packages (git, gcc, tmux, screen, sysstat, perf, GNU time, ...)
 # - makes one XFS file system over all unused local NVMe instance store disks (RAID 0 when there
 #   are several) and mounts it on BENCH_ROOT (default /mnt/bench). Disks that are mounted,
 #   partitioned or carry any signature are left alone. Without instance store, BENCH_ROOT is a
@@ -30,13 +30,13 @@ case $s3 in "" | s3://*) ;; *) die "--s3 must start with s3://" ;; esac
 
 install_packages() {
     if command -v dnf >/dev/null; then
-        dnf install -y git gcc gcc-c++ make tar gzip unzip tmux sysstat perf time jq python3 procps-ng \
+        dnf install -y git gcc gcc-c++ make tar gzip unzip tmux screen sysstat perf time jq python3 procps-ng \
             mdadm xfsprogs nvme-cli util-linux
         command -v aws >/dev/null || dnf install -y awscli-2
     elif command -v apt-get >/dev/null; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -y
-        apt-get install -y git build-essential curl tar gzip unzip tmux sysstat time jq python3 procps \
+        apt-get install -y git build-essential curl tar gzip unzip tmux screen sysstat time jq python3 procps \
             mdadm xfsprogs nvme-cli util-linux
         apt-get install -y linux-tools-common "linux-tools-$(uname -r)" ||
             say "perf could not be installed (needed only for --perf)"
