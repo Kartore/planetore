@@ -15,6 +15,79 @@ or Ubuntu, reached with AWS Systems Manager Session Manager, and run as root.
 | `run.sh -n NAME -- CMD` | Measures any command (the two above use it) |
 | `runner.py` | Used by run.sh: runs the command under `/usr/bin/time -v`, samples `/proc` every second, finds the stages in the log, runs perf |
 | `summarize.py DIR...` | Markdown tables and an HTML report (timelines with the stages shaded, runs compared) |
+| `ec2-user-data.sh` | EC2 user data: runs `setup.sh`, `build.sh main` and `fetch.sh` at first boot |
+
+## Launching the instance
+
+From a laptop with the AWS CLI and the Session Manager plugin. The planet is in us-east-1 (`s3://osm-pds`), so that
+region downloads it fastest. Check that the instance type is offered there:
+
+```bash
+aws ec2 describe-instance-type-offerings --region us-east-1 --location-type availability-zone --filters Name=instance-type,Values=x7gd.16xlarge
+```
+
+Once: a bucket for the results and an instance profile that can use Session Manager and write to it (replace
+`BUCKET`):
+
+```bash
+aws s3 mb s3://BUCKET --region us-east-1
+```
+
+```bash
+aws iam create-role --role-name planet-bench --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+```
+
+```bash
+aws iam attach-role-policy --role-name planet-bench --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+```
+
+```bash
+aws iam put-role-policy --role-name planet-bench --policy-name planet-bench-s3 --policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::BUCKET"},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::BUCKET/*"}]}'
+```
+
+```bash
+aws iam create-instance-profile --instance-profile-name planet-bench
+```
+
+```bash
+aws iam add-role-to-instance-profile --instance-profile-name planet-bench --role-name planet-bench
+```
+
+Launch (Amazon Linux 2023 arm64, in the default VPC; it needs outbound internet and no inbound rules). The user data
+prepares everything; the tags say where results go and what to build first:
+
+```bash
+aws ec2 run-instances --region us-east-1 --instance-type x7gd.16xlarge \
+  --image-id resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 \
+  --iam-instance-profile Name=planet-bench \
+  --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=100,VolumeType=gp3,DeleteOnTermination=true}' \
+  --metadata-options HttpTokens=required,InstanceMetadataTags=enabled \
+  --user-data file://scripts/bench/ec2-user-data.sh \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=planet-bench},{Key=planet-bench-s3,Value=s3://BUCKET/planet-bench},{Key=planet-bench-ref,Value=main}]' \
+  --query 'Instances[0].InstanceId' --output text
+```
+
+Without a default VPC, add `--subnet-id` (a subnet with a route to the internet) and `--security-group-ids`. Connect when
+it is up, and follow the preparation (a few minutes for the build, then the planet download) until it prints
+`planet-bench: ready`:
+
+```bash
+aws ec2 wait instance-status-ok --region us-east-1 --instance-ids i-0123456789abcdef0
+```
+
+```bash
+aws ssm start-session --region us-east-1 --target i-0123456789abcdef0
+```
+
+```bash
+sudo tail -f /var/log/planet-bench-init.log
+```
+
+Terminate it when done (the instance store goes with it; the results are in S3):
+
+```bash
+aws ec2 terminate-instances --region us-east-1 --instance-ids i-0123456789abcdef0
+```
 
 ## On the instance
 
@@ -32,19 +105,27 @@ tmux new -A -s bench
 
 After a disconnect, connect again and run `sudo -i` and `tmux attach -t bench`.
 
-Get the scripts from the branch they are on (no need to merge it). Run the same command again to update them:
+An instance launched with `ec2-user-data.sh` has the scripts in `/opt/planet-bench` and is prepared once the log says
+`planet-bench: ready`; go straight to the runs. Otherwise, get the scripts from the branch they are on (no need to merge
+it; run the same command again to update them):
 
 ```bash
 mkdir -p /opt/planet-bench && curl -fsSL https://github.com/Kartore/planetore/archive/refs/heads/bench/planet-scripts.tar.gz | tar -xz -C /opt/planet-bench --strip-components=3 --wildcards '*/scripts/bench/*'
 ```
 
-Then:
+and prepare:
 
 ```bash
 B=/opt/planet-bench
 $B/setup.sh --s3 s3://BUCKET/planet-bench   # results are copied there after each run
 $B/build.sh main                            # first build: a few minutes
 $B/fetch.sh                                 # planet (~96 GB) + Natural Earth, water polygons, lake centerlines
+```
+
+The runs:
+
+```bash
+B=/opt/planet-bench
 $B/planetiler.sh base
 $B/planetore.sh main base
 ```
