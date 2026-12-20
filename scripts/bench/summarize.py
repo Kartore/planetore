@@ -71,24 +71,48 @@ def load_samples(path):
         return []
 
 
+PT_FINISHED = re.compile(r"(?:\[([a-z0-9_]+)\] )?Finished in (\S+) cpu:(\S+)(?: gc:(\S+))? avg:(\S+)")
+
+
 def planetiler_stages(log_path):
-    """Planetiler's own table at the end of the log: stage, time, cpu, avg cores."""
-    rows = []
+    """Planetiler's stages as (stage, time, cpu, gc, avg cores), in the order of its table at the
+    end, then the total. Values come from the "[stage] Finished in ... cpu:... gc:... avg:..."
+    lines, as the table's columns run together when the CPU time is long (1m15s1h1m27s); stages
+    that print no such line (ne_lakes, agg_stop) are taken from the table."""
     try:
         lines = log_path.read_text(errors="replace").splitlines()
     except OSError:
-        return rows
-    inside = False
+        return []
+    finished, table, total, inside = {}, [], None, False
     for line in lines:
         text = line.split(" ", 1)[1] if " " in line else line
+        m = PT_FINISHED.search(text)
+        if m:
+            stage, t, cpu, gc, avg = m.groups()
+            if stage:
+                finished.setdefault(stage, (stage, t, cpu, gc or "-", avg))
+            else:
+                total = ("total", t, cpu, gc or "-", avg)
+            continue
         if re.match(r"\s*stage\s+time\s+cpu", text):
             inside = True
             continue
         if inside:
-            m = re.match(r"\t(\S+)\s+(\S+)\s+(\S+)(?:\s+(\S+))?\s*$", text)
+            m = re.match(r"\t(\S+)\s+(.+?)\s*$", text)
             if not m:
-                break
-            rows.append(m.groups())
+                inside = False
+                continue
+            cols = m.group(2).split()
+            table.append((m.group(1), cols if len(cols) == 3 else None))
+    rows = []
+    for stage, cols in table:
+        if stage in finished:
+            rows.append(finished.pop(stage))
+        elif cols:
+            rows.append((stage, cols[0], cols[1], "-", cols[2]))
+    rows += finished.values()  # a run that stopped before printing its table
+    if total:
+        rows.append(total)
     return rows
 
 
@@ -263,8 +287,7 @@ def tool_table(r):
             ["tiles", f0(s.get("tiles"))],
         ]
     if r.pt_stages:
-        return ["Planetiler stage", "time", "cpu", "avg cores"], [
-            [a, b, c, d or "-"] for a, b, c, d in r.pt_stages]
+        return ["Planetiler stage", "time", "cpu", "gc", "avg cores"], [list(x) for x in r.pt_stages]
     return None
 
 

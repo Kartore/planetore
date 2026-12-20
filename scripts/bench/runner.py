@@ -299,9 +299,12 @@ def main():
             time.sleep(0.05)
     sampler = Sampler(proc.pid, physical_disks())
     cg_peak = 0
-    if target is not None:
-        if perf:
-            perf.pid = target
+    if target is not None and perf:
+        perf.pid = target
+
+    def find_cgroup():
+        # systemd-run moves itself into its scope before it execs the command, which can be
+        # after the child is first seen: look again on every sample until it has moved
         cg = (read(f"/proc/{target}/cgroup") or "").strip().splitlines()
         path = cg[-1].split(":", 2)[2] if cg else ""
         if "/bench-" in path:
@@ -312,6 +315,8 @@ def main():
         w.writeheader()
         next_t = time.time()
         while True:
+            if target is not None and sampler.cgroup is None and t0 + 60 > time.time():
+                find_cgroup()
             t = time.time()
             row = sampler.sample(t)
             if sampler.cgroup:
