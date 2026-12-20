@@ -252,7 +252,12 @@ def failure(rc):
         limit = os.environ["MEM_LIMIT"]
         reason = "killed by the OOM killer" + (f" (memory limit {limit})" if limit else "")
     elif sig == signal.SIGINT:
-        reason = "interrupted (Ctrl-C)"
+        # BENCH_STOP_FILE: why the caller stopped the run (ec2-user-data.sh writes it)
+        try:
+            stop = Path(os.environ.get("BENCH_STOP_FILE") or "/nonexistent").read_text().strip()
+        except OSError:
+            stop = ""
+        reason = f"stopped: {stop}" if stop else "interrupted (Ctrl-C)"
     elif sig:
         try:
             reason = f"killed by signal {sig} ({signal.Signals(sig).name})"

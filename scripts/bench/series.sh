@@ -11,7 +11,9 @@
 # A step is a shell command line, run by bash with this directory first on PATH (so the scripts here
 # need no path) and variables can be set in front of it ('BOUNDS=... planetore.sh main x'). A failed
 # step does not stop the series unless --stop-on-failure. Ctrl-C stops the running step (it is still
-# recorded and copied) and skips the rest.
+# recorded and copied) and skips the rest. When BENCH_STOP_FILE names a file that has a line, a step
+# stopped that way is recorded with that line as the reason (ec2-user-data.sh writes why it stopped
+# the series there: a Spot interruption or the time limit).
 #
 #   --stop-on-failure  skip the remaining steps after a failure
 #   --poweroff         power the machine off at the end, after the record is copied (an instance
@@ -47,7 +49,7 @@ while [ $# -gt 0 ]; do
         shift 2
         ;;
     --) shift; steps+=("$@"); break ;;
-    -h | --help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
     *) die "unknown option: $1 ($usage)" ;;
     esac
 done
@@ -75,7 +77,7 @@ record() {
 
 helper() {
     python3 - "$@" <<'EOF'
-import datetime, json, re, sys
+import datetime, json, os, re, sys
 from pathlib import Path
 
 mode, d = sys.argv[1], Path(sys.argv[2])
@@ -96,7 +98,11 @@ if mode == "reason":
     pick = [l for l in lines if l.startswith("error: ")] or [
         l for l in lines if re.search(r"\berror\b|fatal|panicked|exception|no space left", l, re.I)]
     if rc == 130:
-        print("interrupted (Ctrl-C)" + (f"; {pick[-1][:300]}" if pick else ""))
+        try:
+            stop = Path(os.environ.get("BENCH_STOP_FILE") or "/nonexistent").read_text().strip()
+        except OSError:
+            stop = ""
+        print((f"stopped: {stop}" if stop else "interrupted (Ctrl-C)") + (f"; {pick[-1][:300]}" if pick else ""))
     elif pick:
         print(pick[-1][:300])
     else:
@@ -159,8 +165,14 @@ for i in "${!steps[@]}"; do
     nn=$(printf '%02d' "$n")
     step=${steps[$i]}
     if [ $interrupted = 1 ] || { [ $failed = 1 ] && [ $stop_on_failure = 1 ]; }; then
-        record "$n" skipped "" "" "" "" "$([ $interrupted = 1 ] && echo "series interrupted" ||
-            echo "an earlier step failed")"
+        if [ $interrupted = 0 ]; then
+            why="an earlier step failed"
+        elif [ -n "${BENCH_STOP_FILE:-}" ] && [ -s "$BENCH_STOP_FILE" ]; then
+            why="series stopped: $(head -1 "$BENCH_STOP_FILE")"
+        else
+            why="series interrupted"
+        fi
+        record "$n" skipped "" "" "" "" "$why"
         continue
     fi
     say "step $n/$total: $step"

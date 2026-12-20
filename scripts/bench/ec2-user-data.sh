@@ -26,18 +26,27 @@
 #   planet-bench-planet-date  the planet to fetch, e.g. 261214 (default the newest)
 #   planet-bench-pbf          a PBF URL instead of the planet (smoke: default the repository's
 #                             Sapporo fixture)
-#   planet-bench-max-minutes  power off after this many minutes, whatever happens (default: bench
-#                             480, smoke 60, prepare none)
+#   planet-bench-max-minutes  after this many minutes, stop the running step as Ctrl-C does (it is
+#                             recorded as interrupted, the rest skipped) and power off; 10 minutes
+#                             later, power off whatever happens (default: bench 480, smoke 60,
+#                             prepare none)
 # In bench mode, the steps (series.sh steps, one per line) are PB_STEPS_B64, base64, set by a line
 # that ec2-bench.sh adds in front of this script.
+#
+# On a Spot instance, an interruption notice (two minutes before) stops the running step the same
+# way, so that it and the series are recorded and copied before the instance goes away; the reason
+# ("Spot interruption") is in the logs and in the series' status.
 set -euo pipefail
 log=/var/log/planet-bench-init.log
 progress=/var/log/planet-bench-progress.log
 exec >>"$log" 2>&1
 export HOME=/root
 
-token=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token \
-    -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600')
+new_token() {
+    curl -fsS -X PUT http://169.254.169.254/latest/api/token \
+        -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600'
+}
+token=$(new_token)
 imds() {
     curl -fsS -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1" \
         2>/dev/null || true
@@ -55,6 +64,7 @@ planet_date=$(tag planet-bench-planet-date)
 pbf=$(tag planet-bench-pbf)
 max=$(tag planet-bench-max-minutes)
 iid=$(imds instance-id)
+lifecycle=$(imds instance-life-cycle)
 mode=${mode:-prepare}
 ref=${ref:-main}
 scripts=${scripts:-bench/planet-scripts}
@@ -68,9 +78,10 @@ if [ "$mode" != prepare ] && [ -z "$dest" ] && [ -n "$s3" ]; then
     dest=${s3%/}/$mode/$iid
 fi
 if [ -n "$max" ]; then
-    # A timer of systemd itself (systemctl list-timers shows it)
-    systemd-run --quiet --unit=planet-bench-time-limit --on-active="${max}min" /usr/bin/systemctl poweroff ||
-        shutdown -h "+$max" "planet-bench: $max minutes are up"
+    # The hard limit, a timer of systemd itself (systemctl list-timers shows it); guard() stops the
+    # benchmark and powers off 10 minutes before
+    systemd-run --quiet --unit=planet-bench-time-limit --on-active="$((max + 10))min" \
+        /usr/bin/systemctl poweroff || shutdown -h "+$((max + 10))" "planet-bench: time is up"
 fi
 
 upload_log() {
@@ -115,6 +126,81 @@ progress_lines() {
     grep --line-buffered -E '^\[[0-9:]+\] (step [0-9]+/[0-9]+: |series )' >>"$progress" || true
 }
 
+# The benchmark (or the smoke test) runs in a process group of its own, so that it can be stopped
+# as Ctrl-C stops it: the running step is interrupted, recorded and copied, the rest skipped.
+# run.sh and series.sh give the line in BENCH_STOP_FILE as the reason.
+job_pid=/run/planet-bench-job.pid
+export BENCH_STOP_FILE=/run/planet-bench-stop
+rm -f "$job_pid" "$BENCH_STOP_FILE"
+run_stoppable() {
+    # A new session (so a group of its own), its pid in job_pid, and Ctrl-C's default action even
+    # if this script was started with SIGINT ignored (as background jobs are)
+    python3 -c '
+import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+if os.getpid() == os.getpgrp():  # a group leader cannot start a session: run it in a child
+    pid = os.fork()
+    if pid:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        st = os.waitpid(pid, 0)[1]
+        sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st))
+os.setsid()
+with open(sys.argv[1], "w") as f:
+    f.write(f"{os.getpid()}\n")
+os.execvp(sys.argv[2], sys.argv[2:])' "$job_pid" "$@"
+}
+stop_job() { # stop_job REASON: returns 1 when no job is running
+    local pid
+    [ -s "$BENCH_STOP_FILE" ] && return 0
+    echo "$1" >"$BENCH_STOP_FILE"
+    pid=$(cat "$job_pid" 2>/dev/null) || pid=
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        phase "stopping the benchmark: $1 (the running step is interrupted and recorded)"
+        kill -INT -- "-$pid" 2>/dev/null || true
+        return 0
+    fi
+    phase "$1"
+    return 1
+}
+# Every 5 s: on a Spot instance, look for an interruption notice; after max minutes, stop
+guard_pid=
+guard() {
+    local soft=
+    [ -n "$max" ] && soft=$(($(date +%s) + max * 60))
+    [ -n "$soft" ] || [ "$lifecycle" = spot ] || return 0
+    (
+        set +e
+        t=$token
+        n=0
+        while sleep 5; do
+            n=$((n + 1))
+            if [ "$lifecycle" = spot ]; then
+                # Tokens last 6 hours: a new one every hour
+                if [ $((n % 720)) = 0 ]; then
+                    t=$(new_token) || t=$token
+                fi
+                action=$(curl -fsS -H "X-aws-ec2-metadata-token: $t" \
+                    http://169.254.169.254/latest/meta-data/spot/instance-action 2>/dev/null)
+                if [ -n "$action" ]; then
+                    what=$(sed -nE 's/.*"action" *: *"([^"]*)".*"time" *: *"([^"]*)".*/\1 at \2/p' <<<"$action")
+                    # The instance goes away two minutes after the notice, whatever we do
+                    stop_job "Spot interruption (${what:-$action})"
+                    break
+                fi
+            fi
+            if [ -n "$soft" ] && [ "$(date +%s)" -ge "$soft" ]; then
+                if ! stop_job "time limit of $max minutes"; then
+                    note "powering off"
+                    upload_log
+                    systemctl poweroff
+                fi
+                break
+            fi
+        done
+    ) &
+    guard_pid=$!
+}
+
 failed_cmd=
 trap 'failed_cmd="line $LINENO: $BASH_COMMAND"' ERR
 finish() {
@@ -122,7 +208,12 @@ finish() {
     if [ -n "$watcher" ]; then
         kill "$watcher" 2>/dev/null || true
     fi
-    if [ $rc != 0 ]; then
+    if [ -n "$guard_pid" ] && [ "$mode" != prepare ]; then
+        kill "$guard_pid" 2>/dev/null || true
+    fi
+    if [ $rc != 0 ] && [ -s "$BENCH_STOP_FILE" ]; then
+        note "stopped (exit $rc): $(cat "$BENCH_STOP_FILE")"
+    elif [ $rc != 0 ]; then
         note "failed (exit $rc) at ${failed_cmd:-?}"
     fi
     if [ "$mode" != prepare ]; then
@@ -134,10 +225,11 @@ finish() {
     fi
 }
 trap finish EXIT
-# Stopped by the time limit (the shutdown stops this service): say so and copy the logs
-trap 'failed_cmd="stopped by SIGTERM (the time limit, or a shutdown)"; exit 143' TERM
+# Stopped by a shutdown: say so and copy the logs
+trap 'failed_cmd="stopped by SIGTERM (a shutdown)"; exit 143' TERM
 
-phase "starting ($mode, instance $iid, scripts $scripts, ref $ref${max:+, power off after $max min})"
+phase "starting ($mode, ${lifecycle:-on-demand} instance $iid, scripts $scripts, ref $ref${max:+, stop after $max min})"
+guard
 B=/opt/planet-bench
 mkdir -p "$B"
 if [[ $scripts =~ ^[0-9a-f]{40}$ ]]; then
@@ -183,7 +275,8 @@ prepare)
 smoke)
     phase "smoke test"
     watch_progress
-    "$B/smoke.sh" "$ref" 2>&1 | tee >(progress_lines)
+    run_stoppable "$B/smoke.sh" "$ref" 2>&1 | tee >(progress_lines)
+    rm -f "$job_pid"
     phase "smoke test passed"
     ;;
 bench)
@@ -192,11 +285,14 @@ bench)
     phase "benchmark: $(grep -cvE '^[[:space:]]*(#|$)' "$steps_file") steps, planetore $commit"
     watch_progress
     set +e
-    "$B/series.sh" "${name:-bench}" -f "$steps_file" 2>&1 | tee >(progress_lines)
+    run_stoppable "$B/series.sh" "${name:-bench}" -f "$steps_file" 2>&1 | tee >(progress_lines)
     rc=${PIPESTATUS[0]}
     set -e
+    rm -f "$job_pid"
     sleep 1
-    if [ "$rc" = 0 ]; then
+    if [ -s "$BENCH_STOP_FILE" ]; then
+        phase "benchmark stopped: $(cat "$BENCH_STOP_FILE") (series.sh exit $rc, see its status.md)"
+    elif [ "$rc" = 0 ]; then
         phase "benchmark done: every step succeeded"
     else
         phase "benchmark done: some steps failed (series.sh exit $rc, see its status.md)"

@@ -25,7 +25,12 @@
 #   --type TYPE         instance type with instance store NVMe (default r8gd.16xlarge)
 #   --planet-date DATE  the planet of that date, e.g. 261214 (default the newest)
 #   --pbf URL           a PBF instead of the planet
-#   --max-hours H       the instance powers off after H hours whatever happens (default 6)
+#   --max-hours H       after H hours the running step is stopped (recorded as interrupted, the
+#                       rest skipped) and the instance powers off; 10 minutes later it powers off
+#                       whatever happens (default 6)
+#   --spot              a Spot instance: tried in the zones from the cheapest Spot price, skipping
+#                       those with no capacity or no saving. An interruption notice stops the
+#                       running step like the time limit; the finished steps stay in the record
 #   --smoke             the smoke test instead: smoke.sh on a small PBF (default c8gd.4xlarge,
 #                       0.75 hours), to try the scripts before a benchmark
 #   --scripts BRANCH    branch the instance takes these scripts from (default bench/planet-scripts;
@@ -56,6 +61,7 @@ user_data=
 region=us-east-1
 out=
 dry_run=0
+spot=0
 follow=
 steps=()
 while [ $# -gt 0 ]; do
@@ -76,9 +82,10 @@ while [ $# -gt 0 ]; do
     --region) region=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
+    --spot) spot=1; shift ;;
     --follow) follow=$2; shift 2 ;;
     --) shift; steps=("$@"); break ;;
-    -h | --help) sed -n '2,40p' "$0"; exit 0 ;;
+    -h | --help) sed -n "2,$(($(grep -n '^set -euo' "$0" | cut -d: -f1) - 1))p" "$0"; exit 0 ;;
     *) echo "unknown option: $1 (--help)" >&2; exit 2 ;;
     esac
 done
@@ -87,7 +94,8 @@ die() { echo "error: $*" >&2; exit 1; }
 
 # --- following an instance and reporting its record ---------------------------------------------
 
-# describe INSTANCE_ID: "state launch_epoch dest mode max_minutes" (- for a missing value)
+# describe INSTANCE_ID: "state launch_epoch dest mode max_minutes lifecycle zone state_reason"
+# (- for a missing value)
 describe() {
     aws ec2 describe-instances --region "$region" --instance-ids "$1" --output json 2>/dev/null |
         python3 -c '
@@ -96,7 +104,9 @@ i = json.load(sys.stdin)["Reservations"][0]["Instances"][0]
 t = {x["Key"]: x["Value"] for x in i.get("Tags", [])}
 launch = datetime.datetime.fromisoformat(i["LaunchTime"].replace("Z", "+00:00")).timestamp()
 print(i["State"]["Name"], int(launch), *[t.get(k) or "-" for k in
-      ("planet-bench-dest", "planet-bench-mode", "planet-bench-max-minutes")])'
+      ("planet-bench-dest", "planet-bench-mode", "planet-bench-max-minutes")],
+      i.get("InstanceLifecycle") or "on-demand", i.get("Placement", {}).get("AvailabilityZone") or "-",
+      (i.get("StateReason") or {}).get("Code") or "-")'
 }
 
 report() { # report DIR: prints the record's result; returns 0 when everything succeeded
@@ -120,26 +130,31 @@ report() { # report DIR: prints the record's result; returns 0 when everything s
         echo "report: $(dirname "$status")/report.html (tables: summary.md next to it)"
     fi
     python3 -c '
-import json, sys
+import json, shlex, sys
 s = json.load(open(sys.argv[1]))["steps"]
-sys.exit(0 if s and all(x["result"] == "ok" for x in s) else 1)' "$status"
+again = [x["command"] for x in s if x["result"] != "ok"]
+if again:
+    print("steps that did not succeed, to run them again: -- " + " ".join(shlex.quote(c) for c in again))
+sys.exit(0 if s and not again else 1)' "$status"
 }
 
 follow_instance() { # follow_instance INSTANCE_ID [DEST MODE MAX]
-    local iid=$1 info state launch dest mode max shown=0 n last_state='' fails=0 deadline tmp
+    local iid=$1 info state launch dest mode max lifecycle zone why shown=0 n last_state='' fails=0
+    local deadline tmp
     info=$(describe "$iid") || die "no instance $iid in $region (terminated over an hour ago? then download the record with --follow s3://...)"
-    read -r state launch dest mode max <<<"$info"
+    read -r state launch dest mode max lifecycle zone why <<<"$info"
     [ "$dest" != - ] || die "$iid has no planet-bench-dest tag: not launched by ec2-bench.sh"
     [ "$max" != - ] || max=480
-    deadline=$((launch + (max + 15) * 60))
+    # The instance powers off by itself 10 minutes after max at the latest
+    deadline=$((launch + (max + 20) * 60))
     out=${out:-./bench-results/$(basename "$dest")}
     tmp=$(mktemp "${TMPDIR:-/tmp}/planet-bench-progress.XXXXXX")
     trap 'rm -f "$tmp"; echo >&2; say "stopped following; $iid goes on and powers off when done. Follow again: $0 --follow $iid${region:+ --region $region}; stop it: aws ec2 terminate-instances --region $region --instance-ids $iid"; exit 130' INT
-    say "following $iid ($mode; record: $dest/); Ctrl-C stops following, not the instance"
+    say "following $iid ($mode, $lifecycle in $zone; record: $dest/); Ctrl-C stops following, not the instance"
     while :; do
         if info=$(describe "$iid"); then
             fails=0
-            state=${info%% *}
+            read -r state _ _ _ _ _ _ why <<<"$info"
         else
             fails=$((fails + 1))
             if [ $((fails % 10)) = 3 ]; then
@@ -159,7 +174,7 @@ follow_instance() { # follow_instance INSTANCE_ID [DEST MODE MAX]
         fi
         case $state in terminated | stopped) break ;; esac
         if [ "$(date +%s)" -gt "$deadline" ]; then
-            say "still $state $((max + 15)) minutes after the launch: terminating it"
+            say "still $state $((max + 20)) minutes after the launch: terminating it"
             aws ec2 terminate-instances --region "$region" --instance-ids "$iid" >/dev/null || true
             break
         fi
@@ -167,6 +182,9 @@ follow_instance() { # follow_instance INSTANCE_ID [DEST MODE MAX]
     done
     rm -f "$tmp"
     trap - INT
+    if [ "$why" = Server.SpotInstanceTermination ]; then
+        say "interrupted by Spot: the steps finished before are in the record"
+    fi
     download "$dest"
 }
 
@@ -289,11 +307,58 @@ d = json.loads(sys.stdin.read())
 od = next(iter(d["terms"]["OnDemand"].values()))
 print(next(iter(od["priceDimensions"].values()))["pricePerUnit"]["USD"])' 2>/dev/null
 ) || price=
-cost="$type ($arch), powered off after $max_minutes minutes at the latest"
-if [ -n "$price" ]; then
-    cost="$cost; \$$(printf '%.2f' "$price")/h on demand, at most \$$(awk -v p="$price" -v m="$max_minutes" 'BEGIN { printf "%.2f", p * m / 60 }')"
+hours() { awk -v p="$1" -v m="$((max_minutes + 10))" 'BEGIN { printf "%.2f", p * m / 60 }'; }
+# spot_zones: "zone subnet price" for the zones that have the type and a default subnet, by Spot
+# price now, cheapest first
+spot_zones() {
+    local offered subnets prices
+    offered=$(aws ec2 describe-instance-type-offerings --region "$region" --output json \
+        --location-type availability-zone --filters "Name=instance-type,Values=$type" \
+        --query 'InstanceTypeOfferings[].Location') &&
+        subnets=$(aws ec2 describe-subnets --region "$region" --output json \
+            --filters Name=default-for-az,Values=true --query 'Subnets[].[AvailabilityZone,SubnetId]') &&
+        prices=$(aws ec2 describe-spot-price-history --region "$region" --output json \
+            --instance-types "$type" --product-descriptions Linux/UNIX \
+            --start-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --query 'SpotPriceHistory[].[AvailabilityZone,SpotPrice,Timestamp]') || return 1
+    python3 -c '
+import json, sys
+offered, subnets = set(json.loads(sys.argv[1])), dict(json.loads(sys.argv[2]))
+now = {}
+for zone, price, t in json.loads(sys.argv[3]):
+    if zone not in now or t > now[zone][1]:
+        now[zone] = (float(price), t)
+for zone, (price, _) in sorted(now.items(), key=lambda x: x[1][0]):
+    if zone in offered and zone in subnets:
+        print(zone, subnets[zone], f"{price:.4f}")' "$offered" "$subnets" "$prices"
+}
+cost="$type ($arch), stopped after $max_minutes minutes, powered off 10 minutes later at the latest"
+if [ $spot = 1 ]; then
+    lines=$(spot_zones) || die "could not get the Spot prices of $type in $region"
+    zones=()
+    while read -r z sub p; do
+        [ -n "$z" ] || continue
+        # (Spot at the on-demand price means little capacity there)
+        if [ -n "$price" ] && awk -v a="$p" -v b="$price" 'BEGIN { exit !(a >= 0.98 * b) }'; then
+            say "Spot in $z: \$$(printf '%.2f' "$p")/h, no cheaper than on demand: skipped"
+            continue
+        fi
+        zones+=("$z $sub $p")
+    done <<<"$lines"
+    [ ${#zones[@]} -gt 0 ] || die "no zone of $region has $type cheaper on Spot than on demand: launch without --spot"
+    read -r z _ p <<<"${zones[0]}"
+    cost="$cost; Spot \$$(printf '%.2f' "$p")/h now in $z"
+    if [ -n "$price" ]; then
+        cost="$cost (on demand \$$(printf '%.2f' "$price")/h): about \$$(hours "$p") at this price, at most \$$(hours "$price") (Spot never charges more than on demand)"
+    fi
+    say "$cost"
+    say "zones to try, in order: $(for zl in "${zones[@]}"; do read -r z _ p <<<"$zl"; printf '%s ($%.2f)  ' "$z" "$p"; done)"
+else
+    if [ -n "$price" ]; then
+        cost="$cost; \$$(printf '%.2f' "$price")/h on demand, at most \$$(hours "$price")"
+    fi
+    say "$cost"
 fi
-say "$cost"
 if [ $mode = bench ]; then
     say "steps:"
     grep -vE '^[[:space:]]*(#|$)' <<<"$steps_text" | sed 's/^/    /' >&2
@@ -309,15 +374,43 @@ launch() {
         --user-data "file://$ud" \
         --tag-specifications "ResourceType=instance,Tags=[$tags]"
 }
+spot_options='MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}'
+z=
 if [ $dry_run = 1 ]; then
-    # A dry run that would succeed fails with DryRunOperation
-    if err=$(launch --dry-run 2>&1) || [[ $err == *DryRunOperation* ]]; then
-        say "dry run: the launch would succeed (profile $profile, record to $dest/)"
+    # A dry run that would succeed fails with DryRunOperation (capacity is not checked)
+    if [ $spot = 1 ]; then
+        read -r z sub _ <<<"${zones[0]}"
+        set -- --subnet-id "$sub" --instance-market-options "$spot_options"
+    fi
+    if err=$(launch "$@" --dry-run 2>&1) || [[ $err == *DryRunOperation* ]]; then
+        say "dry run: the launch would succeed (profile $profile, record to $dest/${z:+, Spot in $z})"
         exit 0
     fi
     echo "$err" >&2
     exit 1
 fi
-iid=$(launch --query 'Instances[0].InstanceId' --output text)
-say "launched $iid; record: $dest/"
+if [ $spot = 1 ]; then
+    iid=
+    errf=$(mktemp "${TMPDIR:-/tmp}/planet-bench-launch.XXXXXX")
+    trap 'rm -f "$ud" "$errf"' EXIT
+    for zl in "${zones[@]}"; do
+        read -r z sub p <<<"$zl"
+        if iid=$(launch --subnet-id "$sub" --instance-market-options "$spot_options" \
+            --query 'Instances[0].InstanceId' --output text 2>"$errf"); then
+            say "launched $iid, Spot in $z (\$$(printf '%.2f' "$p")/h now); record: $dest/"
+            break
+        fi
+        iid=
+        if grep -qE 'InsufficientInstanceCapacity|InsufficientCapacity|capacity-not-available|SpotMaxPriceTooLow|Unsupported' "$errf"; then
+            say "no Spot capacity in $z ($(grep -oE '\([A-Za-z]+\)' "$errf" | head -1 | tr -d '()')): trying the next zone"
+            continue
+        fi
+        cat "$errf" >&2
+        exit 1
+    done
+    [ -n "$iid" ] || die "no zone had Spot capacity for $type: try again later, or launch without --spot"
+else
+    iid=$(launch --query 'Instances[0].InstanceId' --output text)
+    say "launched $iid; record: $dest/"
+fi
 follow_instance "$iid"

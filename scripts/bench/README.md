@@ -88,8 +88,9 @@ bash /tmp/ec2-bench.sh --s3 s3://BUCKET/planet-bench --profile planet-bench
 It launches an r8gd.16xlarge (`--type`), Amazon Linux 2023 in the default VPC, with `ec2-user-data.sh` in bench mode. The instance takes these scripts and
 its user data at the commit the branch is at on GitHub (push first), prepares itself (setup, a build of `main` or
 `--ref`, the newest planet or `--planet-date`, the other inputs), runs the steps one after another with `series.sh`,
-copies the record to S3 and powers off, which terminates it. It also powers off after 6 hours (`--max-hours`) whatever
-happens. The default steps, each tool twice, alternating:
+copies the record to S3 and powers off, which terminates it. After 6 hours (`--max-hours`) it stops the running step as
+Ctrl-C does (the step is recorded as interrupted, with the time limit as the reason, the rest as skipped) and powers off;
+10 minutes later it powers off whatever happens. The default steps, each tool twice, alternating:
 
 ```
 planetiler.sh base1
@@ -134,6 +135,25 @@ different instances of the same type: compare within one benchmark first. To put
 ```bash
 python3 scripts/bench/summarize.py bench-results/A/runs bench-results/B/runs --html report.html
 ```
+
+### Spot
+
+`--spot` launches a Spot instance instead, for about half the price (r8gd.16xlarge in us-east-1, December 2026: about
+$2/h against $4.70/h on demand). It runs on the same hardware, so the measurements compare with on-demand ones.
+
+```bash
+scripts/bench/ec2-bench.sh --spot --s3 s3://BUCKET/planet-bench --profile planet-bench
+```
+
+The script tries the zones that have the type from the cheapest Spot price now, skips those where Spot costs as much as
+on demand (no capacity to spare there), and moves to the next zone when one has no capacity. It prints the price now
+and what the time limit would cost at it and at the on-demand price, the most Spot can charge.
+
+AWS may take a Spot instance back, with a notice two minutes before. The instance watches for it (every 5 s) and then
+stops the running step as the time limit does: the step is recorded as interrupted with "Spot interruption" as the
+reason, the rest as skipped, and the series is copied to S3 before the instance goes away. The steps finished before are
+in the record as usual. The script says the instance was interrupted, and its report ends with the steps that did not
+succeed, ready to run again after `--`. A notice during the preparation only leaves the logs.
 
 ### Smoke test
 
