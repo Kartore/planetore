@@ -1,0 +1,148 @@
+# Planet benchmark scripts
+
+Scripts that build the whole planet with planetore and with Planetiler on one EC2 instance and record each run:
+time, CPU, memory (heap and mmap apart), disk I/O, stages, the tools' own statistics and, on request, profiles.
+They are written for an arm64 or x86_64 instance with local NVMe instance store (e.g. a `*gd` type), Amazon Linux 2023
+or Ubuntu, reached with AWS Systems Manager Session Manager, and run as root.
+
+| Script | What it does |
+|---|---|
+| `setup.sh` | Once per instance: packages, an XFS file system over the instance store NVMe (RAID 0) on `/mnt/bench`, Rust, inferno, Amazon Corretto 25, planetiler.jar |
+| `build.sh REF` | Builds planetore at a branch, tag or commit (a pushed branch works unmerged) into `/mnt/bench/bin/planetore-<commit>` |
+| `fetch.sh` | Once: the dated planet PBF from `s3://osm-pds` (MD5 checked), and the other inputs of both tools |
+| `planetore.sh REF LABEL` | A measured planet build with planetore (OpenMapTiles plugin schema) |
+| `planetiler.sh LABEL` | A measured planet build with Planetiler (OpenMapTiles profile) on the same PBF |
+| `run.sh -n NAME -- CMD` | Measures any command (the two above use it) |
+| `runner.py` | Used by run.sh: runs the command under `/usr/bin/time -v`, samples `/proc` every second, finds the stages in the log, runs perf |
+| `summarize.py DIR...` | Markdown tables and an HTML report (timelines with the stages shaded, runs compared) |
+
+## On the instance
+
+Connect from a laptop, become root and work inside tmux, so that a dropped session (idle timeout, sleep) does not
+kill a run:
+
+```bash
+aws ssm start-session --target i-0123456789abcdef0
+```
+
+```bash
+sudo -i
+tmux new -A -s bench
+```
+
+After a disconnect, connect again and run `sudo -i` and `tmux attach -t bench`.
+
+Get the scripts from the branch they are on (no need to merge it). Run the same command again to update them:
+
+```bash
+mkdir -p /opt/planet-bench && curl -fsSL https://github.com/Kartore/planetore/archive/refs/heads/bench/planet-scripts.tar.gz | tar -xz -C /opt/planet-bench --strip-components=3 --wildcards '*/scripts/bench/*'
+```
+
+Then:
+
+```bash
+B=/opt/planet-bench
+$B/setup.sh --s3 s3://BUCKET/planet-bench   # results are copied there after each run
+$B/build.sh main                            # first build: a few minutes
+$B/fetch.sh                                 # planet (~96 GB) + Natural Earth, water polygons, lake centerlines
+$B/planetiler.sh base
+$B/planetore.sh main base
+```
+
+The instance profile needs `AmazonSSMManagedInstanceCore` and write access to the bucket. The planet comes from the
+public `s3://osm-pds` bucket (us-east-1) without credentials. **The instance store is lost when the instance stops**:
+only what was copied to S3 stays.
+
+## What a run records
+
+Each run gets `/mnt/bench/runs/<UTC time>_<name>/` (`/mnt/bench/runs/latest` points to the last one):
+
+| File | Contents |
+|---|---|
+| `meta.json` | tool, version, command, exit status, wall time, instance type, CPUs, memory, output size, cgroup memory peak |
+| `env.txt` | `lscpu`, disks, THP, sysctls, ulimits, Rust/Java versions, binary commit and flags, the scripts' commit |
+| `log.txt` | stdout and stderr, each line prefixed with the Unix time |
+| `time.txt` | `/usr/bin/time -v`: wall, user, sys, max RSS, page faults, context switches |
+| `samples.csv` | every second: CPU cores, RSS split into anon (heap) and file (mmap), threads, I/O of the process; system CPU and I/O wait, memory, disk MB/s; cgroup memory (page cache included) |
+| `stages.csv` | when each stage started (planetore: `read …`, `osm pass 1`, `osm pass 2`, `osm multipolygons`, `sort`, `encode`; Planetiler: `osm_pass1`, `osm_pass2`, `sort`, `archive`, …) |
+| `stats.json` | planetore's `--stats-json` (stage times, encode CPU per step, encode loop) |
+| `gc.log` | Planetiler's GC log |
+| `sar.bin`, `sar_*.csv` | sysstat for the whole machine (per-core CPU: `sar -P ALL -f sar.bin`) |
+| `inspect.json` | `planetore inspect --json` of the output |
+| `report.html` | the run's tables and timelines |
+| `perf/` | with `--perf`: per stage, `*.data`, `*.top.txt` (top functions) and `*.svg` (flame graph) |
+| `planetiler.jfr` | with `planetiler.sh --jfr` |
+
+RSS alone does not compare the two tools: both map their node stores and temporary data with mmap, and those pages
+count as RSS. Compare `rss_anon` (heap) and `rss_file` (mmap) apart, and the cgroup memory for the total footprint.
+
+The page cache is dropped before each run, and as root with systemd each run gets its own cgroup scope.
+
+## Variations
+
+```bash
+$B/planetore.sh my-branch base                       # a pushed branch, compared with main
+$B/planetore.sh main t32 -- --threads 32             # options of `planetore build` after --
+$B/planetiler.sh t32 -- --threads=32
+$B/planetore.sh main mem128 --mem-limit 128G         # memory capped by the cgroup (page cache counts)
+XMX=100g STORAGE=mmap NODEMAP_STORAGE=mmap $B/planetiler.sh mem128 --mem-limit 128G
+$B/planetore.sh main prof --fp --perf                # frame-pointer build, perf record 60 s into each stage
+$B/planetiler.sh prof --jfr                          # Java Flight Recorder
+BOUNDS=-11,35,32,72 $B/planetore.sh main europe      # only tiles of an area (the whole PBF is still read)
+```
+
+Profiling runs are slower; keep them apart from the runs whose times are compared. Set `PERF_DELAY` and `PERF_WINDOW`
+(seconds, default 20 and 60) to move or widen the perf windows.
+
+Planetiler defaults to the in-memory settings of its PLANET.md (`--storage=ram --nodemap-type=array
+--nodemap-storage=ram`) with half of the memory as heap (`XMX`). planetore uses its `auto` settings, which scale with the
+free memory (`--sort-memory auto` keeps up to a quarter of it), so a machine this size behaves differently from a small
+one: cap the memory to see the other case.
+
+Both read the same planet PBF and the same 22 Natural Earth tables and lake centerlines. The water polygons are the
+same data in different files: Planetiler reads its `water_polygons.parquet`, the planetore schema the split
+WGS84 Shapefile of osmdata.openstreetmap.de. Wikidata names are off in both.
+
+## Results
+
+```bash
+python3 $B/summarize.py /mnt/bench/runs --html /mnt/bench/report.html
+```
+
+Or on a laptop, from S3:
+
+```bash
+aws s3 sync s3://BUCKET/planet-bench/runs ./bench-runs
+python3 scripts/bench/summarize.py ./bench-runs --html report.html
+```
+
+Compare the outputs (z0–12 first; all zooms decode every tile):
+
+```bash
+/mnt/bench/bin/planetore-<commit> compare --zoom 0-12 /mnt/bench/out/planetiler-base.pmtiles /mnt/bench/out/planetore-base.pmtiles
+```
+
+To look at the tiles, forward a port from the laptop and serve them on the instance:
+
+```bash
+aws ssm start-session --target i-0123456789abcdef0 --document-name AWS-StartPortForwardingSession --parameters '{"portNumber":["8080"],"localPortNumber":["8080"]}'
+```
+
+```bash
+/mnt/bench/bin/planetore-<commit> serve /mnt/bench/out/planetore-base.pmtiles
+```
+
+Then open http://localhost:8080 on the laptop.
+
+## Settings
+
+Environment variables (`setup.sh` stores `BENCH_ROOT` and `BENCH_S3` in `/etc/planet-bench.env`):
+
+| Variable | Default |
+|---|---|
+| `BENCH_ROOT` | `/mnt/bench` (data, tmp, out, runs, bin, src, tools below it) |
+| `BENCH_S3` | unset: results stay on the instance |
+| `PLANET_PBF` | `$BENCH_ROOT/data/planet.osm.pbf` |
+| `PLANET_DATE` | newest; e.g. `261214` for `planet-261214.osm.pbf` (fetch.sh) |
+| `REPO_URL` | `https://github.com/Kartore/planetore.git` |
+| `PLANETILER_VERSION` | latest release (setup.sh), e.g. `v0.11.2` |
