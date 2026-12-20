@@ -291,6 +291,18 @@ def tool_table(r):
     return None
 
 
+def failure_table(runs):
+    """Runs that failed, with the reason run.sh found (meta.json "failure")."""
+    rows = []
+    for r in runs:
+        code = r.meta.get("exit_code", r.runner.get("exit_code"))
+        if code in (0, None):
+            continue
+        f = r.meta.get("failure") or {}
+        rows.append([r.name, code, f.get("reason") or "-"])
+    return (["failed run", "exit", "reason"], rows) if rows else None
+
+
 def markdown(head, rows):
     out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     out += ["| " + " | ".join(str(c) for c in row) + " |" for row in rows]
@@ -543,6 +555,10 @@ def report_html(runs):
                  'Memory: anon is the heap, file is mmap-ed files (node stores, temporary data), '
                  'cgroup adds the page cache charged to the run. Disk: all physical disks.</p>')
     parts.append("<h2>Runs</h2>" + html_table(*run_table(runs)))
+    ft = failure_table(runs)
+    if ft:
+        parts.append("<h2>Failures</h2>" + html_table(*ft)
+                     + '<p class="sub">Details in each run\'s failure.txt.</p>')
     if len(runs) > 1:
         parts.append("<h2>Compared over time</h2>")
         if len(runs) > 8:
@@ -569,6 +585,10 @@ def main():
     if not runs:
         sys.exit("no runs found")
     print(markdown(*run_table(runs)))
+    ft = failure_table(runs)
+    if ft:
+        print()
+        print(markdown(*ft))
     for r in runs:
         print(f"\n### {r.name}\n")
         print(markdown(*stage_table(r)))

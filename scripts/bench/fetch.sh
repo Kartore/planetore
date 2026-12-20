@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Downloads the inputs once, so that no run spends time downloading:
 #
-#   fetch.sh [PLANETORE_BINARY]
+#   fetch.sh [--pbf FILE_OR_URL] [PLANETORE_BINARY]
 #
 # - the planet PBF from the AWS Open Data mirror (s3://osm-pds), dated (PLANET_DATE=261214 picks
-#   one; default the newest), checked against its .md5, linked as PLANET_PBF
+#   one; default the newest), checked against its .md5, linked as PLANET_PBF. With --pbf, that
+#   file (copied) or URL (downloaded, e.g. a Geofabrik extract) is linked instead, for short tests
 # - the OpenMapTiles plugin schema's other inputs (Natural Earth, water polygons, lake centerlines)
 #   into OMT_DATA, by `planetore build --download` on the small Sapporo fixture
 # - Planetiler's other inputs into PLANETILER_DATA/data/sources (`--only-download`, run from
@@ -14,6 +15,12 @@
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 
+pbf=
+if [ "${1:-}" = --pbf ]; then
+    [ -n "${2:-}" ] || die "--pbf needs a file or URL"
+    pbf=$2
+    shift 2
+fi
 bin=${1:-$(newest_binary)}
 [ -x "$bin" ] || die "no planetore binary: run build.sh main first"
 mkdir -p "$BENCH_DATA" "$OMT_DATA" "$PLANETILER_DATA" "$BENCH_TMP"
@@ -55,6 +62,22 @@ fetch_planet() {
     ln -sfn "$(basename "$file")" "$PLANET_PBF"
 }
 
+# A small PBF in place of the planet (--pbf)
+fetch_pbf() {
+    local file
+    file=$BENCH_DATA/$(basename "${pbf%%\?*}")
+    if [[ $pbf =~ ^https?:// ]]; then
+        say "downloading $pbf"
+        curl -fsSL --retry 3 -o "$file.part" "$pbf"
+        mv "$file.part" "$file"
+    elif [ "$(readlink -f "$pbf")" != "$(readlink -f "$file")" ]; then
+        [ -f "$pbf" ] || die "no such file: $pbf"
+        cp "$pbf" "$file"
+    fi
+    ln -sfn "$(basename "$file")" "$PLANET_PBF"
+    say "PLANET_PBF -> $file ($(du -h "$file" | cut -f1))"
+}
+
 fetch_omt() {
     local schema
     schema=$BENCH_SRC/$(basename "$bin" | sed -E 's/^planetore-([0-9a-f]{12}).*/\1/')
@@ -77,7 +100,11 @@ fetch_planetiler() {
         --osm-path="$PLANET_PBF")
 }
 
-fetch_planet
+if [ -n "$pbf" ]; then
+    fetch_pbf
+else
+    fetch_planet
+fi
 fetch_omt
 fetch_planetiler
 

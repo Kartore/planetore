@@ -314,15 +314,19 @@ def main():
         w = csv.DictWriter(f, fieldnames=SAMPLE_FIELDS)
         w.writeheader()
         next_t = time.time()
-        while True:
+        def watch_cgroup():
+            nonlocal cg_peak
             if target is not None and sampler.cgroup is None and t0 + 60 > time.time():
                 find_cgroup()
-            t = time.time()
-            row = sampler.sample(t)
             if sampler.cgroup:
                 peak = read(f"/sys/fs/cgroup{sampler.cgroup}/memory.peak")
                 if peak:
                     cg_peak = max(cg_peak, int(peak))
+
+        while True:
+            watch_cgroup()
+            t = time.time()
+            row = sampler.sample(t)
             if row:
                 if isinstance(row["cg_mem"], int):
                     cg_peak = max(cg_peak, row["cg_mem"])
@@ -332,6 +336,11 @@ def main():
             if proc.poll() is not None:
                 break
             next_t += a.interval
+            # Between samples, keep reading the cgroup's peak: the scope goes away with the
+            # command, so a short command would otherwise end before its peak is read
+            while proc.poll() is None and time.time() < next_t - 0.1:
+                watch_cgroup()
+                time.sleep(0.1)
             time.sleep(max(0.0, next_t - time.time()))
 
     rc = proc.wait()

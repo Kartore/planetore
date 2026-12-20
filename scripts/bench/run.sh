@@ -215,6 +215,66 @@ meta = {
     "output": output,
     "output_bytes": os.path.getsize(output) if output and os.path.exists(output) else None,
 }
+
+
+def failure(rc):
+    """Why the command failed: OOM kill (kernel log), signal, or the error lines of its log."""
+    import signal, subprocess
+    pid = r.get("pid")
+    kernel = []
+    for cmd in (["journalctl", "-k", "-q", "--no-pager", "--since", "@%d" % int(r["start"])],
+                ["dmesg"]):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out:
+            kernel = [l.strip() for l in out.splitlines()
+                      if pid and (f"pid={pid}," in l or f"process {pid} " in l)
+                      or f"bench-{meta['id']}" in l]
+            break
+    oom = any("oom" in l.lower() or "out of memory" in l.lower() for l in kernel)
+    sig = None
+    m = re.search(r"Command terminated by signal (\d+)", (run / "time.txt").read_text(errors="replace")
+                  if (run / "time.txt").exists() else "")
+    if m:
+        sig = int(m.group(1))
+    elif rc > 128:
+        sig = rc - 128
+    lines = []
+    for l in (run / "log.txt").read_text(errors="replace").splitlines():
+        l = l.split(" ", 1)[1] if re.match(r"^\d+\.\d+ ", l) else l
+        if l.strip():
+            lines.append(l.rstrip())
+    errors = [l for l in lines if re.search(
+        r"\berror\b|exception|panicked|fatal|killed|out of memory|no space left", l, re.I)]
+    if oom:
+        limit = os.environ["MEM_LIMIT"]
+        reason = "killed by the OOM killer" + (f" (memory limit {limit})" if limit else "")
+    elif sig == signal.SIGINT:
+        reason = "interrupted (Ctrl-C)"
+    elif sig:
+        try:
+            reason = f"killed by signal {sig} ({signal.Signals(sig).name})"
+        except ValueError:
+            reason = f"killed by signal {sig}"
+    elif errors:
+        reason = errors[-1].strip()[:300]
+    else:
+        reason = f"exit status {rc}" + (f": {lines[-1].strip()[:300]}" if lines else "")
+    return {"reason": reason, "exit_code": rc, "signal": sig, "oom_kill": oom,
+            "kernel_log": kernel[-10:], "error_lines": errors[-10:], "log_tail": lines[-20:]}
+
+
+if r["exit_code"] != 0:
+    meta["failure"] = f = failure(r["exit_code"])
+    with open(run / "failure.txt", "w") as out:
+        out.write(f"reason: {f['reason']}\nexit status: {f['exit_code']}\n")
+        for title, key in (("kernel log", "kernel_log"), ("error lines", "error_lines"),
+                           ("end of the log", "log_tail")):
+            if f[key]:
+                out.write(f"\n{title}:\n" + "".join(f"  {l}\n" for l in f[key]))
+    print(f"failed: {f['reason']}", file=sys.stderr)
 json.dump(meta, open(run / "meta.json", "w"), indent=2)
 EOF
 

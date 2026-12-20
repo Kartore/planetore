@@ -9,13 +9,16 @@ or Ubuntu, reached with AWS Systems Manager Session Manager, and run as root.
 |---|---|
 | `setup.sh` | Once per instance: packages, an XFS file system over the instance store NVMe (RAID 0) on `/mnt/bench`, Rust, inferno, Amazon Corretto 25, planetiler.jar |
 | `build.sh REF` | Builds planetore at a branch, tag or commit (a pushed branch works unmerged) into `/mnt/bench/bin/planetore-<commit>` |
-| `fetch.sh` | Once: the dated planet PBF from `s3://osm-pds` (MD5 checked), and the other inputs of both tools |
+| `fetch.sh` | Once: the dated planet PBF from `s3://osm-pds` (MD5 checked), and the other inputs of both tools; `--pbf FILE_OR_URL` uses a small extract instead |
 | `planetore.sh REF LABEL` | A measured planet build with planetore (OpenMapTiles plugin schema) |
 | `planetiler.sh LABEL` | A measured planet build with Planetiler (OpenMapTiles profile) on the same PBF |
-| `run.sh -n NAME -- CMD` | Measures any command (the two above use it) |
+| `run.sh -n NAME -- CMD` | Measures any command (the two above use it); a failed run gets `failure.txt` with the reason |
+| `series.sh NAME -- 'STEP'...` | Runs steps one after another and records each (output, exit status, reason of a failure), copied to S3 after every step |
+| `smoke.sh` | A few minutes' check of everything on a small PBF, with steps that must fail |
 | `runner.py` | Used by run.sh: runs the command under `/usr/bin/time -v`, samples `/proc` every second, finds the stages in the log, runs perf |
 | `summarize.py DIR...` | Markdown tables and an HTML report (timelines with the stages shaded, runs compared) |
-| `ec2-user-data.sh` | EC2 user data: runs `setup.sh`, `build.sh main` and `fetch.sh` at first boot |
+| `ec2-user-data.sh` | EC2 user data: runs `setup.sh`, `build.sh main` and `fetch.sh` at first boot (or, in smoke mode, `smoke.sh` and powers off) |
+| `ec2-smoke.sh` | From a laptop: a short-lived instance that runs `smoke.sh` and terminates itself; prints the result |
 
 ## Launching the instance
 
@@ -95,6 +98,24 @@ Terminate it when done (the instance store goes with it; the results are in S3):
 aws ec2 terminate-instances --region us-east-1 --instance-ids i-0123456789abcdef0
 ```
 
+## Trying it on a short-lived instance
+
+Before a planet run, and after changing these scripts, check everything on a small instance that terminates itself.
+From a laptop, in this repository (the instance takes the scripts from the pushed branch, so push first):
+
+```bash
+scripts/bench/ec2-smoke.sh --s3 s3://BUCKET/planet-bench --profile INSTANCE_PROFILE
+```
+
+It launches a c8gd.4xlarge (`--type`) with `ec2-user-data.sh` in smoke mode: setup, a build of `main` (`--ref`), the
+inputs with the Sapporo fixture instead of the planet (`--pbf URL` for another extract), then `smoke.sh`: both tools,
+a run under a memory limit, `--perf`, and two steps that must fail (an unknown ref, a run over its memory limit). It
+checks what was recorded (runs, samples, cgroup memory, the limit, flame graphs, failure reasons, the instance store),
+copies everything to `s3://BUCKET/planet-bench/smoke/<instance id>/`, and powers off, which terminates it. It powers
+off after 45 minutes (`--max-minutes`) whatever happens, and Ctrl-C on the laptop terminates it. The script follows its
+progress, then downloads the result to `./smoke-<instance id>/` and prints the checks; it exits 0 when all passed.
+About 20 minutes, most of it the build and the downloads.
+
 ## On the instance
 
 Connect from a laptop, become root and work inside screen, so that a dropped session (idle timeout, sleep) does not
@@ -129,13 +150,27 @@ $B/build.sh main                            # first build: a few minutes
 $B/fetch.sh                                 # planet (~96 GB) + Natural Earth, water polygons, lake centerlines
 ```
 
-The runs:
+The runs, one at a time:
 
 ```bash
 B=/opt/planet-bench
 $B/planetiler.sh base
 $B/planetore.sh main base
 ```
+
+Several in a row, left alone: `series.sh` runs them one after another and records each step (its output, exit status
+and, when it fails, why: also when it fails before anything is measured), copied to S3 after every step. Build first
+and give the commit, so that every planetore step uses the same one even if `main` moves:
+
+```bash
+$B/build.sh main                     # prints .../planetore-<commit>
+$B/series.sh night -- 'planetiler.sh base1' 'planetore.sh <commit> base1' 'planetore.sh <commit> base2' 'planetiler.sh base2'
+```
+
+A failed step does not stop the others (`--stop-on-failure` to stop). `--poweroff` powers the instance off at the end
+(it stops, losing the instance store; the record is in S3 by then). Ctrl-C stops the running step and skips the rest.
+The record is in `/mnt/bench/series/<UTC time>_<name>/`: `status.md` (each step's result, time, run directories and
+reason), `status.json`, `NN.log` (the output of step NN), and `report.html` and `summary.md` of the series' runs.
 
 The instance profile needs `AmazonSSMManagedInstanceCore` and `s3:PutObject` on the bucket (the runs are uploaded with `aws s3 cp`, which needs no listing). The planet comes from the
 public `s3://osm-pds` bucket (us-east-1) without credentials. **The instance store is lost when the instance stops**:
@@ -158,6 +193,7 @@ Each run gets `/mnt/bench/runs/<UTC time>_<name>/` (`/mnt/bench/runs/latest` poi
 | `sar.bin`, `sar_*.csv` | sysstat for the whole machine (per-core CPU: `sar -P ALL -f sar.bin`) |
 | `inspect.json` | `planetore inspect --json` of the output |
 | `report.html` | the run's tables and timelines |
+| `failure.txt` | when it failed: the reason (OOM kill from the kernel log, signal, or the error lines), also in `meta.json` |
 | `perf/` | with `--perf`: per stage, `*.data`, `*.top.txt` (top functions) and `*.svg` (flame graph) |
 | `planetiler.jfr` | with `planetiler.sh --jfr` |
 
@@ -203,6 +239,8 @@ Or on a laptop, from S3:
 aws s3 sync s3://BUCKET/planet-bench/runs ./bench-runs
 python3 scripts/bench/summarize.py ./bench-runs --html report.html
 ```
+
+The records of the series are in `s3://BUCKET/planet-bench/series/` (`status.md` first).
 
 Compare the outputs (z0–12 first; all zooms decode every tile):
 
