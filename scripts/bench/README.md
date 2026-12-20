@@ -20,10 +20,16 @@ or Ubuntu, reached with AWS Systems Manager Session Manager, and run as root.
 ## Launching the instance
 
 From a laptop with the AWS CLI and the Session Manager plugin. The planet is in us-east-1 (`s3://osm-pds`), so that
-region downloads it fastest. Check that the instance type is offered there:
+region downloads it fastest. The examples use r8gd.16xlarge (64 vCPU, 512 GiB, 2 x 1900 GB NVMe), which counts against
+the "Running On-Demand Standard" vCPU quota; the X types (x2gd, x9gd) have their own quota, 0 by default. Check that the
+type is offered there and that the quota covers it:
 
 ```bash
-aws ec2 describe-instance-type-offerings --region us-east-1 --location-type availability-zone --filters Name=instance-type,Values=x7gd.16xlarge
+aws ec2 describe-instance-type-offerings --region us-east-1 --location-type availability-zone --filters Name=instance-type,Values=r8gd.16xlarge
+```
+
+```bash
+aws service-quotas get-service-quota --region us-east-1 --service-code ec2 --quota-code L-1216C47A --query Quota.Value
 ```
 
 Once: a bucket for the results and an instance profile that can use Session Manager and write to it (replace
@@ -57,7 +63,7 @@ Launch (Amazon Linux 2023 arm64, in the default VPC; it needs outbound internet 
 prepares everything; the tags say where results go and what to build first:
 
 ```bash
-aws ec2 run-instances --region us-east-1 --instance-type x7gd.16xlarge \
+aws ec2 run-instances --region us-east-1 --instance-type r8gd.16xlarge \
   --image-id resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 \
   --iam-instance-profile Name=planet-bench \
   --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=100,VolumeType=gp3,DeleteOnTermination=true}' \
