@@ -243,7 +243,8 @@ impl<const N: usize> Occupancy<N> {
 }
 
 /// Drops the part of a PBF already read from the page cache when the file is large next to the
-/// memory, so it does not push out the node store (which ways look up at random).
+/// memory, so it does not push out the node store (which ways look up at random) and leaves the
+/// memory to sorted records.
 struct CacheDropper {
     file: Option<std::fs::File>,
     done: u64,
@@ -254,7 +255,10 @@ impl CacheDropper {
     const STEP: u64 = 256 << 20;
 
     fn new(path: &Path, len: u64) -> Self {
-        let big = planetore_core::stats::available_memory_bytes().is_some_and(|m| len > m / 4);
+        // Sorted records stay in memory while there is room, and take about four times the PBF:
+        // from an eighth of the memory up, they fill it, and the PBF's page cache would be taken
+        // back while allocating.
+        let big = planetore_core::stats::available_memory_bytes().is_some_and(|m| len > m / 8);
         let file = (cfg!(target_os = "linux") && big)
             .then(|| std::fs::File::open(path).ok())
             .flatten();
