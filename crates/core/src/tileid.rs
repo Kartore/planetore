@@ -43,6 +43,20 @@ pub fn zoom_base(z: u8) -> u64 {
     (((1u128 << (2 * z as u32)) - 1) / 3) as u64
 }
 
+/// Zoom of tile ID `id`: the z with zoom_base(z) <= id < zoom_base(z + 1), that is
+/// 4^z <= 3·id + 1 < 4^(z+1).
+pub fn zoom_of(id: u64) -> u8 {
+    let v = 3 * id as u128 + 1;
+    ((127 - v.leading_zeros()) / 2) as u8
+}
+
+/// Whether tile ID `id` is the first of its zoom (`zoom_base(z)` for some z): 3·id + 1 is a power
+/// of 4 then.
+pub fn is_zoom_start(id: u64) -> bool {
+    let v = 3 * id as u128 + 1;
+    v.is_power_of_two() && v.trailing_zeros().is_multiple_of(2)
+}
+
 fn rotate(n: u64, x: &mut u64, y: &mut u64, rx: u64, ry: u64) {
     if ry == 0 {
         if rx != 0 {
@@ -71,10 +85,7 @@ pub fn zxy_to_tile_id(z: u8, x: u32, y: u32) -> u64 {
 }
 
 pub fn tile_id_to_zxy(id: u64) -> (u8, u32, u32) {
-    let mut z = 0u8;
-    while zoom_base(z + 1) <= id {
-        z += 1;
-    }
+    let z = zoom_of(id);
     let n = 1u64 << z;
     let mut t = id - zoom_base(z);
     let (mut x, mut y) = (0u64, 0u64);
@@ -94,6 +105,27 @@ pub fn tile_id_to_zxy(id: u64) -> (u8, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_starts_are_the_zoom_bases() {
+        for z in 0..=31u8 {
+            let b = zoom_base(z);
+            assert!(is_zoom_start(b), "zoom {z}");
+            assert!(!is_zoom_start(b + 1) || z == 0, "zoom {z} + 1");
+            if b > 1 {
+                assert!(!is_zoom_start(b - 1), "zoom {z} - 1");
+            }
+        }
+        for z in 0..=31u8 {
+            assert_eq!(zoom_of(zoom_base(z)), z);
+            if z < 31 {
+                assert_eq!(zoom_of(zoom_base(z + 1) - 1), z);
+            }
+        }
+        assert_eq!(zoom_of(u64::MAX), 32);
+        let starts = (0..2000u64).filter(|&id| is_zoom_start(id)).count();
+        assert_eq!(starts, (0..=31).filter(|&z| zoom_base(z) < 2000).count());
+    }
 
     #[test]
     fn known_ids() {

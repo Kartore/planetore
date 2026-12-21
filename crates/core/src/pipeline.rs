@@ -955,7 +955,39 @@ fn readers(threads: usize) -> usize {
 }
 
 /// Result of encoding a batch: tiles, an error, or the panic.
-type BatchResult = std::thread::Result<Result<Vec<(TileCoord, Vec<u8>)>>>;
+type BatchResult = std::thread::Result<Result<EncodedBatch>>;
+
+/// A batch's encoded tiles, as runs of consecutive tiles with the same content: an ocean batch is
+/// a few runs of one content. The writing thread takes a run at once; one tile at a time, it could
+/// not keep up with ocean tiles, and the encoding threads ran out of work.
+#[derive(Debug, Default)]
+struct EncodedBatch {
+    contents: Vec<Vec<u8>>,
+    /// (first tile ID, tiles, index in `contents`), in tile ID order. A run stays within a zoom.
+    runs: Vec<(u64, u32, u32)>,
+}
+
+impl EncodedBatch {
+    /// Adds tile `id` (after the tiles added so far) with content `c`, an index in `contents`.
+    fn push(&mut self, id: u64, c: u32) {
+        match self.runs.last_mut() {
+            Some(last)
+                if last.2 == c
+                    && last.0 + last.1 as u64 == id
+                    && !crate::tileid::is_zoom_start(id) =>
+            {
+                last.1 += 1
+            }
+            _ => self.runs.push((id, 1, c)),
+        }
+    }
+
+    /// Adds tile `id` with a content of its own.
+    fn push_new(&mut self, id: u64, data: Vec<u8>) {
+        self.contents.push(data);
+        self.push(id, (self.contents.len() - 1) as u32);
+    }
+}
 
 /// Messages to the encode loop's writing thread.
 enum LoopMsg {
@@ -1497,7 +1529,7 @@ impl Pipeline {
         batch: &TileBatch,
         fill_cache: Option<&FillCache>,
         times: &AssembleCounters,
-    ) -> Result<Vec<(TileCoord, Vec<u8>)>> {
+    ) -> Result<EncodedBatch> {
         let n = batch.tiles.len();
         // Fill-only tiles with the same zoom and records assemble identically. Deduplicate within
         // the batch (ocean batches are nearly all identical) and hit the cache once per batch.
@@ -1577,14 +1609,33 @@ impl Pipeline {
                 c.insert(k, d);
             }
         }
-        let mut out = Vec::with_capacity(n);
+        let mut out = EncodedBatch::default();
+        // The content of each group once it has a tile (a group's tiles share it).
+        let mut contents: Vec<Option<u32>> = vec![None; first.len()];
         for (i, d) in data.into_iter().enumerate() {
-            let d = match group[i] {
-                Some(g) => done[g].clone().flatten(),
-                None => d,
-            };
-            if let Some(d) = d {
-                out.push((TileCoord::from_tile_id(batch.tiles[i].0), d));
+            let id = batch.tiles[i].0;
+            match group[i] {
+                Some(g) => {
+                    let c = match contents[g] {
+                        Some(c) => c,
+                        // Taken once: later tiles of the group find its index.
+                        None => match done[g].take().flatten() {
+                            Some(d) => {
+                                out.contents.push(d);
+                                let c = (out.contents.len() - 1) as u32;
+                                contents[g] = Some(c);
+                                c
+                            }
+                            None => continue,
+                        },
+                    };
+                    out.push(id, c);
+                }
+                None => {
+                    if let Some(d) = d {
+                        out.push_new(id, d);
+                    }
+                }
             }
         }
         Ok(out)
@@ -1776,7 +1827,8 @@ impl Pipeline {
         .then(Default::default);
         let times = AssembleCounters::new(self.layers.len());
         progress.start("encode", runs_records + fill_tiles, Unit::Count);
-        let mut largest: Vec<Option<(TileCoord, u64)>> = Vec::new();
+        // Largest tile per zoom: (tile ID, bytes).
+        let mut largest: Vec<Option<(u64, u64)>> = Vec::new();
         let mut large_tiles = 0u64;
         let threads = rayon::current_num_threads();
         let ranges = read_ranges(&runs, &fills, runs.range_bytes());
@@ -1837,17 +1889,19 @@ impl Pipeline {
                             Err(panic) => std::panic::resume_unwind(panic),
                         };
                         let t = Instant::now();
-                        for (tile, data) in encoded {
+                        for &(first, run, c) in &encoded.runs {
+                            let data = &encoded.contents[c as usize];
                             let bytes = data.len() as u64;
-                            let z = tile.z as usize;
+                            let z = crate::tileid::zoom_of(first) as usize;
                             if largest.len() <= z {
                                 largest.resize(z + 1, None);
                             }
                             if largest[z].is_none_or(|(_, b)| bytes > b) {
-                                largest[z] = Some((tile, bytes));
+                                largest[z] = Some((first, bytes));
                             }
                             if bytes > LARGE_TILE_BYTES {
-                                large_tiles += 1;
+                                large_tiles += run as u64;
+                                let tile = TileCoord::from_tile_id(first);
                                 log::debug!(
                                     "tile {}/{}/{} is {:.1} KiB",
                                     tile.z,
@@ -1856,8 +1910,9 @@ impl Pipeline {
                                     bytes as f64 / 1024.0
                                 );
                             }
-                            writer.add_tile(tile, &data)?;
+                            writer.add_run(first, run, data)?;
                         }
+                        drop(encoded);
                         encode_loop.write += t.elapsed();
                         flow.remove(bytes);
                         progress.add(records);
@@ -1948,7 +2003,11 @@ impl Pipeline {
             output.display(),
             write_time.as_secs_f64()
         );
-        let largest: Vec<(TileCoord, u64)> = largest.into_iter().flatten().collect();
+        let largest: Vec<(TileCoord, u64)> = largest
+            .into_iter()
+            .flatten()
+            .map(|(id, b)| (TileCoord::from_tile_id(id), b))
+            .collect();
         let mixed = std::mem::take(&mut *self.mlt_mixed.lock().unwrap());
         if !mixed.is_empty() {
             let names: Vec<String> = mixed
@@ -2284,6 +2343,34 @@ fn field_type(v: &crate::feature::Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Consecutive tiles with the same content make one run, but not across a gap, another
+    /// content or the start of a zoom.
+    #[test]
+    fn encoded_tiles_make_runs() {
+        use crate::tileid::zoom_base;
+        let mut b = EncodedBatch::default();
+        b.contents.push(b"sea".to_vec());
+        let z2 = zoom_base(2);
+        for id in [10, 11, 12, 14, z2 - 2, z2 - 1, z2, z2 + 1] {
+            b.push(id, 0);
+        }
+        b.push_new(z2 + 2, b"land".to_vec());
+        b.push_new(z2 + 3, b"land".to_vec());
+        b.push(z2 + 4, 0);
+        assert_eq!(
+            b.runs,
+            [
+                (10, 3, 0),
+                (14, 1, 0),
+                (z2 - 2, 2, 0),
+                (z2, 2, 0),
+                (z2 + 2, 1, 1),
+                (z2 + 3, 1, 2),
+                (z2 + 4, 1, 0),
+            ]
+        );
+    }
 
     /// Batches end at 1,024 tiles or 1 MiB (checked before adding a tile, so a dense tile makes a
     /// batch of its own).
