@@ -7,7 +7,8 @@
 #   --output FILE      the file the command writes: its size and `planetore inspect` summary are kept
 #   --mem-limit SIZE   cap the memory of the command (cgroup MemoryMax, e.g. 64G; page cache counts,
 #                      swap off). Needs root and systemd
-#   --perf             `perf record` 60 s of each stage (root; a build.sh --fp binary gives call stacks)
+#   --perf             `perf record` of each stage, up to 180 s (root; a build.sh --fp binary gives
+#                      call stacks)
 #   --keep-caches      do not drop the page cache before the run (dropped by default, as root)
 #
 # `{run}` in the command is replaced by the run directory (e.g. --stats-json {run}/stats.json).
@@ -127,7 +128,7 @@ if command -v sar >/dev/null; then
 fi
 
 runner_args=()
-[ $perf = 1 ] && runner_args+=(--perf --perf-delay "${PERF_DELAY:-20}" --perf-window "${PERF_WINDOW:-60}")
+[ $perf = 1 ] && runner_args+=(--perf --perf-delay "${PERF_DELAY:-20}" --perf-window "${PERF_WINDOW:-180}")
 say "run $id"
 set +e
 python3 "$BENCH_DIR/runner.py" "$run" "${runner_args[@]}" -- "${cmd[@]}"

@@ -285,7 +285,7 @@ Each run gets `/mnt/bench/runs/<UTC time>_<name>/` (`/mnt/bench/runs/latest` poi
 | `inspect.json` | `planetore inspect --json` of the output |
 | `report.html` | the run's tables and timelines |
 | `failure.txt` | when it failed: the reason (OOM kill from the kernel log, signal, or the error lines), also in `meta.json` |
-| `perf/` | with `--perf`: per stage, `*.data`, `*.top.txt` (top functions) and `*.svg` (flame graph) |
+| `perf/` | with `--perf`: per stage, `*.data`, `*.top.txt` (top functions) and `*.svg` (flame graph); `index.csv` (when each was recorded) |
 | `planetiler.jfr` | with `planetiler.sh --jfr` |
 
 RSS alone does not compare the two tools: both map their node stores and temporary data with mmap, and those pages
@@ -301,13 +301,14 @@ $B/planetore.sh main t32 -- --threads 32             # options of `planetore bui
 $B/planetiler.sh t32 -- --threads=32
 $B/planetore.sh main mem128 --mem-limit 128G         # memory capped by the cgroup (page cache counts)
 XMX=100g STORAGE=mmap NODEMAP_STORAGE=mmap $B/planetiler.sh mem128 --mem-limit 128G
-$B/planetore.sh main prof --fp --perf                # frame-pointer build, perf record 60 s into each stage
+$B/planetore.sh main prof --fp --perf                # frame-pointer build, perf record of each stage
 $B/planetiler.sh prof --jfr                          # Java Flight Recorder
 BOUNDS=-11,35,32,72 $B/planetore.sh main europe      # only tiles of an area (the whole PBF is still read)
 ```
 
-Profiling runs are slower; keep them apart from the runs whose times are compared. Set `PERF_DELAY` and `PERF_WINDOW`
-(seconds, default 20 and 60) to move or widen the perf windows.
+Profiling runs are slower; keep them apart from the runs whose times are compared. Each stage is recorded from
+`PERF_DELAY` seconds into it until it ends, at most `PERF_WINDOW` seconds (default 20 and 180); a stage shorter than
+`PERF_DELAY` is not recorded, and a recording never runs into the next stage. `perf/index.csv` lists when each one ran.
 
 Planetiler defaults to the in-memory settings of its PLANET.md (`--storage=ram --nodemap-type=array
 --nodemap-storage=ram`) with half of the memory as heap (`XMX`). planetore uses its `auto` settings, which scale with the

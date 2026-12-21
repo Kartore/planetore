@@ -9,7 +9,8 @@ Writes into RUN_DIR:
 - time.txt     the report of /usr/bin/time -v
 - samples.csv  once a second: CPU, memory and I/O of the command's process tree and of the system
 - stages.csv   when each stage started, from the log lines of planetore and Planetiler
-- perf/        with --perf: `perf record` of WINDOW seconds, DELAY seconds into each stage
+- perf/        with --perf: `perf record` of each stage, from DELAY seconds into it until it ends
+               (at most WINDOW seconds)
 - runner.json  start and end time, exit status, cgroup memory peak
 
 Linux only (reads /proc).
@@ -197,7 +198,8 @@ class Sampler:
 
 
 class Perf:
-    """`perf record` of the command for `window` seconds, `delay` seconds into each stage."""
+    """`perf record` of each stage, from `delay` seconds into it until it ends, at most `window`
+    seconds: a recording never runs into the next stage, so each one shows one stage."""
 
     def __init__(self, run_dir, delay, window, freq):
         self.dir = run_dir / "perf"
@@ -205,35 +207,73 @@ class Perf:
         self.delay, self.window, self.freq = delay, window, freq
         self.pid = None
         self.stage = -1
-        self.busy = threading.Lock()
+        self.lock = threading.Lock()
+        # The perf process recording the current stage, and the threads waiting for each one
+        self.running = None
+        self.waiters = []
         self.index = open(self.dir / "index.csv", "w", newline="")
         self.index_csv = csv.writer(self.index)
         self.index_csv.writerow(["start", "end", "stage", "file"])
 
     def on_stage(self, n, name):
-        self.stage = n
-        timer = threading.Timer(self.delay, self.record, (n, name))
+        with self.lock:
+            self.stage = n
+            self._stop()
+        timer = threading.Timer(self.delay, self._start, (n, name))
         timer.daemon = True
         timer.start()
 
-    def record(self, n, name):
-        if n != self.stage or self.pid is None or not os.path.exists(f"/proc/{self.pid}"):
-            return
-        if not self.busy.acquire(blocking=False):
-            return
-        try:
+    def _start(self, n, name):
+        with self.lock:
+            if n != self.stage or self.pid is None or not os.path.exists(f"/proc/{self.pid}"):
+                return
             slug = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")
             out = self.dir / f"{n:02d}_{slug}.data"
+            log = open(self.dir / "perf.log", "a")
             start = time.time()
-            with open(self.dir / "perf.log", "a") as log:
-                subprocess.run(
-                    ["perf", "record", "-e", "cpu-clock", "-F", str(self.freq), "-g",
-                     "-p", str(self.pid), "-o", str(out), "--", "sleep", str(self.window)],
-                    stdout=log, stderr=log, check=False)
-            self.index_csv.writerow([f"{start:.3f}", f"{time.time():.3f}", name, out.name])
-            self.index.flush()
-        finally:
-            self.busy.release()
+            # Without a command, perf records until SIGINT (or until the target exits)
+            p = subprocess.Popen(
+                ["perf", "record", "-e", "cpu-clock", "-F", str(self.freq), "-g",
+                 "-p", str(self.pid), "-o", str(out)],
+                stdout=log, stderr=log)
+            self.running = p
+            limit = threading.Timer(self.window, self._stop_if_running, (p,))
+            limit.daemon = True
+            limit.start()
+            waiter = threading.Thread(target=self._wait, args=(p, log, start, name, out),
+                                      daemon=True)
+            waiter.start()
+            self.waiters.append(waiter)
+
+    def _stop(self):
+        """Ends the recording in progress (perf writes its file on SIGINT); call with the lock."""
+        if self.running is not None and self.running.poll() is None:
+            self.running.send_signal(signal.SIGINT)
+        self.running = None
+
+    def _stop_if_running(self, p):
+        with self.lock:
+            if self.running is p:
+                self._stop()
+
+    def _wait(self, p, log, start, name, out):
+        p.wait()
+        end = time.time()
+        log.close()
+        with self.lock:
+            if not self.index.closed:
+                self.index_csv.writerow([f"{start:.3f}", f"{end:.3f}", name, out.name])
+                self.index.flush()
+
+    def close(self):
+        """Ends the recording in progress and waits until perf has written every file."""
+        with self.lock:
+            self.stage = -1
+            self._stop()
+        for w in self.waiters:
+            w.join(timeout=300)
+        with self.lock:
+            self.index.close()
 
 
 def main():
@@ -241,7 +281,7 @@ def main():
     ap.add_argument("run_dir", type=Path)
     ap.add_argument("--perf", action="store_true")
     ap.add_argument("--perf-delay", type=float, default=20)
-    ap.add_argument("--perf-window", type=float, default=60)
+    ap.add_argument("--perf-window", type=float, default=180)
     ap.add_argument("--perf-freq", type=int, default=99)
     ap.add_argument("--interval", type=float, default=1.0)
     argv = sys.argv[1:]
@@ -351,9 +391,7 @@ def main():
     t1 = time.time()
     stages_file.close()
     if perf:
-        perf.stage = -1
-        with perf.busy:
-            perf.index.close()
+        perf.close()
     json.dump({
         "start": t0, "end": t1, "seconds": t1 - t0, "exit_code": rc,
         "pid": target, "cgroup": sampler.cgroup, "cg_mem_peak": cg_peak or None,
