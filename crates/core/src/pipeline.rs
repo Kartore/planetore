@@ -1588,15 +1588,19 @@ impl Pipeline {
                 progress.start(format!("reading '{}'", s.name()), 0, Unit::Count);
                 s.read(&ctx)
                     .with_context(|| format!("read source '{}'", s.name()))?;
+                // Marks where plugins' work after reading starts, which can take a while.
+                log::info!("source '{}': finishing plugins", s.name());
+                let tf = Instant::now();
                 let mut finished = Vec::new();
                 for p in &self.plugins {
                     p.finish_source(s.name(), &mut finished);
                 }
                 if !finished.is_empty() {
                     log::info!(
-                        "source '{}': {} features from plugins after reading",
+                        "source '{}': {} features from plugins after reading ({:.1}s)",
                         s.name(),
-                        finished.len()
+                        finished.len(),
+                        tf.elapsed().as_secs_f64()
                     );
                     finished
                         .into_par_iter()
@@ -1608,14 +1612,17 @@ impl Pipeline {
                     ts.elapsed().as_secs_f64()
                 );
             }
+            log::info!("finishing plugins after reading all sources");
+            let tf = Instant::now();
             let mut finished = Vec::new();
             for p in &self.plugins {
                 p.finish_all(&mut finished);
             }
             if !finished.is_empty() {
                 log::info!(
-                    "{} features from plugins after reading all sources",
-                    finished.len()
+                    "{} features from plugins after reading all sources ({:.1}s)",
+                    finished.len(),
+                    tf.elapsed().as_secs_f64()
                 );
                 finished
                     .into_par_iter()
