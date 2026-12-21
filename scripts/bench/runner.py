@@ -38,6 +38,9 @@ STAGE_RULES = [
     (re.compile(r"\] \[([^\]]+)\] pass 1\b"), "{0} pass 1"),
     (re.compile(r"\] \[([^\]]+)\] pass 2\b"), "{0} pass 2"),
     (re.compile(r"\] \[([^\]]+)\] stored \d+ member ways"), "{0} multipolygons"),
+    # Plugins' work after reading a source (logged from b65a263 on; before, part of the stage before)
+    (re.compile(r"\] source '([^']+)': finishing plugins"), "{0} plugins"),
+    (re.compile(r"\] finishing plugins after reading all sources"), "plugins"),
     (re.compile(r"\] featurized \d+ source features"), "sort"),
     (re.compile(r"\] sorted \d+ records"), "encode"),
     (re.compile(r"\] wrote \d+ tiles"), "finish"),

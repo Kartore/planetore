@@ -278,7 +278,7 @@ Each run gets `/mnt/bench/runs/<UTC time>_<name>/` (`/mnt/bench/runs/latest` poi
 | `log.txt` | stdout and stderr, each line prefixed with the Unix time |
 | `time.txt` | `/usr/bin/time -v`: wall, user, sys, max RSS, page faults, context switches |
 | `samples.csv` | every second: CPU cores, RSS split into anon (heap) and file (mmap), threads, I/O of the process; system CPU and I/O wait, memory, disk MB/s; cgroup memory (page cache included) |
-| `stages.csv` | when each stage started (planetore: `read …`, `osm pass 1`, `osm pass 2`, `osm multipolygons`, `sort`, `encode`; Planetiler: `osm_pass1`, `osm_pass2`, `sort`, `archive`, …) |
+| `stages.csv` | when each stage started (planetore: `read …`, `osm pass 1`, `osm pass 2`, `osm multipolygons`, `osm plugins` (plugins' work after reading, logged by planetore from b65a263 on), `sort`, `encode`; Planetiler: `osm_pass1`, `osm_pass2`, `sort`, `archive`, …) |
 | `stats.json` | planetore's `--stats-json` (stage times, encode CPU per step, encode loop) |
 | `gc.log` | Planetiler's GC log |
 | `sar.bin`, `sar_*.csv` | sysstat for the whole machine (per-core CPU: `sar -P ALL -f sar.bin`) |
