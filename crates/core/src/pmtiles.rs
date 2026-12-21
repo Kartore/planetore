@@ -456,6 +456,21 @@ fn build_directories<I: Iterator<Item = Entry>>(
     n: usize,
     entries: impl Fn() -> I,
 ) -> (Vec<u8>, Vec<u8>) {
+    build_directories_with(n, entries, LEAVES_AT_ONCE)
+}
+
+/// Leaves serialized (and compressed) in parallel at a time: planet has thousands, whose gzip
+/// alone took seconds on one thread. Bounds the entries held expanded.
+const LEAVES_AT_ONCE: usize = 256;
+
+/// [`build_directories`], serializing `at_once` leaves in parallel at a time (the output does not
+/// depend on it).
+fn build_directories_with<I: Iterator<Item = Entry>>(
+    n: usize,
+    entries: impl Fn() -> I,
+    at_once: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    use rayon::prelude::*;
     if n <= ROOT_TRY_MAX {
         let all: Vec<Entry> = entries().collect();
         let root = serialize_directory(&all);
@@ -466,29 +481,31 @@ fn build_directories<I: Iterator<Item = Entry>>(
     // A root entry takes a few bytes. Start from a leaf size giving about 4000 root entries, so
     // that even planet (tens of millions of entries) needs few full re-serializations.
     let mut leaf_size = 4096usize.max(n.div_ceil(4000));
-    let mut chunk = Vec::with_capacity(leaf_size);
     loop {
         let mut leaves = Vec::new();
         let mut root_entries = Vec::new();
-        let mut flush = |chunk: &mut Vec<Entry>, leaves: &mut Vec<u8>| {
-            let leaf = serialize_directory(chunk);
-            root_entries.push(Entry {
-                tile_id: chunk[0].tile_id,
-                offset: leaves.len() as u64,
-                length: leaf.len() as u32,
-                run_length: 0,
-            });
-            leaves.extend_from_slice(&leaf);
-            chunk.clear();
-        };
-        for e in entries() {
-            chunk.push(e);
-            if chunk.len() == leaf_size {
-                flush(&mut chunk, &mut leaves);
+        let mut it = entries();
+        loop {
+            let group: Vec<Vec<Entry>> = (0..at_once.max(1))
+                .map(|_| it.by_ref().take(leaf_size).collect::<Vec<Entry>>())
+                .take_while(|chunk| !chunk.is_empty())
+                .collect();
+            if group.is_empty() {
+                break;
             }
-        }
-        if !chunk.is_empty() {
-            flush(&mut chunk, &mut leaves);
+            let serialized: Vec<Vec<u8>> = group
+                .par_iter()
+                .map(|chunk| serialize_directory(chunk))
+                .collect();
+            for (chunk, leaf) in group.iter().zip(serialized) {
+                root_entries.push(Entry {
+                    tile_id: chunk[0].tile_id,
+                    offset: leaves.len() as u64,
+                    length: leaf.len() as u32,
+                    run_length: 0,
+                });
+                leaves.extend_from_slice(&leaf);
+            }
         }
         let root = serialize_directory(&root_entries);
         if root.len() <= ROOT_LIMIT - HEADER_LEN {
@@ -1448,6 +1465,44 @@ pub fn merge_tilestats(layers: impl IntoIterator<Item = serde_json::Value>) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leaves serialized in parallel groups: the same bytes whatever the group size, and every
+    /// entry in order.
+    #[test]
+    fn directories_do_not_depend_on_parallel_groups() {
+        // Irregular gaps and lengths, so the entries do not fit in the root.
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut entries = Vec::new();
+        let (mut tile_id, mut offset) = (0u64, 0u64);
+        for _ in 0..60_000 {
+            tile_id += 1 + next() % 50;
+            let length = 20 + (next() % 5000) as u32;
+            entries.push(Entry {
+                tile_id,
+                offset,
+                length,
+                run_length: 1 + (next() % 3) as u32,
+            });
+            offset += length as u64 + next() % 2 * 7;
+        }
+        let build = |k| build_directories_with(entries.len(), || entries.iter().copied(), k);
+        let one = build(1);
+        assert!(!one.1.is_empty(), "the entries should need leaves");
+        assert_eq!(build(3), one);
+        assert_eq!(build(LEAVES_AT_ONCE), one);
+        let mut back = Vec::new();
+        for r in deserialize_directory(&one.0).unwrap() {
+            let leaf = &one.1[r.offset as usize..(r.offset + r.length as u64) as usize];
+            back.extend(deserialize_directory(leaf).unwrap());
+        }
+        assert_eq!(back, entries);
+    }
 
     /// Runs crossing zoom boundaries are counted per zoom.
     #[test]
