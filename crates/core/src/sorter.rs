@@ -14,8 +14,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -86,13 +88,23 @@ impl RecordBuf {
 #[derive(Clone)]
 pub struct SorterSink {
     tx: SyncSender<RecordBuf>,
+    /// Nanoseconds senders waited for room in the queue ([`SortedRuns::send_wait`]).
+    waited: Arc<AtomicU64>,
 }
 
 impl SorterSink {
     pub fn send(&self, buf: RecordBuf) {
-        if !buf.is_empty() {
-            // The receiver only goes away first on error, which `finish` reports.
+        if buf.is_empty() {
+            return;
+        }
+        // The receiver only goes away first on error, which `finish` reports.
+        if let Err(TrySendError::Full(buf)) = self.tx.try_send(buf) {
+            let t = Instant::now();
             let _ = self.tx.send(buf);
+            self.waited.fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 }
@@ -272,12 +284,18 @@ pub struct SortedRuns {
     /// Chunks kept in memory instead of files, and their bytes.
     pub memory_chunks: usize,
     pub memory_bytes: u64,
+    /// Time senders waited for room in the queue, all senders together (the sorter fell behind).
+    pub send_wait: Duration,
+    /// Time the sorter waited for the previous chunk to be sorted and stored before taking the
+    /// next one (records queue up meanwhile).
+    pub writer_wait: Duration,
 }
 
 /// External sorter. Send records via `sink()` and complete the sort with `finish()`.
 pub struct Sorter {
     tx: Option<SyncSender<RecordBuf>>,
     handle: Option<JoinHandle<Result<SortedRuns>>>,
+    waited: Arc<AtomicU64>,
 }
 
 impl Sorter {
@@ -320,23 +338,29 @@ impl Sorter {
         Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
+            waited: Arc::default(),
         })
     }
 
     pub fn sink(&self) -> SorterSink {
         SorterSink {
             tx: self.tx.clone().expect("sorter is finished"),
+            waited: self.waited.clone(),
         }
     }
 
     /// Call after all sinks are dropped.
     pub fn finish(mut self) -> Result<SortedRuns> {
         drop(self.tx.take());
-        self.handle
+        let mut runs = self
+            .handle
             .take()
             .unwrap()
             .join()
-            .map_err(|_| anyhow::anyhow!("sorter thread panicked"))?
+            .map_err(|_| anyhow::anyhow!("sorter thread panicked"))??;
+        runs.send_wait =
+            Duration::from_nanos(self.waited.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(runs)
     }
 }
 
@@ -436,15 +460,18 @@ fn collect(
     };
     let mut spilled = 0u64;
     let mut dropping = false;
+    let mut writer_wait = Duration::ZERO;
     for buf in rx {
         records += buf.len() as u64;
         bytes += buf.data.len() as u64;
         chunk.add(buf);
         if chunk.bytes >= memory_limit {
             if let Some(w) = writer.take() {
+                let t = Instant::now();
                 let done = w
                     .join()
                     .map_err(|_| anyhow::anyhow!("chunk writer panicked"))??;
+                writer_wait += t.elapsed();
                 disk_bytes += done.disk_bytes();
                 stored.push(done);
             }
@@ -565,6 +592,8 @@ fn collect(
         disk_bytes,
         memory_chunks,
         memory_bytes,
+        send_wait: Duration::ZERO,
+        writer_wait,
     })
 }
 

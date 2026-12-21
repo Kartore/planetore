@@ -154,6 +154,8 @@ struct BlockFlow {
     state: Mutex<(usize, bool)>,
     room: Condvar,
     limit: usize,
+    /// Nanoseconds the reader waited for room.
+    waited: AtomicU64,
 }
 
 impl BlockFlow {
@@ -162,17 +164,27 @@ impl BlockFlow {
             state: Mutex::new((0, false)),
             room: Condvar::new(),
             limit,
+            waited: AtomicU64::new(0),
         }
     }
 
     /// Waits for room for one more block; false once stopped.
     fn enter(&self) -> bool {
         let mut s = self.state.lock().unwrap();
-        while s.0 >= self.limit && !s.1 {
-            s = self.room.wait(s).unwrap();
+        if s.0 >= self.limit && !s.1 {
+            let t = Instant::now();
+            while s.0 >= self.limit && !s.1 {
+                s = self.room.wait(s).unwrap();
+            }
+            self.waited
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         s.0 += 1;
         !s.1
+    }
+
+    fn in_flight(&self) -> usize {
+        self.state.lock().unwrap().0
     }
 
     fn leave(&self) {
@@ -190,6 +202,43 @@ impl BlockFlow {
             }
         }
         Stop(self)
+    }
+}
+
+/// Time-weighted averages of block counts over [`OsmPbfSource::stream_blocks`] (where blocks
+/// spend the pass, for finding what holds it up).
+struct Occupancy<const N: usize> {
+    start: Instant,
+    last: Instant,
+    counts: [usize; N],
+    /// Block-seconds per count.
+    sums: [f64; N],
+}
+
+impl<const N: usize> Occupancy<N> {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            last: now,
+            counts: [0; N],
+            sums: [0.0; N],
+        }
+    }
+
+    /// The counts from now on.
+    fn set(&mut self, counts: [usize; N]) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f64();
+        for (sum, &c) in self.sums.iter_mut().zip(&self.counts) {
+            *sum += c as f64 * dt;
+        }
+        (self.counts, self.last) = (counts, now);
+    }
+
+    fn averages(&self) -> [f64; N] {
+        let wall = self.last.duration_since(self.start).as_secs_f64().max(1e-9);
+        self.sums.map(|s| s / wall)
     }
 }
 
@@ -589,6 +638,7 @@ impl OsmPbfSource {
                 // Blocks with a second stage whose result is not applied yet, in order.
                 let mut staged: VecDeque<usize> = VecDeque::new();
                 let (mut next, mut end) = (0usize, None);
+                let mut occupancy = Occupancy::<3>::new();
                 loop {
                     while let Some((offset, value)) = firsts.remove(&next) {
                         match on_first(next, value)? {
@@ -621,6 +671,7 @@ impl OsmPbfSource {
                     if end == Some(next) && staged.is_empty() {
                         break;
                     }
+                    occupancy.set([flow.in_flight(), firsts.len(), staged.len() - seconds.len()]);
                     match rx.recv() {
                         Ok(StreamMsg::First { seq, offset, value }) => {
                             firsts.insert(seq, (offset, value));
@@ -635,6 +686,19 @@ impl OsmPbfSource {
                         Err(_) => unreachable!("this thread holds a sender"),
                     }
                 }
+                occupancy.set([0; 3]);
+                // Blocks leave the first stage in order: one slow block holds the later ones.
+                let [in_flight, held, second] = occupancy.averages();
+                log::info!(
+                    "[{}] {stage}: the reader waited {:.1}s for room ({} blocks in flight at most); \
+                     on average {in_flight:.0} blocks were in flight: {:.0} in their first stage, \
+                     {held:.0} done with it but waiting for an earlier block, {second:.0} in their \
+                     second stage",
+                    self.name,
+                    flow.waited.load(Ordering::Relaxed) as f64 / 1e9,
+                    flow.limit,
+                    (in_flight - held - second).max(0.0),
+                );
                 progress.set(file_len);
                 Ok(())
             })

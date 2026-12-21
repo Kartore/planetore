@@ -2386,6 +2386,8 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
             "features": stats.features,
             "records": stats.records,
             "sort_disk_bytes": stats.sort_disk_bytes,
+            "sort_send_wait_seconds": stats.sort_send_wait.as_secs_f64(),
+            "sort_writer_wait_seconds": stats.sort_writer_wait.as_secs_f64(),
             "tiles": stats.tiles,
             "tile_contents": stats.tile_contents,
             "output_bytes": stats.output_bytes,
@@ -2414,7 +2416,19 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
                 "ranges": stats.encode_loop.ranges,
                 "write": stats.encode_loop.write.as_secs_f64(),
                 "waiting_for_encode": stats.encode_loop.waiting_for_encode.as_secs_f64(),
+                "waiting_for_room": stats.encode_loop.waiting_for_room.as_secs_f64(),
             },
+            "encode_loop_full": {
+                "bytes": stats.encode_loop.full_of_bytes,
+                "batches": stats.encode_loop.full_of_batches,
+            },
+            "slowest_batches": stats.slowest_batches.iter().map(|b| serde_json::json!({
+                "first_tile": format!("{}/{}/{}", b.first.z, b.first.x, b.first.y),
+                "tiles": b.tiles,
+                "bytes": b.bytes,
+                "start_seconds": b.start.as_secs_f64(),
+                "seconds": b.took.as_secs_f64(),
+            })).collect::<Vec<_>>(),
             "encode_cpu_seconds": {
                 "decode": a.decode.as_secs_f64(),
                 "tile_postprocess": a.tile.as_secs_f64(),
