@@ -205,43 +205,6 @@ impl BlockFlow {
     }
 }
 
-/// Time-weighted averages of block counts over [`OsmPbfSource::stream_blocks`] (where blocks
-/// spend the pass, for finding what holds it up).
-struct Occupancy<const N: usize> {
-    start: Instant,
-    last: Instant,
-    counts: [usize; N],
-    /// Block-seconds per count.
-    sums: [f64; N],
-}
-
-impl<const N: usize> Occupancy<N> {
-    fn new() -> Self {
-        let now = Instant::now();
-        Self {
-            start: now,
-            last: now,
-            counts: [0; N],
-            sums: [0.0; N],
-        }
-    }
-
-    /// The counts from now on.
-    fn set(&mut self, counts: [usize; N]) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f64();
-        for (sum, &c) in self.sums.iter_mut().zip(&self.counts) {
-            *sum += c as f64 * dt;
-        }
-        (self.counts, self.last) = (counts, now);
-    }
-
-    fn averages(&self) -> [f64; N] {
-        let wall = self.last.duration_since(self.start).as_secs_f64().max(1e-9);
-        self.sums.map(|s| s / wall)
-    }
-}
-
 /// Drops the part of a PBF already read from the page cache when the file is large next to the
 /// memory, so it does not push out the node store (which ways look up at random) and leaves the
 /// memory to sorted records.
@@ -642,7 +605,7 @@ impl OsmPbfSource {
                 // Blocks with a second stage whose result is not applied yet, in order.
                 let mut staged: VecDeque<usize> = VecDeque::new();
                 let (mut next, mut end) = (0usize, None);
-                let mut occupancy = Occupancy::<3>::new();
+                let mut occupancy = planetore_core::stats::Occupancy::<3>::new();
                 loop {
                     while let Some((offset, value)) = firsts.remove(&next) {
                         match on_first(next, value)? {

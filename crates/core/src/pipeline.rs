@@ -72,9 +72,12 @@ pub struct BuildOptions {
     pub tmp_dir: PathBuf,
     /// Size of one external sort chunk (bytes).
     pub sort_chunk_bytes: usize,
-    /// Bytes of sorted chunks kept in memory instead of temporary files; `None` for a quarter of
-    /// the available memory.
+    /// Bytes of sorted chunks kept in memory instead of temporary files; `None` to keep each while
+    /// the memory has room (see [`crate::sorter::Sorter::new`]).
     pub sort_memory_bytes: Option<u64>,
+    /// Record bytes of tile batches read ahead of writing; `None` for 16 MiB per thread (at least
+    /// 256 MiB). See [`in_flight_limit`].
+    pub encode_memory_bytes: Option<u64>,
     pub name: String,
     pub description: String,
     pub attribution: String,
@@ -173,6 +176,7 @@ impl Default for BuildOptions {
             tmp_dir: std::env::temp_dir(),
             sort_chunk_bytes: 512 << 20,
             sort_memory_bytes: None,
+            encode_memory_bytes: None,
             name: "planetore".into(),
             description: String::new(),
             attribution: String::new(),
@@ -528,6 +532,19 @@ pub struct EncodeLoopTimes {
     pub waiting_for_room: Duration,
     pub full_of_bytes: u64,
     pub full_of_batches: u64,
+    /// The limit on batches in flight (record bytes, batches), and on average how much was in
+    /// flight and how much of it was encoded and waiting to be written (held back by an earlier
+    /// batch).
+    pub limit: (usize, u64),
+    pub in_flight: InFlight,
+    pub done: InFlight,
+}
+
+/// Average record bytes and batches (see [`EncodeLoopTimes`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InFlight {
+    pub bytes: f64,
+    pub batches: f64,
 }
 
 /// A batch slow to encode (see [`BuildStats::slowest_batches`]).
@@ -781,6 +798,17 @@ impl std::fmt::Display for BuildStats {
                     e.write.as_secs_f64(),
                     e.waiting_for_encode.as_secs_f64()
                 )?;
+                let mib = |b: f64| b / (1 << 20) as f64;
+                writeln!(
+                    f,
+                    "encode in flight: on average {:.0} MiB in {:.0} batches (up to {:.0} MiB, {} batches); {:.0} MiB in {:.0} batches of it encoded and waiting to be written",
+                    mib(e.in_flight.bytes),
+                    e.in_flight.batches,
+                    mib(e.limit.0 as f64),
+                    e.limit.1,
+                    mib(e.done.bytes),
+                    e.done.batches
+                )?;
             }
             let slow: Vec<String> = self
                 .slowest_batches
@@ -935,6 +963,17 @@ fn fill_cache_key(z: u8, batch: &TileBatch, range: (usize, usize)) -> Vec<u8> {
     k
 }
 
+/// Numbers shown on the progress line while the pipeline runs.
+#[derive(Default)]
+struct Live {
+    /// Tiles written.
+    tiles: AtomicU64,
+    /// Record bytes of the batches in flight while encoding, and of those encoded and waiting to
+    /// be written.
+    in_flight_bytes: AtomicU64,
+    done_bytes: AtomicU64,
+}
+
 /// Batches are units of work handed to the thread pool: small, so that work is spread evenly (a
 /// dense tile alone exceeds the bytes and makes a batch of its own).
 const BATCH_BYTES: usize = 1 << 20;
@@ -942,11 +981,18 @@ const BATCH_TILES: usize = 1024;
 
 /// Batches read but not yet written: (record bytes, batches). The bytes bound memory and how far
 /// threads run ahead of a slow tile; the count bounds batches of cheap tiles (fill tiles).
-fn in_flight_limit(threads: usize) -> (usize, u64) {
-    (
-        ((threads * 16) << 20).max(256 << 20),
-        (threads as u64 * 64).max(256),
-    )
+/// `bytes` replaces the default bytes (16 MiB per thread), and the count grows with it.
+pub(crate) fn in_flight_limit(threads: usize, bytes: Option<u64>) -> (usize, u64) {
+    let default = ((threads * 16) << 20).max(256 << 20);
+    let batches = (threads as u64 * 64).max(256);
+    match bytes {
+        None => (default, batches),
+        Some(b) => {
+            let b = (b as usize).max(BATCH_BYTES);
+            let scaled = (batches as u128 * b as u128 / default as u128) as u64;
+            (b, scaled.max(1))
+        }
+    }
 }
 
 /// Reader threads for `threads` encoding threads (one reads ~8 threads' worth of tiles).
@@ -1060,6 +1106,12 @@ impl ReadFlow {
             s.waited += t.elapsed();
         }
         !s.stop
+    }
+
+    /// Record bytes and batches in flight now.
+    fn usage(&self) -> (usize, u64) {
+        let s = self.state.lock().unwrap();
+        (s.bytes, s.batches)
     }
 
     /// Time readers waited, and how often for bytes and for batches.
@@ -1646,12 +1698,20 @@ impl Pipeline {
         crate::output::check_replaceable(output)?;
         let progress = Progress::new();
         let counters = Counters::default();
-        let tiles_written = AtomicU64::new(0);
+        let live = Live::default();
         let extra = || {
             let mut s = String::new();
-            let tiles = tiles_written.load(Ordering::Relaxed);
+            let tiles = live.tiles.load(Ordering::Relaxed);
             if tiles > 0 {
                 s += &format!(" | tiles {tiles}");
+                let in_flight = live.in_flight_bytes.load(Ordering::Relaxed);
+                if in_flight > 0 {
+                    s += &format!(
+                        ", in flight {} ({} encoded)",
+                        human_bytes(in_flight as f64),
+                        human_bytes(live.done_bytes.load(Ordering::Relaxed) as f64)
+                    );
+                }
             } else {
                 s += &format!(
                     " | features {}, records {}",
@@ -1665,7 +1725,7 @@ impl Pipeline {
             s
         };
         progress.report_while(self.options.progress_interval, extra, || {
-            self.run_with(sources, output, &progress, &counters, &tiles_written)
+            self.run_with(sources, output, &progress, &counters, &live)
         })
     }
 
@@ -1675,7 +1735,7 @@ impl Pipeline {
         output: &Path,
         progress: &Progress,
         counters: &Counters,
-        tiles_written: &AtomicU64,
+        live: &Live,
     ) -> Result<BuildStats> {
         let t0 = Instant::now();
         let o = &self.options;
@@ -1842,7 +1902,9 @@ impl Pipeline {
         let cpu_start = crate::stats::process_cpu_time();
         let read_nanos = AtomicU64::new(0);
         let slowest = Slowest::default();
-        let flow = ReadFlow::new(in_flight_limit(threads));
+        let limit = in_flight_limit(threads, o.encode_memory_bytes);
+        encode_loop.limit = limit;
+        let flow = ReadFlow::new(limit);
         let next_range = std::sync::atomic::AtomicUsize::new(0);
         let (tx, rx) = std::sync::mpsc::channel::<LoopMsg>();
         let readers = Readers {
@@ -1880,8 +1942,17 @@ impl Pipeline {
                 let mut finished: BTreeMap<(u64, u64), (BatchResult, usize, u64)> = BTreeMap::new();
                 let mut range_batches: std::collections::HashMap<u64, u64> = Default::default();
                 let (mut range, mut index) = (0u64, 0u64);
+                // What is in flight over time: all of it, and the encoded batches waiting for an
+                // earlier one to be written.
+                let mut occupancy = crate::stats::Occupancy::<4>::new();
+                let (mut done_bytes, mut done_batches) = (0usize, 0usize);
                 while range < ranges.len() as u64 {
+                    let (bytes, batches) = flow.usage();
+                    occupancy.set([bytes, batches as usize, done_bytes, done_batches]);
+                    live.in_flight_bytes.store(bytes as u64, Ordering::Relaxed);
+                    live.done_bytes.store(done_bytes as u64, Ordering::Relaxed);
                     if let Some((encoded, bytes, records)) = finished.remove(&(range, index)) {
+                        (done_bytes, done_batches) = (done_bytes - bytes, done_batches - 1);
                         index += 1;
                         encode_loop.batches += 1;
                         let encoded = match encoded {
@@ -1916,7 +1987,7 @@ impl Pipeline {
                         encode_loop.write += t.elapsed();
                         flow.remove(bytes);
                         progress.add(records);
-                        tiles_written.store(writer.tile_count(), Ordering::Relaxed);
+                        live.tiles.store(writer.tile_count(), Ordering::Relaxed);
                         continue;
                     }
                     if range_batches.get(&range) == Some(&index) {
@@ -1934,6 +2005,7 @@ impl Pipeline {
                             bytes,
                             records,
                         } => {
+                            (done_bytes, done_batches) = (done_bytes + bytes, done_batches + 1);
                             finished.insert(seq, (result, bytes, records));
                         }
                         LoopMsg::Read { range, batches } => {
@@ -1943,6 +2015,14 @@ impl Pipeline {
                         LoopMsg::Panicked(panic) => std::panic::resume_unwind(panic),
                     }
                 }
+                occupancy.set([0; 4]);
+                let [bytes, batches, done_bytes, done_batches] = occupancy.averages();
+                encode_loop.in_flight = InFlight { bytes, batches };
+                encode_loop.done = InFlight {
+                    bytes: done_bytes,
+                    batches: done_batches,
+                };
+                live.in_flight_bytes.store(0, Ordering::Relaxed);
                 Ok(())
             })
         })?;
@@ -2343,6 +2423,18 @@ fn field_type(v: &crate::feature::Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default in-flight limit is 16 MiB and 64 batches per thread (at least 256 MiB and 256
+    /// batches); a given size replaces the bytes and scales the batches with it.
+    #[test]
+    fn in_flight_limit_scales_with_the_given_bytes() {
+        assert_eq!(in_flight_limit(64, None), (1 << 30, 4096));
+        assert_eq!(in_flight_limit(4, None), (256 << 20, 256));
+        assert_eq!(in_flight_limit(64, Some(4 << 30)), (4 << 30, 16384));
+        assert_eq!(in_flight_limit(4, Some(64 << 20)), (64 << 20, 64));
+        // Never below one batch's bytes.
+        assert_eq!(in_flight_limit(64, Some(0)), (BATCH_BYTES, 4));
+    }
 
     /// Consecutive tiles with the same content make one run, but not across a gap, another
     /// content or the start of a zoom.

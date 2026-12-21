@@ -122,9 +122,66 @@ pub fn current_rss_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
+/// Time-weighted averages of counts that change over time (where work waits, for finding what
+/// holds it up).
+pub struct Occupancy<const N: usize> {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    counts: [usize; N],
+    /// Block-seconds per count.
+    sums: [f64; N],
+}
+
+impl<const N: usize> Occupancy<N> {
+    pub fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            start: now,
+            last: now,
+            counts: [0; N],
+            sums: [0.0; N],
+        }
+    }
+
+    /// The counts from now on.
+    pub fn set(&mut self, counts: [usize; N]) {
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f64();
+        for (sum, &c) in self.sums.iter_mut().zip(&self.counts) {
+            *sum += c as f64 * dt;
+        }
+        (self.counts, self.last) = (counts, now);
+    }
+
+    pub fn averages(&self) -> [f64; N] {
+        let wall = self.last.duration_since(self.start).as_secs_f64().max(1e-9);
+        self.sums.map(|s| s / wall)
+    }
+}
+
+impl<const N: usize> Default for Occupancy<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each count weighs by how long it held.
+    #[test]
+    fn occupancy_averages_over_time() {
+        let mut o = Occupancy::<2>::new();
+        o.set([10, 4]);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        o.set([0, 4]);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        o.set([0, 0]);
+        let [a, b] = o.averages();
+        assert!((2.0..8.0).contains(&a), "{a}");
+        assert!((3.9..=4.0).contains(&b), "{b}");
+    }
 
     #[test]
     fn cache_reservations_add_up_while_they_live() {
