@@ -754,6 +754,9 @@ impl OsmPbfSource {
             )?)
         };
         let store: OnceLock<NodeStore> = OnceLock::new();
+        // Ways look up the node store at random: memory budgets leave its page cache alone while
+        // this pass runs.
+        let mut cache_reservation = None;
         let stats = PassStats::default();
         let mut late_nodes = 0u64;
         // The packed table's encoding is done in parallel too.
@@ -818,6 +821,8 @@ impl OsmPbfSource {
                     s.file_bytes() as f64 / (1 << 20) as f64,
                     t.elapsed().as_secs_f64()
                 );
+                cache_reservation =
+                    Some(planetore_core::stats::CacheReservation::new(s.file_bytes()));
                 drop(store.set(s));
             }
             Ok(Some(Box::new(move || {
@@ -841,6 +846,8 @@ impl OsmPbfSource {
             Ok(())
         };
         self.stream_blocks(ctx, "pass 2", None, &first, on_first, on_second)?;
+        // The node store is read no more.
+        drop(cache_reservation);
         if late_nodes > 0 {
             log::warn!(
                 "[{}] {late_nodes} nodes came after ways and were ignored (is the PBF sorted?)",

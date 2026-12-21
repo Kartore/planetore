@@ -283,13 +283,26 @@ pub struct Sorter {
 impl Sorter {
     /// `memory_limit` is the maximum size in bytes of one in-memory chunk.
     /// Two chunks can be in memory at once: the one being written and the one being filled.
+    ///
+    /// Each sorted chunk stays in memory while the memory has room for it ([`memory_room`]) and
+    /// goes to a file otherwise. Where the available memory is unknown (macOS), chunks of up to a
+    /// quarter of all memory stay in memory.
     pub fn new(tmp_dir: &Path, memory_limit: usize) -> Result<Self> {
-        Self::with_memory(tmp_dir, memory_limit, default_keep_bytes())
+        let keep = if crate::stats::available_memory_bytes().is_some() {
+            Keep::WhileRoom
+        } else {
+            Keep::Bytes(crate::stats::total_memory_bytes().map_or(0, |m| m / 4))
+        };
+        Self::start(tmp_dir, memory_limit, keep)
     }
 
     /// Like [`Self::new`], keeping sorted chunks of up to `keep` bytes in all in memory instead of
     /// writing them to files.
     pub fn with_memory(tmp_dir: &Path, memory_limit: usize, keep: u64) -> Result<Self> {
+        Self::start(tmp_dir, memory_limit, Keep::Bytes(keep))
+    }
+
+    fn start(tmp_dir: &Path, memory_limit: usize, keep: Keep) -> Result<Self> {
         std::fs::create_dir_all(tmp_dir)?;
         // Check up front that the directory is writable.
         drop(
@@ -327,12 +340,57 @@ impl Sorter {
     }
 }
 
-/// Bytes of sorted chunks kept in memory: a quarter of the available memory (of all memory where
-/// that is unknown, as on macOS). The rest go to files.
-fn default_keep_bytes() -> u64 {
-    crate::stats::available_memory_bytes()
-        .or_else(crate::stats::total_memory_bytes)
-        .map_or(0, |m| m / 4)
+/// Which sorted chunks stay in memory instead of going to files.
+#[derive(Debug, Clone, Copy)]
+enum Keep {
+    /// Chunks of up to this many bytes in all.
+    Bytes(u64),
+    /// Each chunk the memory has room for when it is full ([`memory_room`]).
+    WhileRoom,
+}
+
+impl Keep {
+    /// Whether a chunk of `raw` bytes stays in memory, with `kept` bytes there already.
+    fn fits(self, kept: u64, raw: u64) -> bool {
+        match self {
+            Keep::Bytes(b) => kept + raw <= b,
+            Keep::WhileRoom => memory_room().is_some_and(|room| raw <= room),
+        }
+    }
+}
+
+/// Memory that sorted chunks may still take now ([`room`]), or `None` if the available memory is
+/// unknown.
+fn memory_room() -> Option<u64> {
+    let available = crate::stats::available_memory_bytes()?;
+    let total = crate::stats::total_memory_bytes().unwrap_or(available);
+    Some(room(available, total, crate::stats::cache_reserved_bytes()))
+}
+
+/// The available memory less the page cache that files read at random need (the node store,
+/// `reserved`) and a margin for everything else that still takes memory (an eighth of all memory,
+/// at least 1 GiB). The available memory counts the page cache, which is why `reserved` comes off.
+fn room(available: u64, total: u64, reserved: u64) -> u64 {
+    available.saturating_sub(reserved + (total / 8).max(1 << 30))
+}
+
+/// Logs why the first chunk file is written (for chunk `n`, with `kept` bytes of chunks in memory).
+fn log_first_file(keep: Keep, n: usize, kept: u64) {
+    let mib = |b: u64| b as f64 / (1 << 20) as f64;
+    match keep {
+        Keep::Bytes(b) => log::info!(
+            "sort: chunk {n} goes to a file ({:.1} MiB of chunks in memory, up to {:.1} MiB allowed)",
+            mib(kept),
+            mib(b)
+        ),
+        Keep::WhileRoom => log::info!(
+            "sort: no room in memory for chunk {n}, so it goes to a file ({:.1} MiB of chunks in \
+             memory; {:.1} MiB available, {:.1} MiB of it kept for files read at random)",
+            mib(kept),
+            mib(crate::stats::available_memory_bytes().unwrap_or(0)),
+            mib(crate::stats::cache_reserved_bytes())
+        ),
+    }
 }
 
 /// Approximate sender buffer size (pipeline's FLUSH_BYTES plus the features pending a send).
@@ -347,7 +405,7 @@ fn collect(
     rx: Receiver<RecordBuf>,
     dir: PathBuf,
     memory_limit: usize,
-    keep: u64,
+    keep: Keep,
 ) -> Result<SortedRuns> {
     let mut chunk = Chunk::new();
     // Chunks in order: files (data comes from `indexes`) or in memory.
@@ -368,10 +426,14 @@ fn collect(
     );
     // Sort and write chunks on another thread, overlapping with receiving.
     let mut writer: Option<JoinHandle<Result<Stored>>> = None;
-    // Once the chunks outgrow a quarter of the memory they would fill the page cache and push out
-    // what is read at random (the node store), so each chunk is written back and dropped from the
-    // cache (they are read back only once all records are in).
-    let cache_room = crate::stats::available_memory_bytes().map_or(u64::MAX, |m| m / 4);
+    // Chunk files would fill the page cache and push out what is read at random (the node store),
+    // so they are written back and dropped from the cache (they are read back only once all records
+    // are in): with a byte budget, once the chunks outgrow a quarter of the memory; otherwise each
+    // one, as a chunk goes to a file only when memory is short.
+    let cache_room = match keep {
+        Keep::WhileRoom => 0,
+        Keep::Bytes(_) => crate::stats::available_memory_bytes().map_or(u64::MAX, |m| m / 4),
+    };
     let mut spilled = 0u64;
     let mut dropping = false;
     for buf in rx {
@@ -387,7 +449,7 @@ fn collect(
                 stored.push(done);
             }
             let raw = chunk.raw_bytes() as u64;
-            if kept + raw <= keep {
+            if keep.fits(kept, raw) {
                 kept += raw;
                 // Kept chunks take memory too: later chunk files leave the page cache sooner.
                 spilled += raw;
@@ -406,6 +468,9 @@ fn collect(
                     Ok(Stored::Memory(data, blocks))
                 }));
                 continue;
+            }
+            if files.is_empty() {
+                log_first_file(keep, stored.len() + 1, kept);
             }
             let file = chunk_file(&dir)?;
             let out = file.try_clone()?;
@@ -454,11 +519,14 @@ fn collect(
     pool.install(|| chunk.sort());
     let in_memory = if stored.is_empty() {
         Some(chunk)
-    } else if kept + chunk.raw_bytes() as u64 <= keep {
+    } else if keep.fits(kept, chunk.raw_bytes() as u64) {
         let (data, blocks) = pool.install(|| chunk.to_memory());
         stored.push(Stored::Memory(data, blocks));
         None
     } else {
+        if files.is_empty() {
+            log_first_file(keep, stored.len() + 1, kept);
+        }
         let file = chunk_file(&dir)?;
         let written = pool
             .install(|| chunk.write(file.try_clone()?))
@@ -975,5 +1043,17 @@ mod tests {
         assert!(runs.memory_bytes <= 3 << 20);
         assert!(runs.disk_bytes > 0);
         assert!(runs.chunk_count() > 0);
+    }
+
+    /// Room for sorted chunks: the available memory less the page cache reserved for the node
+    /// store and a margin of an eighth of all memory (at least 1 GiB).
+    #[test]
+    fn room_leaves_the_reserved_cache_and_a_margin() {
+        const G: u64 = 1 << 30;
+        // Pass 2 of the planet on 512 GiB: 337 GiB available, the 62 GiB node store among it.
+        assert_eq!(room(337 * G, 512 * G, 62 * G), 211 * G);
+        assert_eq!(room(337 * G, 512 * G, 0), 273 * G);
+        assert_eq!(room(3 * G, 4 * G, 0), 2 * G);
+        assert_eq!(room(60 * G, 512 * G, 62 * G), 0);
     }
 }

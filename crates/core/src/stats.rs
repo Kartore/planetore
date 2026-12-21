@@ -63,6 +63,33 @@ pub fn available_memory_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
+/// Bytes of the live [`CacheReservation`]s.
+static CACHE_RESERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Marks a file read at random (the node store) as needed in the page cache while this lives. The
+/// page cache counts as available memory, so memory budgets that go by the available memory
+/// subtract these bytes ([`cache_reserved_bytes`]): taking them would send the reads to disk.
+#[derive(Debug)]
+pub struct CacheReservation(u64);
+
+impl CacheReservation {
+    pub fn new(bytes: u64) -> Self {
+        CACHE_RESERVED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for CacheReservation {
+    fn drop(&mut self) {
+        CACHE_RESERVED.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Bytes of page cache reserved by live [`CacheReservation`]s.
+pub fn cache_reserved_bytes() -> u64 {
+    CACHE_RESERVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Drops the first `len` bytes of `file` (all of it for 0) from the page cache, writing them back
 /// first if `write_back`. For files read or written once that would otherwise push out files read
 /// at random (the node store). Linux only; failures change nothing.
@@ -93,4 +120,23 @@ pub fn current_rss_bytes() -> Option<u64> {
     let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_reservations_add_up_while_they_live() {
+        // No other test in this crate reserves page cache.
+        let before = cache_reserved_bytes();
+        let a = CacheReservation::new(5 << 20);
+        {
+            let _b = CacheReservation::new(3 << 20);
+            assert_eq!(cache_reserved_bytes(), before + (8 << 20));
+        }
+        assert_eq!(cache_reserved_bytes(), before + (5 << 20));
+        drop(a);
+        assert_eq!(cache_reserved_bytes(), before);
+    }
 }

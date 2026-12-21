@@ -685,8 +685,9 @@ struct BuildArgs {
     #[arg(long, default_value = "auto", value_parser = parse_chunk_size)]
     sort_chunk_size: usize,
     /// Sorted chunks kept in memory instead of temporary files, in all (e.g. 8G; 0 writes every
-    /// chunk to a file). `auto` keeps up to a quarter of the available memory (of all memory where
-    /// that is unknown)
+    /// chunk to a file). `auto` keeps each chunk while the available memory, less the node store's
+    /// page cache and an eighth of all memory, has room for it (where the available memory is
+    /// unknown, as on macOS, up to a quarter of all memory)
     #[arg(long, default_value = "auto", value_parser = parse_memory_size)]
     // Spelled out so that clap takes the parser's `Option` as the value (`auto` is `None`).
     sort_memory: std::option::Option<u64>,
