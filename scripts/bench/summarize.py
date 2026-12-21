@@ -267,6 +267,14 @@ def stage_table(r):
     ] for s in r.stage_rows()]
 
 
+def slowest_batch(batches):
+    if not batches:
+        return "-"
+    b = batches[0]
+    return (f"{b['seconds']:.1f}s at {b['first_tile']} ({b['tiles']} tiles, "
+            f"from {b['start_seconds']:.0f}s into encoding)")
+
+
 def tool_table(r):
     """The tool's own stage breakdown."""
     if r.stats:
@@ -284,6 +292,11 @@ def tool_table(r):
             ["peak RSS GiB", gib(s.get("peak_rss_bytes"))],
             ["sort on disk GiB", gib(s.get("sort_disk_bytes"))],
             ["encode threads busy", f"{busy:.0f}%" if busy is not None else "-"],
+            # Waits (planetore 89dd1fe and later); "-" for older builds.
+            ["sort senders waited (all threads)", dur(s.get("sort_send_wait_seconds"))],
+            ["sorter waited for chunks to be stored", dur(s.get("sort_writer_wait_seconds"))],
+            ["encode readers waited for room", dur(loop.get("waiting_for_room"))],
+            ["slowest batch", slowest_batch(s.get("slowest_batches"))],
             ["tiles", f0(s.get("tiles"))],
         ]
     if r.pt_stages:
