@@ -154,6 +154,8 @@ struct BlockFlow {
     state: Mutex<(usize, bool)>,
     room: Condvar,
     limit: usize,
+    /// Nanoseconds the reader waited for room.
+    waited: AtomicU64,
 }
 
 impl BlockFlow {
@@ -162,17 +164,27 @@ impl BlockFlow {
             state: Mutex::new((0, false)),
             room: Condvar::new(),
             limit,
+            waited: AtomicU64::new(0),
         }
     }
 
     /// Waits for room for one more block; false once stopped.
     fn enter(&self) -> bool {
         let mut s = self.state.lock().unwrap();
-        while s.0 >= self.limit && !s.1 {
-            s = self.room.wait(s).unwrap();
+        if s.0 >= self.limit && !s.1 {
+            let t = Instant::now();
+            while s.0 >= self.limit && !s.1 {
+                s = self.room.wait(s).unwrap();
+            }
+            self.waited
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         s.0 += 1;
         !s.1
+    }
+
+    fn in_flight(&self) -> usize {
+        self.state.lock().unwrap().0
     }
 
     fn leave(&self) {
@@ -194,7 +206,8 @@ impl BlockFlow {
 }
 
 /// Drops the part of a PBF already read from the page cache when the file is large next to the
-/// memory, so it does not push out the node store (which ways look up at random).
+/// memory, so it does not push out the node store (which ways look up at random) and leaves the
+/// memory to sorted records.
 struct CacheDropper {
     file: Option<std::fs::File>,
     done: u64,
@@ -205,7 +218,10 @@ impl CacheDropper {
     const STEP: u64 = 256 << 20;
 
     fn new(path: &Path, len: u64) -> Self {
-        let big = planetore_core::stats::available_memory_bytes().is_some_and(|m| len > m / 4);
+        // Sorted records stay in memory while there is room, and take about four times the PBF:
+        // from an eighth of the memory up, they fill it, and the PBF's page cache would be taken
+        // back while allocating.
+        let big = planetore_core::stats::available_memory_bytes().is_some_and(|m| len > m / 8);
         let file = (cfg!(target_os = "linux") && big)
             .then(|| std::fs::File::open(path).ok())
             .flatten();
@@ -589,6 +605,7 @@ impl OsmPbfSource {
                 // Blocks with a second stage whose result is not applied yet, in order.
                 let mut staged: VecDeque<usize> = VecDeque::new();
                 let (mut next, mut end) = (0usize, None);
+                let mut occupancy = planetore_core::stats::Occupancy::<3>::new();
                 loop {
                     while let Some((offset, value)) = firsts.remove(&next) {
                         match on_first(next, value)? {
@@ -621,6 +638,7 @@ impl OsmPbfSource {
                     if end == Some(next) && staged.is_empty() {
                         break;
                     }
+                    occupancy.set([flow.in_flight(), firsts.len(), staged.len() - seconds.len()]);
                     match rx.recv() {
                         Ok(StreamMsg::First { seq, offset, value }) => {
                             firsts.insert(seq, (offset, value));
@@ -635,6 +653,19 @@ impl OsmPbfSource {
                         Err(_) => unreachable!("this thread holds a sender"),
                     }
                 }
+                occupancy.set([0; 3]);
+                // Blocks leave the first stage in order: one slow block holds the later ones.
+                let [in_flight, held, second] = occupancy.averages();
+                log::info!(
+                    "[{}] {stage}: the reader waited {:.1}s for room ({} blocks in flight at most); \
+                     on average {in_flight:.0} blocks were in flight: {:.0} in their first stage, \
+                     {held:.0} done with it but waiting for an earlier block, {second:.0} in their \
+                     second stage",
+                    self.name,
+                    flow.waited.load(Ordering::Relaxed) as f64 / 1e9,
+                    flow.limit,
+                    (in_flight - held - second).max(0.0),
+                );
                 progress.set(file_len);
                 Ok(())
             })
@@ -754,6 +785,9 @@ impl OsmPbfSource {
             )?)
         };
         let store: OnceLock<NodeStore> = OnceLock::new();
+        // Ways look up the node store at random: memory budgets leave its page cache alone while
+        // this pass runs.
+        let mut cache_reservation = None;
         let stats = PassStats::default();
         let mut late_nodes = 0u64;
         // The packed table's encoding is done in parallel too.
@@ -818,6 +852,8 @@ impl OsmPbfSource {
                     s.file_bytes() as f64 / (1 << 20) as f64,
                     t.elapsed().as_secs_f64()
                 );
+                cache_reservation =
+                    Some(planetore_core::stats::CacheReservation::new(s.file_bytes()));
                 drop(store.set(s));
             }
             Ok(Some(Box::new(move || {
@@ -841,6 +877,8 @@ impl OsmPbfSource {
             Ok(())
         };
         self.stream_blocks(ctx, "pass 2", None, &first, on_first, on_second)?;
+        // The node store is read no more.
+        drop(cache_reservation);
         if late_nodes > 0 {
             log::warn!(
                 "[{}] {late_nodes} nodes came after ways and were ignored (is the PBF sorted?)",

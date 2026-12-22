@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, Result, bail};
 use planetore_core::geom::{Geometry, Point};
-use planetore_core::measure::{assemble_rings, intersection_area, line_sides};
+use planetore_core::measure::{IndexedRings, assemble_rings, intersection_area, line_sides};
 use planetore_core::{GeometryType, Value};
 use serde_json::Value as J;
 
@@ -127,8 +127,8 @@ enum Acc {
 #[derive(Debug, Clone, Default)]
 pub struct Final {
     pub value: Option<Value>,
-    /// reduce: rings polygons (closed rings)
-    pub rings: Vec<Vec<Point>>,
+    /// reduce: rings polygons (closed rings), indexed for the point tests of `side`
+    pub rings: IndexedRings,
 }
 
 pub struct CollectTable {
@@ -661,7 +661,7 @@ impl CollectTable {
             Geometry::Line(ls) => ls.first()?,
             _ => return None,
         };
-        let mut regions: Vec<(i64, &[Vec<Point>])> = Vec::new();
+        let mut regions: Vec<(i64, &IndexedRings)> = Vec::new();
         for m in ctx.memberships().iter().filter(|m| m.def == def) {
             let Some(id) = store.relation_id(*m) else {
                 continue;
@@ -672,7 +672,7 @@ impl CollectTable {
             if let Some(f) = frozen.get(&id.to_string())
                 && !f.rings.is_empty()
             {
-                regions.push((id, f.rings.as_slice()));
+                regions.push((id, &f.rings));
             }
         }
         let (l, r) = line_sides(&regions, line, offset / WORLD_CIRCUMFERENCE_METERS);
@@ -743,7 +743,7 @@ impl Acc {
     fn finish(self, reduce: Reduce) -> Final {
         let value = |v: Option<Value>| Final {
             value: v,
-            rings: Vec::new(),
+            rings: IndexedRings::default(),
         };
         match self {
             Acc::Empty => value((reduce == Reduce::Count).then_some(Value::Int(0))),
@@ -776,7 +776,7 @@ impl Acc {
                 let lines: Vec<Vec<Point>> = v.into_iter().flat_map(|c| c.lines).collect();
                 Final {
                     value: first,
-                    rings: assemble_rings(lines),
+                    rings: IndexedRings::new(assemble_rings(lines)),
                 }
             }
         }

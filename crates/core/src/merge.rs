@@ -581,7 +581,7 @@ where
     R: Send + 'static,
     F: Fn(T) -> R + Send + Sync + 'static,
 {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -590,9 +590,12 @@ where
         order: Vec<usize>,
         next: AtomicUsize,
         results: Vec<Mutex<Option<std::thread::Result<R>>>>,
-        /// Items not done, and the time helpers spent on items.
-        left: Mutex<(usize, Duration)>,
-        done: Condvar,
+        /// Items not done (counted without a lock: every item of a dense tile passes here, and a
+        /// shared lock was contended), and the time helpers spent on items.
+        left: AtomicUsize,
+        helped_nanos: AtomicU64,
+        /// Signals that `left` reached 0 (locked only then and by the waiting thread).
+        done: (Mutex<()>, Condvar),
         f: F,
     }
     impl<T, R, F: Fn(T) -> R> Shared<T, R, F> {
@@ -604,15 +607,17 @@ where
                 let item = self.items[i].lock().unwrap().take().expect("claimed once");
                 let t = Instant::now();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(item)));
-                let took = t.elapsed();
-                *self.results[i].lock().unwrap() = Some(r);
-                let mut left = self.left.lock().unwrap();
-                left.0 -= 1;
                 if helper {
-                    left.1 += took;
+                    self.helped_nanos
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                if left.0 == 0 {
-                    self.done.notify_all();
+                *self.results[i].lock().unwrap() = Some(r);
+                // AcqRel: the waiting thread sees every result once it sees 0.
+                if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    // Under the lock, so the waiting thread is either before its check or
+                    // already waiting.
+                    let _g = self.done.0.lock().unwrap();
+                    self.done.1.notify_all();
                 }
             }
         }
@@ -626,8 +631,9 @@ where
         order,
         next: AtomicUsize::new(0),
         results: (0..n).map(|_| Mutex::new(None)).collect(),
-        left: Mutex::new((n, Duration::ZERO)),
-        done: Condvar::new(),
+        left: AtomicUsize::new(n),
+        helped_nanos: AtomicU64::new(0),
+        done: (Mutex::new(()), Condvar::new()),
         f,
     });
     // Helpers that start after all is claimed return at once.
@@ -640,12 +646,12 @@ where
     }
     shared.work(false);
     let t = Instant::now();
-    let mut left = shared.left.lock().unwrap();
-    while left.0 > 0 {
-        left = shared.done.wait(left).unwrap();
+    let mut g = shared.done.0.lock().unwrap();
+    while shared.left.load(Ordering::Acquire) > 0 {
+        g = shared.done.1.wait(g).unwrap();
     }
-    let helped = left.1;
-    drop(left);
+    drop(g);
+    let helped = Duration::from_nanos(shared.helped_nanos.load(Ordering::Relaxed));
     crate::pipeline::credit_stage(helped, t.elapsed());
     shared
         .results

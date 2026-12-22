@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use planetore_core::geom::{PX, Point};
-use planetore_core::measure::{assemble_rings, line_sides};
+use planetore_core::measure::{IndexedRings, assemble_rings, line_sides};
 use planetore_core::merge::merge_lines_loop;
 use planetore_core::{
     ElementKind, Feature, FinishedFeature, Geometry, GeometryType, LayerId, LayerRegistry,
@@ -398,8 +398,9 @@ impl OmtLayer for Boundary {
             region_lines,
         } = std::mem::take(&mut *self.countries.lock().unwrap());
         let region_names = &self.relations().region_names;
-        // Country polygons (sets of closed rings)
-        let polygons: HashMap<i64, Vec<Vec<Point>>> = region_lines
+        // Country polygons (sets of closed rings), indexed: every country border tests points
+        // against them
+        let polygons: HashMap<i64, IndexedRings> = region_lines
             .into_iter()
             .filter_map(|(id, lines)| {
                 let rings = assemble_rings(lines);
@@ -407,7 +408,7 @@ impl OmtLayer for Boundary {
                     log::debug!("boundary: cannot form a closed polygon for relation {id}");
                     None
                 } else {
-                    Some((id, rings))
+                    Some((id, IndexedRings::new(rings)))
                 }
             })
             .collect();
@@ -470,16 +471,16 @@ impl OmtLayer for Boundary {
 
 /// Countries (relation IDs) on the left and right of a line
 fn bordering_regions(
-    polygons: &HashMap<i64, Vec<Vec<Point>>>,
+    polygons: &HashMap<i64, IndexedRings>,
     regions: &[i64],
     line: &[Point],
 ) -> (Option<i64>, Option<i64>) {
-    let valid: Vec<(i64, &[Vec<Point>])> = regions
+    let valid: Vec<(i64, &IndexedRings)> = regions
         .iter()
         .copied()
         .collect::<HashSet<_>>()
         .into_iter()
-        .filter_map(|r| polygons.get(&r).map(|g| (r, g.as_slice())))
+        .filter_map(|r| polygons.get(&r).map(|g| (r, g)))
         .collect();
     let (left, right) = line_sides(&valid, line, country_test_offset());
     if !valid.is_empty() && line.len() >= 2 && left.is_none() && right.is_none() {
@@ -528,7 +529,7 @@ mod tests {
         let rings = assemble_rings(vec![vec![a, b, c], vec![a, d, c]]);
         assert_eq!(rings.len(), 1);
         let mut polygons = HashMap::new();
-        polygons.insert(7, rings);
+        polygons.insert(7, IndexedRings::new(rings));
         // a -> b (y points down): the square is on the +y side of this line
         let (l, r) = bordering_regions(&polygons, &[7], &[a, b]);
         let inside_is_left =

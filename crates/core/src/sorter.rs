@@ -10,12 +10,16 @@
 //! and no file I/O).
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -86,13 +90,23 @@ impl RecordBuf {
 #[derive(Clone)]
 pub struct SorterSink {
     tx: SyncSender<RecordBuf>,
+    /// Nanoseconds senders waited for room in the queue ([`SortedRuns::send_wait`]).
+    waited: Arc<AtomicU64>,
 }
 
 impl SorterSink {
     pub fn send(&self, buf: RecordBuf) {
-        if !buf.is_empty() {
-            // The receiver only goes away first on error, which `finish` reports.
+        if buf.is_empty() {
+            return;
+        }
+        // The receiver only goes away first on error, which `finish` reports.
+        if let Err(TrySendError::Full(buf)) = self.tx.try_send(buf) {
+            let t = Instant::now();
             let _ = self.tx.send(buf);
+            self.waited.fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 }
@@ -154,21 +168,29 @@ impl Chunk {
         self.bufs.iter().map(|b| b.data.len()).sum::<usize>() + self.records * (SortKey::BYTES + 4)
     }
 
-    /// Block boundaries (~BLOCK_BYTES each) in the sorted index.
-    fn cuts(&self) -> Vec<usize> {
-        let mut cuts = vec![0usize];
-        let mut size = 0usize;
+    /// Block boundaries (~BLOCK_BYTES each) in the sorted index: each block's first record and
+    /// where it starts in block form, then the record count and the size of all blocks.
+    fn layout(&self) -> Vec<(usize, usize)> {
+        let mut cuts = vec![(0usize, 0usize)];
+        let (mut size, mut at) = (0usize, 0usize);
         for (i, e) in self.index.iter().enumerate() {
-            size += SortKey::BYTES + 4 + e.3 as usize;
+            let n = SortKey::BYTES + 4 + e.3 as usize;
+            size += n;
+            at += n;
             if size >= BLOCK_BYTES {
-                cuts.push(i + 1);
+                cuts.push((i + 1, at));
                 size = 0;
             }
         }
-        if *cuts.last().unwrap() != self.index.len() {
-            cuts.push(self.index.len());
+        if cuts.last().unwrap().0 != self.index.len() {
+            cuts.push((self.index.len(), at));
         }
         cuts
+    }
+
+    /// Block boundaries in the sorted index (first records, see [`Self::layout`]).
+    fn cuts(&self) -> Vec<usize> {
+        self.layout().into_iter().map(|(i, _)| i).collect()
     }
 
     /// Appends the records `from..to` of the sorted index in block form.
@@ -181,21 +203,52 @@ impl Chunk {
         }
     }
 
-    /// The sorted chunk as uncompressed blocks in memory.
-    fn to_memory(&self) -> (Vec<u8>, Vec<BlockInfo>) {
-        let cuts = self.cuts();
-        let mut data = Vec::with_capacity(self.raw_bytes());
-        let mut blocks = Vec::with_capacity(cuts.len());
-        for w in cuts.windows(2) {
-            let offset = data.len();
-            self.put_records(w[0], w[1], &mut data);
-            blocks.push(BlockInfo {
-                first_tile: self.index[w[0]].0.tile,
-                offset: offset as u64,
-                len: (data.len() - offset) as u32,
-                raw: (data.len() - offset) as u32,
-            });
+    /// Writes the records `from..to` in block form into `out`, which is exactly their size.
+    fn put_records_into(&self, from: usize, to: usize, out: &mut [MaybeUninit<u8>]) {
+        let mut at = 0;
+        let mut put = |b: &[u8]| {
+            out[at..at + b.len()].write_copy_of_slice(b);
+            at += b.len();
+        };
+        for e in &self.index[from..to] {
+            put(&e.0.to_bytes());
+            let v = self.value(e);
+            put(&(v.len() as u32).to_le_bytes());
+            put(v);
         }
+        assert_eq!(at, out.len(), "records do not fill their block");
+    }
+
+    /// The sorted chunk as uncompressed blocks in memory.
+    ///
+    /// The blocks are copied in parallel, each into its place: copied on one thread, a chunk of
+    /// planet took about as long as filling the next one, and the senders waited for the sorter.
+    fn to_memory(&self) -> (Vec<u8>, Vec<BlockInfo>) {
+        let layout = self.layout();
+        let total = layout.last().map_or(0, |&(_, at)| at);
+        let mut data: Vec<u8> = Vec::with_capacity(total);
+        let mut parts = Vec::with_capacity(layout.len());
+        let mut rest = &mut data.spare_capacity_mut()[..total];
+        for w in layout.windows(2) {
+            let (block, tail) = std::mem::take(&mut rest).split_at_mut(w[1].1 - w[0].1);
+            parts.push((w[0].0, w[1].0, block));
+            rest = tail;
+        }
+        parts
+            .into_par_iter()
+            .for_each(|(from, to, block)| self.put_records_into(from, to, block));
+        // SAFETY: the blocks cover `..total` and each was filled whole (`put_records_into` checks
+        // before returning; a panic leaves `data` empty).
+        unsafe { data.set_len(total) };
+        let blocks = layout
+            .windows(2)
+            .map(|w| BlockInfo {
+                first_tile: self.index[w[0].0].0.tile,
+                offset: w[0].1 as u64,
+                len: (w[1].1 - w[0].1) as u32,
+                raw: (w[1].1 - w[0].1) as u32,
+            })
+            .collect();
         (data, blocks)
     }
 
@@ -272,24 +325,50 @@ pub struct SortedRuns {
     /// Chunks kept in memory instead of files, and their bytes.
     pub memory_chunks: usize,
     pub memory_bytes: u64,
+    /// Time senders waited for room in the queue, all senders together (the sorter fell behind).
+    pub send_wait: Duration,
+    /// Time the sorter waited for chunks to be sorted and stored before taking the next one
+    /// (records queue up meanwhile).
+    pub writer_wait: Duration,
 }
 
 /// External sorter. Send records via `sink()` and complete the sort with `finish()`.
 pub struct Sorter {
     tx: Option<SyncSender<RecordBuf>>,
     handle: Option<JoinHandle<Result<SortedRuns>>>,
+    waited: Arc<AtomicU64>,
 }
 
 impl Sorter {
     /// `memory_limit` is the maximum size in bytes of one in-memory chunk.
-    /// Two chunks can be in memory at once: the one being written and the one being filled.
+    /// Two chunks can be in memory at once: the one being written and the one being filled (three
+    /// while the memory has room for many more, see [`writers_at_once`]).
+    ///
+    /// Each sorted chunk stays in memory while the memory has room for it ([`memory_room`]) and
+    /// goes to a file otherwise. Where the available memory is unknown (macOS), chunks of up to a
+    /// quarter of all memory stay in memory.
     pub fn new(tmp_dir: &Path, memory_limit: usize) -> Result<Self> {
-        Self::with_memory(tmp_dir, memory_limit, default_keep_bytes())
+        let keep = if crate::stats::available_memory_bytes().is_some() {
+            Keep::WhileRoom
+        } else {
+            Keep::Bytes(crate::stats::total_memory_bytes().map_or(0, |m| m / 4))
+        };
+        Self::start(tmp_dir, memory_limit, keep, None)
     }
 
     /// Like [`Self::new`], keeping sorted chunks of up to `keep` bytes in all in memory instead of
     /// writing them to files.
     pub fn with_memory(tmp_dir: &Path, memory_limit: usize, keep: u64) -> Result<Self> {
+        Self::start(tmp_dir, memory_limit, Keep::Bytes(keep), None)
+    }
+
+    /// `writers`: chunks sorted and stored at once (by default, [`writers_at_once`]).
+    fn start(
+        tmp_dir: &Path,
+        memory_limit: usize,
+        keep: Keep,
+        writers: Option<usize>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(tmp_dir)?;
         // Check up front that the directory is writable.
         drop(
@@ -303,36 +382,98 @@ impl Sorter {
         let (tx, rx) = sync_channel::<RecordBuf>(queue_len(memory_limit));
         let handle = std::thread::Builder::new()
             .name("sorter".into())
-            .spawn(move || collect(rx, dir, memory_limit.max(4 << 10), keep))?;
+            .spawn(move || collect(rx, dir, memory_limit.max(4 << 10), keep, writers))?;
         Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
+            waited: Arc::default(),
         })
     }
 
     pub fn sink(&self) -> SorterSink {
         SorterSink {
             tx: self.tx.clone().expect("sorter is finished"),
+            waited: self.waited.clone(),
         }
     }
 
     /// Call after all sinks are dropped.
     pub fn finish(mut self) -> Result<SortedRuns> {
         drop(self.tx.take());
-        self.handle
+        let mut runs = self
+            .handle
             .take()
             .unwrap()
             .join()
-            .map_err(|_| anyhow::anyhow!("sorter thread panicked"))?
+            .map_err(|_| anyhow::anyhow!("sorter thread panicked"))??;
+        runs.send_wait =
+            Duration::from_nanos(self.waited.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(runs)
     }
 }
 
-/// Bytes of sorted chunks kept in memory: a quarter of the available memory (of all memory where
-/// that is unknown, as on macOS). The rest go to files.
-fn default_keep_bytes() -> u64 {
-    crate::stats::available_memory_bytes()
-        .or_else(crate::stats::total_memory_bytes)
-        .map_or(0, |m| m / 4)
+/// Which sorted chunks stay in memory instead of going to files.
+#[derive(Debug, Clone, Copy)]
+enum Keep {
+    /// Chunks of up to this many bytes in all.
+    Bytes(u64),
+    /// Each chunk the memory has room for when it is full ([`memory_room`]).
+    WhileRoom,
+}
+
+impl Keep {
+    /// Whether a chunk of `raw` bytes stays in memory, with `kept` bytes there already.
+    fn fits(self, kept: u64, raw: u64) -> bool {
+        match self {
+            Keep::Bytes(b) => kept + raw <= b,
+            Keep::WhileRoom => memory_room().is_some_and(|room| raw <= room),
+        }
+    }
+}
+
+/// Memory that sorted chunks may still take now ([`room`]), or `None` if the available memory is
+/// unknown.
+fn memory_room() -> Option<u64> {
+    let available = crate::stats::available_memory_bytes()?;
+    let total = crate::stats::total_memory_bytes().unwrap_or(available);
+    Some(room(available, total, crate::stats::cache_reserved_bytes()))
+}
+
+/// The available memory less the page cache that files read at random need (the node store,
+/// `reserved`) and a margin for everything else that still takes memory (an eighth of all memory,
+/// at least 1 GiB). The available memory counts the page cache, which is why `reserved` comes off.
+fn room(available: u64, total: u64, reserved: u64) -> u64 {
+    available.saturating_sub(reserved + (total / 8).max(1 << 30))
+}
+
+/// Logs why the first chunk file is written (for chunk `n`, with `kept` bytes of chunks in memory).
+fn log_first_file(keep: Keep, n: usize, kept: u64) {
+    let mib = |b: u64| b as f64 / (1 << 20) as f64;
+    match keep {
+        Keep::Bytes(b) => log::info!(
+            "sort: chunk {n} goes to a file ({:.1} MiB of chunks in memory, up to {:.1} MiB allowed)",
+            mib(kept),
+            mib(b)
+        ),
+        Keep::WhileRoom => log::info!(
+            "sort: no room in memory for chunk {n}, so it goes to a file ({:.1} MiB of chunks in \
+             memory; {:.1} MiB available, {:.1} MiB of it kept for files read at random)",
+            mib(kept),
+            mib(crate::stats::available_memory_bytes().unwrap_or(0)),
+            mib(crate::stats::cache_reserved_bytes())
+        ),
+    }
+}
+
+/// Chunks that may be sorted and stored at once, for chunks of `chunk_bytes`: two while the memory
+/// has room for many more chunks, otherwise one. On planet, one at a time could not keep up with
+/// the records coming in, and a third of the threads sending them waited.
+fn writers_at_once(chunk_bytes: usize) -> usize {
+    match memory_room() {
+        // A chunk being stored in memory takes twice its size until its buffers are freed.
+        Some(room) if room >= 8 * chunk_bytes as u64 => 2,
+        _ => 1,
+    }
 }
 
 /// Approximate sender buffer size (pipeline's FLUSH_BYTES plus the features pending a send).
@@ -347,7 +488,8 @@ fn collect(
     rx: Receiver<RecordBuf>,
     dir: PathBuf,
     memory_limit: usize,
-    keep: u64,
+    keep: Keep,
+    writers_override: Option<usize>,
 ) -> Result<SortedRuns> {
     let mut chunk = Chunk::new();
     // Chunks in order: files (data comes from `indexes`) or in memory.
@@ -366,39 +508,54 @@ fn collect(
             .build()
             .context("sorter thread pool")?,
     );
-    // Sort and write chunks on another thread, overlapping with receiving.
-    let mut writer: Option<JoinHandle<Result<Stored>>> = None;
-    // Once the chunks outgrow a quarter of the memory they would fill the page cache and push out
-    // what is read at random (the node store), so each chunk is written back and dropped from the
-    // cache (they are read back only once all records are in).
-    let cache_room = crate::stats::available_memory_bytes().map_or(u64::MAX, |m| m / 4);
+    // Sort and write chunks on other threads, overlapping with receiving; oldest first, so that
+    // chunks are stored in order (files are matched to them in order).
+    let mut writers: VecDeque<JoinHandle<Result<Stored>>> = VecDeque::new();
+    let join = |w: JoinHandle<Result<Stored>>| {
+        w.join()
+            .map_err(|_| anyhow::anyhow!("chunk writer panicked"))?
+    };
+    // Chunk files would fill the page cache and push out what is read at random (the node store),
+    // so they are written back and dropped from the cache (they are read back only once all records
+    // are in): with a byte budget, once the chunks outgrow a quarter of the memory; otherwise each
+    // one, as a chunk goes to a file only when memory is short.
+    let cache_room = match keep {
+        Keep::WhileRoom => 0,
+        Keep::Bytes(_) => crate::stats::available_memory_bytes().map_or(u64::MAX, |m| m / 4),
+    };
     let mut spilled = 0u64;
     let mut dropping = false;
+    let mut writer_wait = Duration::ZERO;
     for buf in rx {
         records += buf.len() as u64;
         bytes += buf.data.len() as u64;
         chunk.add(buf);
         if chunk.bytes >= memory_limit {
-            if let Some(w) = writer.take() {
-                let done = w
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("chunk writer panicked"))??;
+            // Take the chunks already stored, and wait for room for another writer.
+            let most = writers_override
+                .unwrap_or_else(|| writers_at_once(memory_limit))
+                .max(1);
+            while writers.front().is_some_and(JoinHandle::is_finished) || writers.len() >= most {
+                let w = writers.pop_front().unwrap();
+                let t = Instant::now();
+                let done = join(w)?;
+                writer_wait += t.elapsed();
                 disk_bytes += done.disk_bytes();
                 stored.push(done);
             }
             let raw = chunk.raw_bytes() as u64;
-            if kept + raw <= keep {
+            if keep.fits(kept, raw) {
                 kept += raw;
                 // Kept chunks take memory too: later chunk files leave the page cache sooner.
                 spilled += raw;
                 let mut full = std::mem::replace(&mut chunk, Chunk::new());
                 log::debug!(
                     "keeping chunk {} in memory ({} records)",
-                    stored.len() + 1,
+                    stored.len() + writers.len() + 1,
                     full.records
                 );
                 let pool = pool.clone();
-                writer = Some(std::thread::spawn(move || {
+                writers.push_back(std::thread::spawn(move || {
                     let (data, blocks) = pool.install(|| {
                         full.sort();
                         full.to_memory()
@@ -406,6 +563,9 @@ fn collect(
                     Ok(Stored::Memory(data, blocks))
                 }));
                 continue;
+            }
+            if files.is_empty() {
+                log_first_file(keep, stored.len() + writers.len() + 1, kept);
             }
             let file = chunk_file(&dir)?;
             let out = file.try_clone()?;
@@ -426,12 +586,12 @@ fn collect(
             let mut full = std::mem::replace(&mut chunk, Chunk::new());
             log::debug!(
                 "spilling chunk {} ({} records)",
-                stored.len() + 1,
+                stored.len() + writers.len() + 1,
                 full.records
             );
             let pool = pool.clone();
             let dir = dir.clone();
-            writer = Some(std::thread::spawn(move || {
+            writers.push_back(std::thread::spawn(move || {
                 let written = pool.install(|| {
                     full.sort();
                     full.write(out).with_context(|| chunk_write_context(&dir))
@@ -444,21 +604,22 @@ fn collect(
             }));
         }
     }
-    if let Some(w) = writer.take() {
-        let done = w
-            .join()
-            .map_err(|_| anyhow::anyhow!("chunk writer panicked"))??;
+    for w in writers {
+        let done = join(w)?;
         disk_bytes += done.disk_bytes();
         stored.push(done);
     }
     pool.install(|| chunk.sort());
     let in_memory = if stored.is_empty() {
         Some(chunk)
-    } else if kept + chunk.raw_bytes() as u64 <= keep {
+    } else if keep.fits(kept, chunk.raw_bytes() as u64) {
         let (data, blocks) = pool.install(|| chunk.to_memory());
         stored.push(Stored::Memory(data, blocks));
         None
     } else {
+        if files.is_empty() {
+            log_first_file(keep, stored.len() + 1, kept);
+        }
         let file = chunk_file(&dir)?;
         let written = pool
             .install(|| chunk.write(file.try_clone()?))
@@ -497,6 +658,8 @@ fn collect(
         disk_bytes,
         memory_chunks,
         memory_bytes,
+        send_wait: Duration::ZERO,
+        writer_wait,
     })
 }
 
@@ -835,8 +998,17 @@ mod tests {
     }
 
     fn run(limit: usize, n: u64, keep: u64) -> (Vec<(SortKey, Vec<u8>)>, usize) {
+        run_with(limit, n, keep, None)
+    }
+
+    fn run_with(
+        limit: usize,
+        n: u64,
+        keep: u64,
+        writers: Option<usize>,
+    ) -> (Vec<(SortKey, Vec<u8>)>, usize) {
         let dir = tempfile::tempdir().unwrap();
-        let sorter = Sorter::with_memory(dir.path(), limit, keep).unwrap();
+        let sorter = Sorter::start(dir.path(), limit, Keep::Bytes(keep), writers).unwrap();
         std::thread::scope(|s| {
             for t in 0..4u64 {
                 let sink = sorter.sink();
@@ -949,12 +1121,52 @@ mod tests {
                 assert!((w[0].0, &w[0].1) <= (w[1].0, &w[1].1));
             }
         }
-        // Sorted chunks kept in memory (all, or the first few) read the same.
-        for keep in [u64::MAX, 3 << 20] {
-            let (out, c) = run(1 << 20, 50_000, keep);
-            assert!(c > 1);
-            assert!(out == disk);
+        // Sorted chunks kept in memory (all, or the first few) read the same, and so do chunks
+        // stored two or three at once.
+        for keep in [u64::MAX, 3 << 20, 0] {
+            for writers in [Some(1), Some(2), Some(3)] {
+                let (out, c) = run_with(1 << 20, 50_000, keep, writers);
+                assert!(c > 1);
+                assert!(out == disk, "keep {keep}, writers {writers:?}");
+            }
         }
+    }
+
+    /// Blocks copied into memory in parallel are the blocks written to files, uncompressed.
+    #[test]
+    fn memory_blocks_are_the_file_blocks() {
+        let mut chunk = Chunk::new();
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..40 {
+            let mut buf = RecordBuf::default();
+            for _ in 0..500 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let value = vec![(x % 251) as u8; (x % 1500) as usize];
+                buf.push(SortKey::new(x % 4096, 0, 0, x % 7), &value);
+            }
+            chunk.add(buf);
+        }
+        chunk.sort();
+        let cuts = chunk.cuts();
+        assert!(
+            cuts.len() > 10,
+            "expected many blocks, got {}",
+            cuts.len() - 1
+        );
+        let (data, blocks) = chunk.to_memory();
+        let mut expected = Vec::new();
+        for (w, b) in cuts.windows(2).zip(&blocks) {
+            assert_eq!(b.offset, expected.len() as u64);
+            assert_eq!(b.first_tile, chunk.index[w[0]].0.tile);
+            chunk.put_records(w[0], w[1], &mut expected);
+            assert_eq!(b.len as u64, expected.len() as u64 - b.offset);
+            assert_eq!(b.raw, b.len);
+        }
+        assert_eq!(blocks.len(), cuts.len() - 1);
+        assert!(data == expected);
+        assert_eq!(data.len(), chunk.raw_bytes());
     }
 
     #[test]
@@ -975,5 +1187,17 @@ mod tests {
         assert!(runs.memory_bytes <= 3 << 20);
         assert!(runs.disk_bytes > 0);
         assert!(runs.chunk_count() > 0);
+    }
+
+    /// Room for sorted chunks: the available memory less the page cache reserved for the node
+    /// store and a margin of an eighth of all memory (at least 1 GiB).
+    #[test]
+    fn room_leaves_the_reserved_cache_and_a_margin() {
+        const G: u64 = 1 << 30;
+        // Pass 2 of the planet on 512 GiB: 337 GiB available, the 62 GiB node store among it.
+        assert_eq!(room(337 * G, 512 * G, 62 * G), 211 * G);
+        assert_eq!(room(337 * G, 512 * G, 0), 273 * G);
+        assert_eq!(room(3 * G, 4 * G, 0), 2 * G);
+        assert_eq!(room(60 * G, 512 * G, 62 * G), 0);
     }
 }

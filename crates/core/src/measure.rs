@@ -478,6 +478,13 @@ pub fn centroid_if_convex(g: &Geometry) -> Option<Point> {
     }
 }
 
+/// Whether a ray from `p` to the right crosses the edge from `a` to `b` (one step of the even-odd
+/// rule). Only edges with one end above `p` and the other at or below it can cross.
+#[inline]
+fn ray_crosses(a: Point, b: Point, p: Point) -> bool {
+    (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
+}
+
 /// Whether a point is inside a ring (even-odd rule).
 pub fn ring_contains(ring: &[Point], p: Point) -> bool {
     let mut inside = false;
@@ -487,15 +494,212 @@ pub fn ring_contains(ring: &[Point], p: Point) -> bool {
     }
     let mut j = n - 1;
     for i in 0..n {
-        let (a, b) = (ring[i], ring[j]);
-        if (a[1] > p[1]) != (b[1] > p[1])
-            && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
-        {
+        if ray_crosses(ring[i], ring[j], p) {
             inside = !inside;
         }
         j = i;
     }
     inside
+}
+
+/// Rings prepared for many point tests ([`line_sides`] tests country polygons of millions of
+/// vertices and thousands of islands for every border way). A point is inside if it is inside any
+/// ring by the even-odd rule, exactly as [`ring_contains`] says for each ring: rings are filed by the
+/// horizontal bands their y range touches and their edges likewise, so a test looks only at the
+/// rings and edges of the band holding the point, with the same per-edge test.
+#[derive(Debug, Clone, Default)]
+pub struct IndexedRings {
+    rings: Vec<IndexedRing>,
+    /// Rings that can hold a point, by band
+    by_band: YBands,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedRing {
+    points: Vec<Point>,
+    /// Lowest and highest y of the vertices
+    y0: f64,
+    y1: f64,
+    /// Edge `i` joins `points[i]` and the point before it (the last point for `i == 0`), the pairs
+    /// [`ring_contains`] tests. Edges of equal y, which never cross a ray, are left out.
+    edges: YBands,
+}
+
+/// Items (rings, edges) filed by the horizontal bands their y ranges touch. Band numbers never
+/// decrease with y, so an item filed in the bands from its lowest to its highest y is in the band of
+/// every y in between.
+#[derive(Debug, Clone, Default)]
+struct YBands {
+    y0: f64,
+    band_height: f64,
+    /// Items of band `b`: `items[starts[b]..starts[b + 1]]` (no bands if empty)
+    starts: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl YBands {
+    const MAX_BANDS: usize = 1 << 16;
+
+    /// `ranges()` gives each item with its lowest and highest y, all within `y0..=y1` (`y0 < y1`);
+    /// `count` items, about `per_band` to a band.
+    fn new<I: Iterator<Item = (u32, f64, f64)>>(
+        y0: f64,
+        y1: f64,
+        count: usize,
+        per_band: usize,
+        ranges: impl Fn() -> I,
+    ) -> Self {
+        let mut s = Self {
+            y0,
+            band_height: 1.0,
+            starts: Vec::new(),
+            items: Vec::new(),
+        };
+        if count == 0 {
+            return s;
+        }
+        // Fewer bands while items spanning many of them would be filed too many times
+        let mut bands = (count / per_band).clamp(1, Self::MAX_BANDS);
+        loop {
+            s.band_height = (y1 - y0) / bands as f64;
+            s.starts = vec![0; bands + 1];
+            if bands == 1 {
+                break;
+            }
+            if s.band_height > 0.0 {
+                let filed: usize = ranges()
+                    .map(|(_, lo, hi)| s.band(hi) - s.band(lo) + 1)
+                    .sum();
+                if filed <= 4 * count {
+                    break;
+                }
+            }
+            bands /= 2;
+        }
+        for (_, lo, hi) in ranges() {
+            for b in s.band(lo)..=s.band(hi) {
+                s.starts[b + 1] += 1;
+            }
+        }
+        for b in 0..bands {
+            s.starts[b + 1] += s.starts[b];
+        }
+        let mut next: Vec<u32> = s.starts[..bands].to_vec();
+        s.items = vec![0; s.starts[bands] as usize];
+        for (i, lo, hi) in ranges() {
+            for b in s.band(lo)..=s.band(hi) {
+                s.items[next[b] as usize] = i;
+                next[b] += 1;
+            }
+        }
+        s
+    }
+
+    /// Band of a y, clamped to the bands
+    fn band(&self, y: f64) -> usize {
+        let last = self.starts.len() - 2;
+        let b = ((y - self.y0) / self.band_height).floor();
+        if b <= 0.0 {
+            0
+        } else if b >= last as f64 {
+            last
+        } else {
+            b as usize
+        }
+    }
+
+    /// Items whose y range may hold `y`
+    fn at(&self, y: f64) -> &[u32] {
+        if self.starts.is_empty() {
+            return &[];
+        }
+        let b = self.band(y);
+        &self.items[self.starts[b] as usize..self.starts[b + 1] as usize]
+    }
+}
+
+impl IndexedRings {
+    pub fn new(rings: Vec<Vec<Point>>) -> Self {
+        let rings: Vec<IndexedRing> = rings.into_iter().map(IndexedRing::new).collect();
+        // Rings that can hold a point (3 or more points, not flat)
+        let live = || {
+            rings
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.points.len() >= 3 && r.y0 < r.y1)
+                .map(|(i, r)| (i as u32, r.y0, r.y1))
+        };
+        let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (_, lo, hi) in live() {
+            y0 = y0.min(lo);
+            y1 = y1.max(hi);
+        }
+        let by_band = YBands::new(y0, y1, live().count(), 2, live);
+        Self { rings, by_band }
+    }
+
+    /// Number of rings
+    pub fn len(&self) -> usize {
+        self.rings.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rings.is_empty()
+    }
+
+    /// Whether `p` is inside any ring (even-odd rule; the same as [`ring_contains`] on each ring)
+    pub fn contains(&self, p: Point) -> bool {
+        self.by_band
+            .at(p[1])
+            .iter()
+            .any(|&i| self.rings[i as usize].contains(p))
+    }
+}
+
+impl IndexedRing {
+    fn new(points: Vec<Point>) -> Self {
+        let n = points.len();
+        let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in &points {
+            y0 = y0.min(p[1]);
+            y1 = y1.max(p[1]);
+        }
+        let edges = if n < 3 || y1 <= y0 {
+            YBands::default()
+        } else {
+            // Edge i with its lowest and highest y, if it can cross a ray
+            let edges = || {
+                (0..n).filter_map(|i| {
+                    let (a, b) = (points[i], points[if i == 0 { n - 1 } else { i - 1 }]);
+                    (a[1] != b[1]).then(|| (i as u32, a[1].min(b[1]), a[1].max(b[1])))
+                })
+            };
+            YBands::new(y0, y1, n, 8, edges)
+        };
+        Self {
+            points,
+            y0,
+            y1,
+            edges,
+        }
+    }
+
+    fn contains(&self, p: Point) -> bool {
+        // An edge can cross the ray only if one end is above p and the other at or below it
+        if !(p[1] >= self.y0 && p[1] < self.y1) {
+            return false;
+        }
+        let n = self.points.len();
+        let mut inside = false;
+        for &i in self.edges.at(p[1]) {
+            let i = i as usize;
+            let j = if i == 0 { n - 1 } else { i - 1 };
+            if ray_crosses(self.points[i], self.points[j], p) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
 }
 
 /// Whether a point is inside a polygon (first ring outer, the rest holes).
@@ -575,7 +779,7 @@ pub fn point_along_offset(line: &[Point], ratio: f64, offset: f64) -> Point {
 /// polygons (inside if inside any ring); the most frequent hit wins (ties: smaller key). The one
 /// chosen for the right is excluded from the left candidates. Returns `(left, right)`.
 pub fn line_sides<K: Copy + Ord + std::hash::Hash>(
-    regions: &[(K, &[Vec<Point>])],
+    regions: &[(K, &IndexedRings)],
     line: &[Point],
     offset: f64,
 ) -> (Option<K>, Option<K>) {
@@ -583,7 +787,6 @@ pub fn line_sides<K: Copy + Ord + std::hash::Hash>(
     if regions.is_empty() || line.len() < 2 {
         return (None, None);
     }
-    let inside = |rings: &[Vec<Point>], p: Point| rings.iter().any(|r| ring_contains(r, p));
     let mut rights = Vec::new();
     let mut lefts = Vec::new();
     let steps = 10;
@@ -592,9 +795,9 @@ pub fn line_sides<K: Copy + Ord + std::hash::Hash>(
         let right = point_along_offset(line, ratio, offset);
         let left = point_along_offset(line, ratio, -offset);
         for &(k, rings) in regions {
-            if inside(rings, right) {
+            if rings.contains(right) {
                 rights.push(k);
-            } else if inside(rings, left) {
+            } else if rings.contains(left) {
                 lefts.push(k);
             }
         }
@@ -846,7 +1049,8 @@ mod tests {
         assert_eq!(rings.len(), 1);
         assert_eq!(rings[0].len(), 5);
         // Square on the +y side of line a -> b (y points down).
-        let regions = [(7i64, rings.as_slice())];
+        let square = IndexedRings::new(rings);
+        let regions = [(7i64, &square)];
         let (l, r) = line_sides(&regions, &[a, b], 1e-3);
         let inside_is_left = point_along_offset(&[a, b], 0.5, -1e-3)[1] > 0.0;
         assert_eq!(
@@ -858,10 +1062,87 @@ mod tests {
             }
         );
         // Two identical polygons: the smaller key wins.
-        let regions = [(9i64, rings.as_slice()), (3i64, rings.as_slice())];
+        let regions = [(9i64, &square), (3i64, &square)];
         let (l, r) = line_sides(&regions, &[a, b], 1e-3);
         assert_eq!(l.or(r), Some(3));
         assert_eq!(line_sides::<i64>(&[], &[a, b], 1e-3), (None, None));
+    }
+
+    /// The banded index says what testing every ring with `ring_contains` says, also for points on
+    /// vertices and edges, horizontal edges, unclosed and degenerate rings, and edges spanning many
+    /// bands.
+    #[test]
+    fn indexed_rings_match_ring_contains() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut cases: Vec<Vec<Vec<Point>>> = Vec::new();
+        // Star-shaped rings of many vertices, closed and not
+        for &n in &[3usize, 10, 100, 5000] {
+            for closed in [true, false] {
+                let mut ring: Vec<Point> = (0..n)
+                    .map(|i| {
+                        let t = i as f64 / n as f64 * std::f64::consts::TAU;
+                        let r = 0.5 + rnd();
+                        [r * t.cos(), r * t.sin()]
+                    })
+                    .collect();
+                if closed {
+                    ring.push(ring[0]);
+                }
+                cases.push(vec![ring]);
+            }
+        }
+        // Vertices on a coarse grid: horizontal edges, points exactly on vertices and edges
+        let grid: Vec<Point> = (0..400)
+            .map(|_| [(rnd() * 8.0).floor(), (rnd() * 8.0).floor()])
+            .collect();
+        cases.push(vec![grid.clone()]);
+        // A comb whose teeth span the whole height (fewer bands), with a second, overlapping ring
+        let mut comb = vec![[0.0, 0.0]];
+        for i in 0..2000 {
+            let x = i as f64;
+            comb.extend([[x, 10.0], [x + 0.5, 10.0], [x + 0.5, 0.5], [x + 1.0, 0.5]]);
+        }
+        comb.push([2000.0, 0.0]);
+        comb.push([0.0, 0.0]);
+        cases.push(vec![comb, square(100.0, 2.0, 50.0)]);
+        // Degenerate rings
+        cases.push(vec![vec![[0.0, 0.0], [1.0, 1.0]]]);
+        cases.push(vec![vec![[0.0, 1.0], [1.0, 1.0], [2.0, 1.0], [0.0, 1.0]]]);
+        cases.push(vec![vec![[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [0.0, 0.0]]]);
+        cases.push(Vec::new());
+        for rings in cases {
+            let indexed = IndexedRings::new(rings.clone());
+            let all: Vec<Point> = rings.iter().flatten().copied().collect();
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for p in &all {
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            let mut points: Vec<Point> = all.clone();
+            for w in all.windows(2) {
+                points.push([(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0]);
+                points.push([w[0][0] + rnd() * (w[1][0] - w[0][0]), w[1][1]]);
+            }
+            if lo[0].is_finite() {
+                for _ in 0..5000 {
+                    let r = |l: f64, h: f64, u: f64| l - 1.0 + u * (h - l + 2.0);
+                    points.push([r(lo[0], hi[0], rnd()), r(lo[1], hi[1], rnd())]);
+                }
+            }
+            points.push([0.5, 0.5]);
+            for p in points {
+                let want = rings.iter().any(|r| ring_contains(r, p));
+                assert_eq!(indexed.contains(p), want, "{p:?} in {} rings", rings.len());
+            }
+        }
     }
 
     #[test]

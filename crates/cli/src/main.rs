@@ -680,16 +680,23 @@ struct BuildArgs {
     /// Directory for temporary files (local NVMe recommended)
     #[arg(long, default_value_os_t = std::env::temp_dir())]
     tmp_dir: PathBuf,
-    /// Size of one external sort chunk (e.g. 512M, 2G, 1.5GiB). About twice this is held in memory.
+    /// Size of one external sort chunk (e.g. 512M, 2G, 1.5GiB). About twice this is held in memory
+    /// (three times while the memory has room for many more).
     /// `auto` uses 1/8 of free memory (64M to 1G)
     #[arg(long, default_value = "auto", value_parser = parse_chunk_size)]
     sort_chunk_size: usize,
     /// Sorted chunks kept in memory instead of temporary files, in all (e.g. 8G; 0 writes every
-    /// chunk to a file). `auto` keeps up to a quarter of the available memory (of all memory where
-    /// that is unknown)
+    /// chunk to a file). `auto` keeps each chunk while the available memory, less the node store's
+    /// page cache and an eighth of all memory, has room for it (where the available memory is
+    /// unknown, as on macOS, up to a quarter of all memory)
     #[arg(long, default_value = "auto", value_parser = parse_memory_size)]
     // Spelled out so that clap takes the parser's `Option` as the value (`auto` is `None`).
     sort_memory: std::option::Option<u64>,
+    /// Records of tile batches read ahead of writing, in all (e.g. 4G). Tiles are written in order,
+    /// so more lets threads run further past a slow tile, holding more in memory. `auto` is 16 MiB
+    /// per thread, at least 256 MiB
+    #[arg(long, default_value = "auto", value_parser = parse_memory_size)]
+    encode_memory: std::option::Option<u64>,
     /// Number of threads (default: number of CPUs)
     #[arg(long)]
     threads: Option<usize>,
@@ -2340,6 +2347,7 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
         tmp_dir: args.tmp_dir.clone(),
         sort_chunk_bytes: args.sort_chunk_size,
         sort_memory_bytes: args.sort_memory,
+        encode_memory_bytes: args.encode_memory,
         name: schema.name.clone(),
         description: schema.description.clone(),
         attribution: schema.attribution.clone(),
@@ -2385,6 +2393,8 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
             "features": stats.features,
             "records": stats.records,
             "sort_disk_bytes": stats.sort_disk_bytes,
+            "sort_send_wait_seconds": stats.sort_send_wait.as_secs_f64(),
+            "sort_writer_wait_seconds": stats.sort_writer_wait.as_secs_f64(),
             "tiles": stats.tiles,
             "tile_contents": stats.tile_contents,
             "output_bytes": stats.output_bytes,
@@ -2413,7 +2423,27 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
                 "ranges": stats.encode_loop.ranges,
                 "write": stats.encode_loop.write.as_secs_f64(),
                 "waiting_for_encode": stats.encode_loop.waiting_for_encode.as_secs_f64(),
+                "waiting_for_room": stats.encode_loop.waiting_for_room.as_secs_f64(),
             },
+            "encode_loop_full": {
+                "bytes": stats.encode_loop.full_of_bytes,
+                "batches": stats.encode_loop.full_of_batches,
+            },
+            "encode_in_flight": {
+                "limit_bytes": stats.encode_loop.limit.0,
+                "limit_batches": stats.encode_loop.limit.1,
+                "bytes": stats.encode_loop.in_flight.bytes,
+                "batches": stats.encode_loop.in_flight.batches,
+                "encoded_bytes": stats.encode_loop.done.bytes,
+                "encoded_batches": stats.encode_loop.done.batches,
+            },
+            "slowest_batches": stats.slowest_batches.iter().map(|b| serde_json::json!({
+                "first_tile": format!("{}/{}/{}", b.first.z, b.first.x, b.first.y),
+                "tiles": b.tiles,
+                "bytes": b.bytes,
+                "start_seconds": b.start.as_secs_f64(),
+                "seconds": b.took.as_secs_f64(),
+            })).collect::<Vec<_>>(),
             "encode_cpu_seconds": {
                 "decode": a.decode.as_secs_f64(),
                 "tile_postprocess": a.tile.as_secs_f64(),
