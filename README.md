@@ -231,6 +231,7 @@ examples/
   openmaptiles-plugin/  OpenMapTiles as a Rust plugin (planetore-openmaptiles)
   wasm-plugin/          a WASM plugin (outside the workspace)
 scripts/                fixture generators, release archives, THIRD-PARTY-LICENSES.txt generator
+  bench/                planet benchmarks against Planetiler on EC2
 ```
 
 ## License and credits

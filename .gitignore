@@ -8,3 +8,4 @@ __pycache__/
 /THIRD-PARTY-LICENSES.txt
 *.osm.pbf
 !/tests/**/*.osm.pbf
+/bench-results/
