@@ -31,7 +31,7 @@ use anyhow::{Result, anyhow, bail};
 use planetore_core::{ElementKind, Geometry, Value};
 use serde_json::Value as J;
 
-use crate::calc::{Calc, Ctx, TagKey, calc_source, truthy};
+use crate::calc::{Calc, Ctx, TagKey, ValueSet, calc_source, truthy};
 use crate::collect::CollectTable;
 
 use crate::spatial::{Row, SpatialIndex};
@@ -509,7 +509,7 @@ impl<'a> IntoIterator for &'a Joins {
 pub enum TagMatch {
     Present,
     Absent,
-    In(Vec<String>),
+    In(ValueSet),
 }
 
 /// Condition usable for indexing: a tag key and candidate values (`None`: key present suffices)
@@ -610,17 +610,17 @@ impl Filter {
         Ok(match v {
             J::Bool(true) => TagMatch::Present,
             J::Bool(false) | J::Null => TagMatch::Absent,
-            J::Array(items) => TagMatch::In(
+            J::Array(items) => TagMatch::In(ValueSet::new(
                 items
                     .iter()
                     .map(|i| {
                         scalar_string(i).ok_or_else(|| anyhow!("bad value {i} for tag '{key}'"))
                     })
                     .collect::<Result<_>>()?,
-            ),
-            other => TagMatch::In(vec![
+            )),
+            other => TagMatch::In(ValueSet::new(vec![
                 scalar_string(other).ok_or_else(|| anyhow!("bad value {other} for tag '{key}'"))?,
-            ]),
+            ])),
         })
     }
 
@@ -634,7 +634,7 @@ impl Filter {
                 match m {
                     TagMatch::Present => v.is_some(),
                     TagMatch::Absent => v.is_none(),
-                    TagMatch::In(vals) => v.is_some_and(|v| vals.iter().any(|x| *x == *v)),
+                    TagMatch::In(vals) => v.is_some_and(|v| vals.has(&v)),
                 }
             }
             Filter::Calc(c) => truthy(&c.eval(ctx)),
@@ -683,6 +683,15 @@ impl Filter {
         match self {
             Filter::All(fs) | Filter::Any(fs) => fs.iter().for_each(|x| x.visit_calcs(f)),
             Filter::Not(x) => x.visit_calcs(f),
+            Filter::Tag(..) => {}
+            Filter::Calc(c) => f(c),
+        }
+    }
+
+    pub(crate) fn visit_calcs_mut(&mut self, f: &mut dyn FnMut(&mut Calc)) {
+        match self {
+            Filter::All(fs) | Filter::Any(fs) => fs.iter_mut().for_each(|x| x.visit_calcs_mut(f)),
+            Filter::Not(x) => x.visit_calcs_mut(f),
             Filter::Tag(..) => {}
             Filter::Calc(c) => f(c),
         }
@@ -1197,6 +1206,25 @@ impl Expr {
             Expr::Typed(e, _) => e.visit(f),
             Expr::Join(_, on, _) => on.visit(f),
             _ => {}
+        }
+    }
+}
+
+impl Expr {
+    /// Visits every `${...}`, including those in conditions
+    pub(crate) fn visit_calcs_mut(&mut self, f: &mut dyn FnMut(&mut Calc)) {
+        match self {
+            Expr::Null | Expr::Const(_) | Expr::Tag(_) => {}
+            Expr::Coalesce(es) => es.iter_mut().for_each(|e| e.visit_calcs_mut(f)),
+            Expr::Match(cases, d, _) => {
+                for (w, e) in cases {
+                    w.visit_calcs_mut(f);
+                    e.visit_calcs_mut(f);
+                }
+                d.visit_calcs_mut(f);
+            }
+            Expr::Typed(e, _) | Expr::Join(_, e, _) => e.visit_calcs_mut(f),
+            Expr::Calc(c) => f(c),
         }
     }
 }

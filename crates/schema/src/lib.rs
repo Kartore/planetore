@@ -2648,6 +2648,33 @@ impl Rule {
         out
     }
 
+    /// Visits the `${...}` evaluated per feature
+    fn visit_calcs_mut(&mut self, f: &mut dyn FnMut(&mut calc::Calc)) {
+        for w in [&mut self.include, &mut self.exclude, &mut self.defer]
+            .into_iter()
+            .flatten()
+        {
+            w.visit_calcs_mut(f);
+        }
+        self.min_zoom.visit_calcs_mut(f);
+        for e in [&mut self.max_zoom_expr, &mut self.sort_key, &mut self.id]
+            .into_iter()
+            .flatten()
+        {
+            e.visit_calcs_mut(f);
+        }
+        if let Some(e) = self.names.as_mut().and_then(|n| n.name.as_mut()) {
+            e.visit_calcs_mut(f);
+        }
+        if let Some(g) = &mut self.geometry_from {
+            g.on.visit_calcs_mut(f);
+        }
+        for a in &mut self.attributes {
+            a.value.visit_calcs_mut(f);
+            a.min_zoom.visit_calcs_mut(f);
+        }
+    }
+
     fn exprs(&self) -> impl Iterator<Item = &Expr> {
         [
             Some(&self.min_zoom),
@@ -4223,7 +4250,14 @@ impl Deferred {
 }
 
 impl SchemaPlugin {
-    pub fn new(rules: Vec<Rule>) -> Self {
+    pub fn new(mut rules: Vec<Rule>) -> Self {
+        let mut memos = calc::Memos::default();
+        for r in &mut rules {
+            r.visit_calcs_mut(&mut |c| memos.count(c));
+        }
+        for r in &mut rules {
+            r.visit_calcs_mut(&mut |c| memos.apply(c));
+        }
         let mut index: planetore_core::fasthash::HashMap<String, TagIndex> = Default::default();
         for (i, r) in rules.iter().enumerate() {
             for s in &r.sources {
