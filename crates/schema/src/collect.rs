@@ -32,7 +32,7 @@
 //!   smallest feature ID).
 //! - All results are independent of read order (sum adds in fixed point).
 
-use planetore_core::fasthash::HashMap;
+use planetore_core::fasthash::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, Result, bail};
@@ -141,6 +141,9 @@ pub struct CollectTable {
     pub reduce: Reduce,
     keys_from: Option<KeysFrom>,
     state: RwLock<HashMap<String, Mutex<Acc>>>,
+    /// `each: vertices`: the registered keys that are coordinates, as bits. Nearly all vertices are
+    /// none of them, which this tells without writing a key per vertex
+    coords: RwLock<HashSet<[u64; 2]>>,
     frozen: OnceLock<HashMap<String, Final>>,
 }
 
@@ -174,6 +177,15 @@ fn string_list(v: &J) -> Result<Vec<String>> {
 /// Coordinate key (the same for `$coord` and `each: vertices`)
 pub fn coord_key(p: Point) -> String {
     format!("{:016x}{:016x}", p[0].to_bits(), p[1].to_bits())
+}
+
+/// Bits of the coordinates [`coord_key`] wrote (`None` for other strings)
+fn coord_bits(key: &str) -> Option<[u64; 2]> {
+    if key.len() != 32 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let half = |r| u64::from_str_radix(&key[r], 16).ok();
+    Some([half(0..16)?, half(16..32)?])
 }
 
 fn num(v: &Value) -> Option<f64> {
@@ -355,6 +367,7 @@ impl CollectTable {
             reduce,
             keys_from,
             state: RwLock::new(HashMap::default()),
+            coords: RwLock::new(HashSet::default()),
             frozen: OnceLock::new(),
         })
     }
@@ -447,6 +460,11 @@ impl CollectTable {
         if self.state.read().unwrap().contains_key(&key) {
             return;
         }
+        if matches!(self.each, Each::Vertices)
+            && let Some(c) = coord_bits(&key)
+        {
+            self.coords.write().unwrap().insert(c);
+        }
         self.state
             .write()
             .unwrap()
@@ -468,9 +486,9 @@ impl CollectTable {
                 }
             }
             Each::Vertices => {
-                let Some(c) = self.contribution(ctx) else {
+                if self.coords.read().unwrap().is_empty() {
                     return;
-                };
+                }
                 let g = if ctx.f.can_be(GeometryType::Line) {
                     ctx.geometry(GeometryType::Line)
                 } else if ctx.f.can_be(GeometryType::Polygon) {
@@ -478,10 +496,27 @@ impl CollectTable {
                 } else {
                     None
                 };
+                let coords = self.coords.read().unwrap();
+                let registered = |p: &&Point| coords.contains(&p.map(f64::to_bits));
                 let points: Vec<Point> = match g {
-                    Some(Geometry::Line(ls)) => ls.iter().flatten().copied().collect(),
-                    Some(Geometry::Polygon(ps)) => ps.iter().flatten().flatten().copied().collect(),
+                    Some(Geometry::Line(ls)) => {
+                        ls.iter().flatten().filter(registered).copied().collect()
+                    }
+                    Some(Geometry::Polygon(ps)) => ps
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .filter(registered)
+                        .copied()
+                        .collect(),
                     _ => return,
+                };
+                drop(coords);
+                if points.is_empty() {
+                    return;
+                }
+                let Some(c) = self.contribution(ctx) else {
+                    return;
                 };
                 let state = self.state.read().unwrap();
                 for p in points {

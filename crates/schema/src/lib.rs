@@ -2481,7 +2481,9 @@ fn parse_geometry_from(v: &J, joins: &Joins) -> Result<GeometryFrom> {
             }
             "on" => {
                 on = Some(match x {
-                    J::String(t) if calc::calc_source(t).is_none() => Expr::Tag(t.clone()),
+                    J::String(t) if calc::calc_source(t).is_none() => {
+                        Expr::Tag(calc::TagKey::new(t))
+                    }
                     other => Expr::parse_with(other, joins)?,
                 })
             }
@@ -4089,7 +4091,7 @@ fn parse_names(v: &J, joins: &Joins) -> Result<NamesRule> {
 pub struct TagIndex {
     /// Rules whose required tags could not be extracted (always tried)
     always: Vec<usize>,
-    by_key: HashMap<String, KeyIndex>,
+    by_key: planetore_core::fasthash::HashMap<String, KeyIndex>,
 }
 
 #[derive(Debug, Default)]
@@ -4097,7 +4099,7 @@ struct KeyIndex {
     /// Candidates if the key is present
     any: Vec<usize>,
     /// Candidates by key and value
-    by_value: HashMap<String, Vec<usize>>,
+    by_value: planetore_core::fasthash::HashMap<String, Vec<usize>>,
 }
 
 impl TagIndex {
@@ -4139,7 +4141,7 @@ impl TagIndex {
 /// Plugin that featurizes with the schema rules
 pub struct SchemaPlugin {
     rules: Vec<Rule>,
-    index: HashMap<String, TagIndex>,
+    index: planetore_core::fasthash::HashMap<String, TagIndex>,
     postprocess: BTreeMap<String, LayerPostprocess>,
     relations: Option<Arc<RelationStore>>,
     /// Layers of this schema (`_` temporary attributes are removed after post-processing)
@@ -4222,7 +4224,7 @@ impl Deferred {
 
 impl SchemaPlugin {
     pub fn new(rules: Vec<Rule>) -> Self {
-        let mut index: HashMap<String, TagIndex> = HashMap::new();
+        let mut index: planetore_core::fasthash::HashMap<String, TagIndex> = Default::default();
         for (i, r) in rules.iter().enumerate() {
             for s in &r.sources {
                 index.entry(s.clone()).or_default().add(i, r);

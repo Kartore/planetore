@@ -31,7 +31,7 @@ use anyhow::{Result, anyhow, bail};
 use planetore_core::{ElementKind, Geometry, Value};
 use serde_json::Value as J;
 
-use crate::calc::{Calc, Ctx, calc_source, truthy};
+use crate::calc::{Calc, Ctx, TagKey, calc_source, truthy};
 use crate::collect::CollectTable;
 
 use crate::spatial::{Row, SpatialIndex};
@@ -520,18 +520,18 @@ pub enum Filter {
     All(Vec<Filter>),
     Any(Vec<Filter>),
     Not(Box<Filter>),
-    Tag(String, TagMatch),
+    Tag(TagKey, TagMatch),
     /// `${...}` expression (holds if truthy)
     Calc(Calc),
 }
 
 /// Tag value; names starting with `$` are feature properties
-fn lookup<'a>(ctx: &Ctx<'_, 'a>, key: &str) -> Option<std::borrow::Cow<'a, str>> {
+fn lookup<'a>(ctx: &Ctx<'_, 'a>, key: &TagKey) -> Option<std::borrow::Cow<'a, str>> {
     use std::borrow::Cow;
     if !key.starts_with('$') {
-        return ctx.f.tag(key).map(Cow::Borrowed);
+        return ctx.tag(key).map(Cow::Borrowed);
     }
-    match key {
+    match &**key {
         "$source_layer" => ctx.f.source_layer.map(Cow::Borrowed),
         "$source" => Some(Cow::Borrowed(ctx.f.source)),
         "$id" => Some(Cow::Owned(ctx.f.id.to_string())),
@@ -580,7 +580,7 @@ impl Filter {
                         "not" => Filter::Not(Box::new(Filter::parse_with(v, joins)?)),
                         key => {
                             check_key(key)?;
-                            Filter::Tag(key.to_string(), Self::parse_tag_match(key, v)?)
+                            Filter::Tag(TagKey::new(key), Self::parse_tag_match(key, v)?)
                         }
                     });
                 }
@@ -674,7 +674,7 @@ impl Filter {
             Filter::All(fs) | Filter::Any(fs) => fs.iter().for_each(|x| x.visit_tags(out)),
             Filter::Not(x) => x.visit_tags(out),
             Filter::Tag(k, _) if k.starts_with('$') => {}
-            Filter::Tag(k, _) => out.push(k.clone()),
+            Filter::Tag(k, _) => out.push(k.to_string()),
             Filter::Calc(c) => out.extend(c.tag_names()),
         }
     }
@@ -703,6 +703,90 @@ impl Filter {
             }),
             _ => None,
         }
+    }
+}
+
+impl Filter {
+    /// Values of tag `key` this condition can hold for (`None` if it can hold for others)
+    fn values_of(&self, key: &str) -> Option<Vec<&str>> {
+        match self {
+            Filter::Tag(k, TagMatch::In(v)) if **k == *key => {
+                Some(v.iter().map(String::as_str).collect())
+            }
+            Filter::All(fs) => fs.iter().find_map(|f| f.values_of(key)),
+            Filter::Any(fs) => fs.iter().try_fold(Vec::new(), |mut out, f| {
+                out.extend(f.values_of(key)?);
+                Some(out)
+            }),
+            _ => None,
+        }
+    }
+
+    /// Tags compared with values, other than under `not`
+    fn compared_tags<'a>(&'a self, out: &mut Vec<&'a TagKey>) {
+        match self {
+            Filter::Tag(k, TagMatch::In(_)) if !k.starts_with('$') => out.push(k),
+            Filter::All(fs) | Filter::Any(fs) => fs.iter().for_each(|f| f.compared_tags(out)),
+            _ => {}
+        }
+    }
+}
+
+/// Cases of a `match` worth trying, by the value of the tag most cases compare (long matches such
+/// as road classes compare one tag in every case)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dispatch {
+    key: TagKey,
+    /// Case indices by value, ascending, including `other`
+    by_value: planetore_core::fasthash::HashMap<String, Vec<u32>>,
+    /// Cases that may hold for any other value or without the tag
+    other: Vec<u32>,
+}
+
+impl Dispatch {
+    /// `None` when too few cases compare the same tag
+    fn new(cases: &[(Filter, Expr)]) -> Option<Self> {
+        const MIN_CASES: usize = 4;
+        let mut keys = Vec::new();
+        cases.iter().for_each(|(w, _)| w.compared_tags(&mut keys));
+        let covered = |k: &TagKey| {
+            cases
+                .iter()
+                .filter(|(w, _)| w.values_of(k).is_some())
+                .count()
+        };
+        let key = keys.into_iter().max_by_key(|k| covered(k))?.clone();
+        if covered(&key) < MIN_CASES {
+            return None;
+        }
+        let values: Vec<Option<Vec<&str>>> = cases.iter().map(|(w, _)| w.values_of(&key)).collect();
+        let cases_for = |v: Option<&str>| -> Vec<u32> {
+            (0u32..)
+                .zip(&values)
+                .filter(|(_, vs)| match (vs, v) {
+                    (None, _) => true,
+                    (Some(vs), Some(v)) => vs.contains(&v),
+                    (Some(_), None) => false,
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        Some(Self {
+            by_value: values
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|v| (v.to_string(), cases_for(Some(v))))
+                .collect(),
+            other: cases_for(None),
+            key,
+        })
+    }
+
+    fn candidates(&self, ctx: &Ctx<'_, '_>) -> &[u32] {
+        ctx.tag(&self.key)
+            .and_then(|v| self.by_value.get(v))
+            .unwrap_or(&self.other)
     }
 }
 
@@ -797,9 +881,10 @@ pub fn key_string(v: Value) -> String {
 pub enum Expr {
     Null,
     Const(Value),
-    Tag(String),
+    Tag(TagKey),
     Coalesce(Vec<Expr>),
-    Match(Vec<(Filter, Expr)>, Box<Expr>),
+    /// Cases, default, and which cases to try by a tag's value
+    Match(Vec<(Filter, Expr)>, Box<Expr>, Option<Box<Dispatch>>),
     Typed(Box<Expr>, ValueType),
     /// Table lookup (table, key expression, column)
     Join(Arc<JoinTable>, Box<Expr>, String),
@@ -851,7 +936,7 @@ impl Expr {
                 "tag" => {
                     let t = x.as_str().ok_or_else(|| anyhow!("tag must be a string"))?;
                     check_key(t)?;
-                    set(Expr::Tag(t.to_string()))?
+                    set(Expr::Tag(TagKey::new(t)))?
                 }
                 "value" => set(Expr::parse_with(x, joins)?)?,
                 "coalesce" => {
@@ -893,7 +978,8 @@ impl Expr {
                         .map(|d| Expr::parse_with(d, joins))
                         .transpose()?
                         .unwrap_or(Expr::Null);
-                    set(Expr::Match(cases, Box::new(default)))?
+                    let dispatch = Dispatch::new(&cases).map(Box::new);
+                    set(Expr::Match(cases, Box::new(default), dispatch))?
                 }
                 "join" => {
                     let name = x
@@ -908,7 +994,7 @@ impl Expr {
                     })?;
                     let on = match map.get("on") {
                         // A string is a tag name
-                        Some(J::String(tag)) => Expr::Tag(tag.clone()),
+                        Some(J::String(tag)) => Expr::Tag(TagKey::new(tag)),
                         Some(e) => Expr::parse_with(e, joins)?,
                         None => bail!("join needs 'on' (the tag or value to look up)"),
                     };
@@ -951,12 +1037,16 @@ impl Expr {
             Expr::Const(v) => Some(v.clone()),
             Expr::Tag(k) => lookup(ctx, k).map(|v| Value::from(v.as_ref())),
             Expr::Coalesce(es) => es.iter().find_map(|e| e.eval(ctx)),
-            Expr::Match(cases, default) => cases
-                .iter()
-                .find(|(w, _)| w.matches(ctx))
-                .map(|(_, e)| e)
-                .unwrap_or(default)
-                .eval(ctx),
+            Expr::Match(cases, default, dispatch) => match dispatch {
+                Some(d) => d
+                    .candidates(ctx)
+                    .iter()
+                    .map(|&i| &cases[i as usize])
+                    .find(|(w, _)| w.matches(ctx)),
+                None => cases.iter().find(|(w, _)| w.matches(ctx)),
+            }
+            .map_or(&**default, |(_, e)| e)
+            .eval(ctx),
             Expr::Typed(e, t) => e.eval(ctx).and_then(|v| convert(v, *t)),
             Expr::Calc(c) => c.eval(ctx),
             Expr::Join(table, on, field) => {
@@ -999,7 +1089,7 @@ impl Expr {
                 }
                 Some(out)
             }
-            Expr::Match(cases, d) => {
+            Expr::Match(cases, d, _) => {
                 let mut out = d.constants()?;
                 for (_, e) in cases {
                     out.extend(e.constants()?);
@@ -1020,7 +1110,7 @@ impl Expr {
         match self {
             Expr::Typed(_, t) => t.field_type(),
             Expr::Const(v) => v.type_name(),
-            Expr::Match(cases, d) => cases
+            Expr::Match(cases, d, _) => cases
                 .iter()
                 .map(|(_, e)| e)
                 .chain(std::iter::once(d.as_ref()))
@@ -1038,7 +1128,7 @@ impl Expr {
         let mut out = Vec::new();
         self.visit(&mut |e| match e {
             Expr::Calc(c) => out.extend(c.relation_names()),
-            Expr::Match(cases, _) => {
+            Expr::Match(cases, _, _) => {
                 for (w, _) in cases {
                     out.extend(w.relation_names());
                 }
@@ -1054,9 +1144,9 @@ impl Expr {
     pub fn tag_names(&self) -> Vec<String> {
         let mut out = Vec::new();
         self.visit(&mut |e| match e {
-            Expr::Tag(k) => out.push(k.clone()),
+            Expr::Tag(k) => out.push(k.to_string()),
             Expr::Calc(c) => out.extend(c.tag_names()),
-            Expr::Match(cases, _) => {
+            Expr::Match(cases, _, _) => {
                 for (w, _) in cases {
                     out.extend(w.tag_names());
                 }
@@ -1073,7 +1163,7 @@ impl Expr {
         let mut used = false;
         self.visit(&mut |e| match e {
             Expr::Calc(c) => used |= c.uses_wikidata(),
-            Expr::Match(cases, _) => used |= cases.iter().any(|(w, _)| w.uses_wikidata()),
+            Expr::Match(cases, _, _) => used |= cases.iter().any(|(w, _)| w.uses_wikidata()),
             _ => {}
         });
         used
@@ -1084,7 +1174,7 @@ impl Expr {
         let mut out = Vec::new();
         self.visit(&mut |e| match e {
             Expr::Calc(c) => out.extend(c.collect_names()),
-            Expr::Match(cases, _) => {
+            Expr::Match(cases, _, _) => {
                 for (w, _) in cases {
                     out.extend(w.collect_names());
                 }
@@ -1100,7 +1190,7 @@ impl Expr {
         f(self);
         match self {
             Expr::Coalesce(es) => es.iter().for_each(|e| e.visit(f)),
-            Expr::Match(cases, d) => {
+            Expr::Match(cases, d, _) => {
                 cases.iter().for_each(|(_, e)| e.visit(f));
                 d.visit(f);
             }

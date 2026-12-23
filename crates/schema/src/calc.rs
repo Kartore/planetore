@@ -38,10 +38,50 @@ const WORLD_CIRCUMFERENCE_METERS: f64 = 40_075_016.685_578_49;
 // ---------------------------------------------------------------------------
 // Context
 
+/// Tag name in a condition or expression, with its bit in [`Ctx`]'s mask of the tags present.
+/// Most lookups are for tags the feature does not have; the mask answers them without comparing
+/// names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagKey {
+    name: Box<str>,
+    bit: u64,
+}
+
+impl TagKey {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            bit: tag_bit(name),
+        }
+    }
+}
+
+impl std::ops::Deref for TagKey {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+/// One of 64 bits, from the length and three bytes of a tag name
+fn tag_bit(name: &str) -> u64 {
+    let b = name.as_bytes();
+    let Some(&last) = b.last() else {
+        return 1;
+    };
+    let h = u64::from(b[0])
+        | u64::from(b[b.len() / 2]) << 8
+        | u64::from(last) << 16
+        | (b.len() as u64) << 24;
+    1 << (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
+
 /// Context for evaluating expressions on one input feature. Geometries and relation memberships
 /// are computed lazily.
 pub struct Ctx<'r, 'a> {
     pub f: &'r SourceFeature<'a>,
+    /// [`tag_bit`]s of the feature's tags
+    tag_mask: u64,
     rels: Option<&'r RelationStore>,
     /// Geometry type of the rule being evaluated (read by `$area` / `$length` / `size_zoom`)
     geometry_type: Cell<Option<GeometryType>>,
@@ -65,6 +105,7 @@ impl<'r, 'a> Ctx<'r, 'a> {
     pub fn new(f: &'r SourceFeature<'a>) -> Self {
         Self {
             f,
+            tag_mask: f.tags.iter().fold(0, |m, (k, _)| m | tag_bit(k)),
             rels: None,
             geometry_type: Cell::new(None),
             geoms: Default::default(),
@@ -75,6 +116,15 @@ impl<'r, 'a> Ctx<'r, 'a> {
             memberships: OnceCell::new(),
             overlap_area: None,
         }
+    }
+
+    /// Value of a tag
+    #[inline]
+    pub fn tag(&self, key: &TagKey) -> Option<&'a str> {
+        if self.tag_mask & key.bit == 0 {
+            return None;
+        }
+        self.f.tag(&key.name)
     }
 
     /// Fixes the relation memberships (when collect's `each: relations` visits them one by one)
@@ -229,7 +279,12 @@ fn num(v: &Value) -> Option<f64> {
 }
 
 fn num_str(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok().filter(|d| d.is_finite())
+    let s = s.trim();
+    // Most strings compared are words; finite numbers can only start like this
+    if !matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'+' | b'-' | b'.')) {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|d| d.is_finite())
 }
 
 /// Converts numbers with integral values to integers
@@ -276,7 +331,10 @@ fn text(v: &Value) -> String {
 
 /// Reads a length or height in meters: "12", "12.5 m", "3 km", "100 ft", "6'2\"", etc.
 pub fn parse_meters(s: &str) -> Option<f64> {
-    let s = s.trim().replace(',', ".");
+    let mut s = std::borrow::Cow::Borrowed(s.trim());
+    if s.contains(',') {
+        s = s.replace(',', ".").into();
+    }
     if s.is_empty() {
         return None;
     }
@@ -601,7 +659,7 @@ impl Func {
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
     Lit(Option<Value>),
-    Tag(String),
+    Tag(TagKey),
     Var(Var),
     Not(Box<Node>),
     Neg(Box<Node>),
@@ -1473,6 +1531,10 @@ impl Parser<'_> {
                             args.len()
                         );
                     }
+                    // `tag('name')` is the tag itself
+                    if let (Func::Tag, [Node::Lit(Some(Value::String(k)))]) = (f, &args[..]) {
+                        return Ok(Node::Tag(TagKey::new(k)));
+                    }
                     return Ok(Node::Call(f, args));
                 }
                 Ok(match name.as_str() {
@@ -1497,7 +1559,7 @@ impl Parser<'_> {
                         VARIABLES.join(" / ")
                     ),
                     "and" | "or" | "not" => bail!("unexpected '{name}'"),
-                    _ => Node::Tag(name),
+                    _ => Node::Tag(TagKey::new(&name)),
                 })
             }
             t => bail!("unexpected '{t}'"),
@@ -1539,20 +1601,88 @@ impl Ev<'_> {
             Ev::Val(v) => truthy_value(v),
         }
     }
+
+    /// The value if it is a string
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Ev::Str(s) => Some(s),
+            Ev::Val(v) => v.as_str(),
+        }
+    }
+
+    /// `==` of two values that are not null: as numbers if both are, otherwise as strings
+    fn equals(&self, other: &Ev<'_>) -> bool {
+        // Equal strings are equal either way, so numbers are parsed only when they differ
+        if let (Some(a), Some(b)) = (self.as_str(), other.as_str()) {
+            return a == b || num_str(b).is_some_and(|q| num_str(a) == Some(q));
+        }
+        match (self.num(), other.num()) {
+            (Some(p), Some(q)) => p == q,
+            _ => self.text() == other.text(),
+        }
+    }
 }
 
 fn eval_ev<'x, 'a: 'x>(n: &'x Node, ctx: &Ctx<'_, 'a>) -> Option<Ev<'x>> {
     match n {
         Node::Lit(v) => v.as_ref().map(|v| Ev::Val(std::borrow::Cow::Borrowed(v))),
-        Node::Tag(k) => ctx.f.tag(k).map(Ev::Str),
+        Node::Tag(k) => ctx.tag(k).map(Ev::Str),
+        Node::Call(Func::If, args) => eval_ev(if_branch(args, ctx)?, ctx),
+        Node::Call(Func::Coalesce, args) => args
+            .iter()
+            .find_map(|x| eval_ev(x, ctx).filter(|v| v.as_str() != Some(""))),
         _ => eval(n, ctx).map(|v| Ev::Val(std::borrow::Cow::Owned(v))),
+    }
+}
+
+/// The argument `if(cond, a, b)` evaluates to (`None` without `b`)
+fn if_branch<'x>(args: &'x [Node], ctx: &Ctx<'_, '_>) -> Option<&'x Node> {
+    if test(&args[0], ctx) {
+        args.get(1)
+    } else {
+        args.get(2)
+    }
+}
+
+/// Whether the value is truthy, without building it for conditions
+fn test(n: &Node, ctx: &Ctx<'_, '_>) -> bool {
+    match n {
+        Node::Not(a) => !test(a, ctx),
+        Node::Bin(Op::And, a, b) => test(a, ctx) && test(b, ctx),
+        Node::Bin(Op::Or, a, b) => test(a, ctx) || test(b, ctx),
+        Node::Bin(op @ (Op::Eq | Op::Ne), a, b) => {
+            let eq = match (eval_ev(a, ctx), eval_ev(b, ctx)) {
+                (None, None) => true,
+                (Some(x), Some(y)) => x.equals(&y),
+                _ => false,
+            };
+            eq == (*op == Op::Eq)
+        }
+        Node::Call(Func::Has, args) => {
+            eval_ev(&args[0], ctx).is_some_and(|v| v.as_str() != Some(""))
+        }
+        Node::Call(Func::Bool, args) => eval_ev(&args[0], ctx).is_some_and(|v| match v.as_str() {
+            Some(s) => !matches!(s, "" | "0" | "false" | "no"),
+            None => v.truthy(),
+        }),
+        Node::Call(Func::In, args) => {
+            let Some(x) = eval_ev(&args[0], ctx) else {
+                return false;
+            };
+            let t = x.text();
+            args[1..].iter().any(|a| match a {
+                Node::Lit(Some(Value::String(s))) => *s == *t,
+                _ => eval_ev(a, ctx).is_some_and(|v| v.text() == t),
+            })
+        }
+        _ => eval_ev(n, ctx).is_some_and(|v| v.truthy()),
     }
 }
 
 fn eval(n: &Node, ctx: &Ctx<'_, '_>) -> Option<Value> {
     match n {
         Node::Lit(v) => v.clone(),
-        Node::Tag(k) => ctx.f.tag(k).map(Value::from),
+        Node::Tag(k) => ctx.tag(k).map(Value::from),
         Node::Var(v) => match v {
             Var::Id => Some(Value::Int(ctx.f.id)),
             Var::Kind => Some(Value::from(match ctx.f.kind {
@@ -1607,32 +1737,13 @@ fn eval(n: &Node, ctx: &Ctx<'_, '_>) -> Option<Value> {
                 number(length(g) * scale)
             }
         },
-        Node::Not(a) => Some(Value::Bool(!eval_ev(a, ctx).is_some_and(|v| v.truthy()))),
-        Node::Neg(a) => number(-num(&eval(a, ctx)?)?),
+        Node::Not(_) => Some(Value::Bool(test(n, ctx))),
+        Node::Neg(a) => number(-eval_ev(a, ctx)?.num()?),
         Node::Bin(op, a, b) => match op {
-            Op::And => {
-                let t = |n| eval_ev(n, ctx).is_some_and(|v| v.truthy());
-                Some(Value::Bool(t(a) && t(b)))
-            }
-            Op::Or => {
-                let t = |n| eval_ev(n, ctx).is_some_and(|v| v.truthy());
-                Some(Value::Bool(t(a) || t(b)))
-            }
-            Op::Eq | Op::Ne => {
-                let (l, r) = (eval_ev(a, ctx), eval_ev(b, ctx));
-                let eq = match (&l, &r) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => match (x.num(), y.num()) {
-                        (Some(p), Some(q)) => p == q,
-                        _ => x.text() == y.text(),
-                    },
-                    _ => false,
-                };
-                Some(Value::Bool(eq == (*op == Op::Eq)))
-            }
+            Op::And | Op::Or | Op::Eq | Op::Ne => Some(Value::Bool(test(n, ctx))),
             _ => {
-                let l = num(&eval(a, ctx)?)?;
-                let r = num(&eval(b, ctx)?)?;
+                let l = eval_ev(a, ctx)?.num()?;
+                let r = eval_ev(b, ctx)?.num()?;
                 match op {
                     Op::Add => number(l + r),
                     Op::Sub => number(l - r),
@@ -1647,6 +1758,7 @@ fn eval(n: &Node, ctx: &Ctx<'_, '_>) -> Option<Value> {
                 }
             }
         },
+        Node::Call(Func::Has | Func::Bool | Func::In, _) => Some(Value::Bool(test(n, ctx))),
         Node::Call(f, args) => call(*f, args, ctx),
         Node::Join(t, key, field) => {
             let key = key_string(eval(key, ctx)?);
@@ -1740,29 +1852,14 @@ fn call(f: Func, args: &[Node], ctx: &Ctx<'_, '_>) -> Option<Value> {
             let k = e(0)?;
             ctx.f.tag(&k.text()).map(Value::from)
         }
-        Has => Some(Value::Bool(e(0).is_some_and(|v| match v {
-            Ev::Str(s) => !s.is_empty(),
-            Ev::Val(v) => !matches!(v.as_ref(), Value::String(s) if s.is_empty()),
-        }))),
+        Has | Bool | In => unreachable!("evaluated by test"),
         Coalesce => args
             .iter()
             .find_map(|x| eval(x, ctx).filter(|v| !matches!(v, Value::String(s) if s.is_empty()))),
-        If => {
-            if e(0).is_some_and(|v| v.truthy()) {
-                a(1)
-            } else if args.len() > 2 {
-                a(2)
-            } else {
-                None
-            }
-        }
+        If => eval(if_branch(args, ctx)?, ctx),
         Num => number(n(0)?),
         Int => a(0).and_then(|v| int_value(&v)).map(Value::Int),
         Str => a(0).map(|v| Value::String(text(&v))),
-        Bool => Some(Value::Bool(e(0).is_some_and(|v| match &v {
-            Ev::Val(x) if !matches!(x.as_ref(), Value::String(_)) => truthy_value(x),
-            _ => !matches!(&*v.text(), "" | "0" | "false" | "no"),
-        }))),
         Meters => number(parse_meters(&e(0)?.text())?),
         LeadingInt => parse_leading_int(&e(0)?.text()).map(Value::Int),
         Round => number(n(0)?.round()),
@@ -1804,15 +1901,6 @@ fn call(f: Func, args: &[Node], ctx: &Ctx<'_, '_>) -> Option<Value> {
         Contains => Some(Value::Bool(e(0)?.text().contains(&*e(1)?.text()))),
         Len => Some(Value::Int(e(0)?.text().chars().count() as i64)),
         Utf16Len => Some(Value::Int(e(0)?.text().encode_utf16().count() as i64)),
-        In => {
-            let Some(x) = e(0) else {
-                return Some(Value::Bool(false));
-            };
-            let t = x.text();
-            Some(Value::Bool(
-                (1..args.len()).any(|i| e(i).is_some_and(|v| v.text() == t)),
-            ))
-        }
         Split => {
             let s = e(0)?;
             let s = s.text();
@@ -1969,6 +2057,10 @@ fn interpolate(stops: &[(f64, f64)], x: f64, base: f64) -> Option<f64> {
 fn relation_call(f: Func, args: &[Node], ctx: &Ctx<'_, '_>) -> Option<Value> {
     use Func::*;
     let store = ctx.relations()?;
+    // Most features are in no relation; only these have a value then
+    if ctx.memberships().is_empty() && !matches!(f, RelCount | RelAny) {
+        return None;
+    }
     let def = store.def_index(lit_str(&args[0]))?;
     let value = match f {
         RelCount => None,
@@ -2129,6 +2221,21 @@ mod tests {
         );
     }
 
+    /// Tags sharing a mask bit, and names that differ only where the bit does not look
+    #[test]
+    fn tag_mask_never_hides_a_tag() {
+        let names: Vec<String> = (0..500).map(|i| format!("k{i}:x")).collect();
+        for w in names.chunks(3) {
+            let tags: Vec<(&str, &str)> = w.iter().map(|k| (k.as_str(), k.as_str())).collect();
+            for k in &names {
+                let want = w.contains(k).then(|| Value::from(k.as_str()));
+                assert_eq!(ev(&format!("tag('{k}')"), &tags), want, "{k}");
+                assert_eq!(ev(k, &tags), want, "{k}");
+            }
+        }
+        assert_eq!(ev("tag('')", &[("", "x")]), Some(Value::from("x")));
+    }
+
     /// Expressions that only compare, test truthiness or read strings borrow tags and literals;
     /// mixing numbers, strings, empty values and null must give the same results as with owned
     /// values
@@ -2174,6 +2281,19 @@ mod tests {
             ("in(n, 2, '1.0')", b(true)),
             ("in(n, 1)", b(false)),
             ("in(missing, 1)", b(false)),
+            ("in(n, 1.5, k, name, '1.0')", b(true)),
+            ("n == ' 1 '", b(true)),
+            ("n == '+1'", b(true)),
+            ("'inf' == 'infinity'", b(false)),
+            ("'.5' == '0.50'", b(true)),
+            ("if(e, 'a', name) == 'X'", b(true)),
+            ("if(e, 'a') == null", b(true)),
+            ("coalesce(missing, e, name) == 'X'", b(true)),
+            ("coalesce(missing, e) == null", b(true)),
+            ("bool(if(w, 'no', 1))", b(false)),
+            ("has(coalesce(e, 0))", b(true)),
+            ("-n < if(w, z)", b(true)),
+            ("(missing < 1) == null", b(true)),
             ("contains(s, ';')", b(true)),
             ("starts_with(1.5, 1)", b(true)),
             ("if(e, 1, 2)", Some(Value::Int(2))),
