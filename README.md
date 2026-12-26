@@ -15,6 +15,8 @@ from scratch in Rust, except for the parts listed in [NOTICE](NOTICE).
   KML/KMZ and GPX. Zip archives can be read directly.
 - **Fast on large inputs.** The whole planet builds in about 6 minutes on 64 cores ([Performance](#performance)).
 
+The documentation site (guides and generated CLI / schema references) is built with Starlight from [docs/](docs/README.md).
+
 ![Roads around Sapporo Station, z14](docs/images/minimal-z14.jpg)
 
 ## Contents
@@ -265,6 +267,7 @@ examples/
   wasm-plugin/          a WASM plugin (outside the workspace)
 scripts/                fixture generators, release archives, THIRD-PARTY-LICENSES.txt generator
   bench/                planet benchmarks against Planetiler on EC2
+docs/                   Starlight documentation site (Cloudflare Workers), with generated CLI / schema reference
 ```
 
 ## License and credits

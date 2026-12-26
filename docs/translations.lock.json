@@ -1,0 +1,157 @@
+{
+  "version": 1,
+  "translations": {
+    "contributing/docs.md": {
+      "ja": "ja/contributing/docs.md",
+      "sourceHash": "sha256:81a161caea66472c385a462daec5b6e2ddda57b316a5a46592940e4f18fb90e9"
+    },
+    "getting-started.md": {
+      "ja": "ja/getting-started.md",
+      "sourceHash": "sha256:b03841f63ddd2f06b29940e2b69d0e436308d925da4b029921df95f4e50f756c"
+    },
+    "guides/commands.md": {
+      "ja": "ja/guides/commands.md",
+      "sourceHash": "sha256:bb23a74c8f33167f069ee9da799aa1801d32d409fe537afe478fc1f377132555"
+    },
+    "guides/development.md": {
+      "ja": "ja/guides/development.md",
+      "sourceHash": "sha256:d437ff0434367871e4471f6700e3e5b43aa467a0e0d0994ba80b6d37cbc4e7c8"
+    },
+    "guides/examples.md": {
+      "ja": "ja/guides/examples.md",
+      "sourceHash": "sha256:0f90cfe711b810800d19a933a4407a941febfb287d61e128e6065e38057467c0"
+    },
+    "guides/expressions.md": {
+      "ja": "ja/guides/expressions.md",
+      "sourceHash": "sha256:907dab74f48d80049d6e7431f86c36a2cb7ef09ed5115f2b4aeed47c092a1a43"
+    },
+    "guides/japanese-text.md": {
+      "ja": "ja/guides/japanese-text.md",
+      "sourceHash": "sha256:d1a1f9045d7d44d6839138ebabc45e0a80c607fa66429ed2d80ce4676c5f9f19"
+    },
+    "guides/plugins.md": {
+      "ja": "ja/guides/plugins.md",
+      "sourceHash": "sha256:497ae403bc7738dc8900d13dd327b96c1eb5cc48753b85dddb7c4d007858bc4d"
+    },
+    "guides/schema.md": {
+      "ja": "ja/guides/schema.md",
+      "sourceHash": "sha256:7e78316978db5927582a6be12c2d936f82dbc0f62c33f86484a28efe092da237"
+    },
+    "index.mdx": {
+      "ja": "ja/index.mdx",
+      "sourceHash": "sha256:881cfe2e09501438b49add27a331f876eabcdf31a7dd9617817a766183e11152"
+    },
+    "performance.md": {
+      "ja": "ja/performance.md",
+      "sourceHash": "sha256:cf1e3b6764918a2e4fb3cf4fe76d37e4958f649c948a6b923022be4588856890"
+    },
+    "reference/cli/build.md": {
+      "ja": "ja/reference/cli/build.md",
+      "sourceHash": "sha256:0b8a59f5f87e2bf9e208f8e0f0bdb2bd63aecf626163ae98c6e101f5b661c101"
+    },
+    "reference/cli/check-style.md": {
+      "ja": "ja/reference/cli/check-style.md",
+      "sourceHash": "sha256:b789ed5d26fc06648a555030d259bc27678cb05249eab51c598873b9a5a43f69"
+    },
+    "reference/cli/check.md": {
+      "ja": "ja/reference/cli/check.md",
+      "sourceHash": "sha256:2c995d48271014a1c96d4c67e9a9b781cde0f1fe42aa8ef2128b58657811696d"
+    },
+    "reference/cli/compare.md": {
+      "ja": "ja/reference/cli/compare.md",
+      "sourceHash": "sha256:af67d7784a6ac58da43cd3c1b0154f3ed7ce9fd22a01bff93500f266731f29d2"
+    },
+    "reference/cli/completions.md": {
+      "ja": "ja/reference/cli/completions.md",
+      "sourceHash": "sha256:540579707966ac001633b60f3168a2d5d58961790037f502d17adb41bb62368a"
+    },
+    "reference/cli/convert.md": {
+      "ja": "ja/reference/cli/convert.md",
+      "sourceHash": "sha256:b91c3f09b476a1629de67a4335deb39b8fd4df22faa01dfc40119d2f9c4b13fe"
+    },
+    "reference/cli/dict-download.md": {
+      "ja": "ja/reference/cli/dict-download.md",
+      "sourceHash": "sha256:20b66b38a832b9852df98a94648bec86dd2ab261901954959887390fbdaa016c"
+    },
+    "reference/cli/dict-list.md": {
+      "ja": "ja/reference/cli/dict-list.md",
+      "sourceHash": "sha256:8991d0aa46f6acf9ae558abbfa92b18a913bf98166680c5323dff6e94272598c"
+    },
+    "reference/cli/dict.md": {
+      "ja": "ja/reference/cli/dict.md",
+      "sourceHash": "sha256:8e1cf520257ac36543517baa7550bcb8e2afff714081683d7941d726725459ac"
+    },
+    "reference/cli/extract.md": {
+      "ja": "ja/reference/cli/extract.md",
+      "sourceHash": "sha256:199a2e1337834732d90571e45387f74c04a1fe3df18cf7e4b3690b7a9b4cd6da"
+    },
+    "reference/cli/index.md": {
+      "ja": "ja/reference/cli/index.md",
+      "sourceHash": "sha256:c4744e0ca2d2f72649164de92cb1eb0153d2d12b96ee14158b8a6938918406b4"
+    },
+    "reference/cli/inspect.md": {
+      "ja": "ja/reference/cli/inspect.md",
+      "sourceHash": "sha256:6e1c50a4309e44256afd9ebdf15d6f1673b9bb2aed8d4cc72521f17263cf24bb"
+    },
+    "reference/cli/join.md": {
+      "ja": "ja/reference/cli/join.md",
+      "sourceHash": "sha256:ab4173986b452a2e48b4316ccb3cb2a813cd21cd68b73450988260cf849a5841"
+    },
+    "reference/cli/json-schema.md": {
+      "ja": "ja/reference/cli/json-schema.md",
+      "sourceHash": "sha256:f6942d6340630fdb2fd158ea25a1da75c4e24dbc4dbd812f1e7c15f2983bdccf"
+    },
+    "reference/cli/merge.md": {
+      "ja": "ja/reference/cli/merge.md",
+      "sourceHash": "sha256:9903c8705b978dc0632fd4afac9bb01fac410442e4c2f9b8722daff903c95fb1"
+    },
+    "reference/cli/prune.md": {
+      "ja": "ja/reference/cli/prune.md",
+      "sourceHash": "sha256:a76e4a81db45bc7f03bbc99561dc30dcdca7ba91fe7885258b4ea97358f03ca8"
+    },
+    "reference/cli/readings.md": {
+      "ja": "ja/reference/cli/readings.md",
+      "sourceHash": "sha256:271aa2d4a3f0cfd613dd558e542967d4f9e1d1503f81b6904b52c84504411b05"
+    },
+    "reference/cli/serve.md": {
+      "ja": "ja/reference/cli/serve.md",
+      "sourceHash": "sha256:a9e520e65d97755b21f8caeea3db6ba1a78b1955bdefaf09ac970c232e2d34ec"
+    },
+    "reference/cli/tile.md": {
+      "ja": "ja/reference/cli/tile.md",
+      "sourceHash": "sha256:af6ee4f6b9a5fe61e83ca9dcf7423af468acd52d379d27020948dff511ac04cd"
+    },
+    "reference/cli/validate.md": {
+      "ja": "ja/reference/cli/validate.md",
+      "sourceHash": "sha256:0cb4233e41cd7314e13e820dd92ae5ce6fc81b962d770a5b709d4421ddbd141d"
+    },
+    "reference/cli/wikidata.md": {
+      "ja": "ja/reference/cli/wikidata.md",
+      "sourceHash": "sha256:49c5e921c18008771458a7cd74eea56e9690c8ecc88957860ce6dff828848b4b"
+    },
+    "reference/schema/index.md": {
+      "ja": "ja/reference/schema/index.md",
+      "sourceHash": "sha256:e17b73b4c28618a55ea4fc3cccc5102f04f35f93633ce3a7f09ee42a664e55a2"
+    },
+    "reference/schema/layers.md": {
+      "ja": "ja/reference/schema/layers.md",
+      "sourceHash": "sha256:e9423f32c726bf5853e6743e2b116ad6531b0944da12e5c0e3cdf0a611ee69ac"
+    },
+    "reference/schema/output.md": {
+      "ja": "ja/reference/schema/output.md",
+      "sourceHash": "sha256:733bd2b2947633d21fc77043bb06cc16f2ffe6e3dbfc46e6f168f7439809358d"
+    },
+    "reference/schema/postprocessing.md": {
+      "ja": "ja/reference/schema/postprocessing.md",
+      "sourceHash": "sha256:d669d8013619080efd7a39c3a16ac9305b90f87841d85d6cc3e598675cda7164"
+    },
+    "reference/schema/sources.md": {
+      "ja": "ja/reference/schema/sources.md",
+      "sourceHash": "sha256:bf1bb24cf0456f5fe257cae0ab90a97acd6cc2f0b658e196a7d08fab2d95e12b"
+    },
+    "reference/schema/text.md": {
+      "ja": "ja/reference/schema/text.md",
+      "sourceHash": "sha256:1ce5527f4897b1863222b41cb977d5ffa8c5d6ea4a9a38a2cc18e1620fc3a9be"
+    }
+  }
+}

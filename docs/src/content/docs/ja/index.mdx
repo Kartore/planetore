@@ -1,0 +1,71 @@
+---
+title: Planetore
+description: Rustで書かれたベクタータイル生成ツール。OpenStreetMapなどの地理データから、YAMLで書いたスキーマに従ってPMTilesやMBTilesを生成します。
+template: splash
+hero:
+  tagline: Rustで書かれたベクタータイル生成ツール。OpenStreetMapなどの地理データから、YAMLで書いたスキーマに従ってPMTilesやMBTilesを生成します。
+  image:
+    file: ../../../../images/minimal-z14.jpg
+    alt: ズーム14の札幌駅周辺の道路
+  actions:
+    - text: はじめる
+      link: /ja/getting-started/
+      icon: right-arrow
+    - text: CLIリファレンス
+      link: /ja/reference/cli/
+      variant: secondary
+    - text: GitHub
+      link: https://github.com/Kartore/planetore
+      variant: minimal
+      icon: external
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Planetore は [Planetiler](https://github.com/onthegomap/planetiler) の設計に従っています。入力からフィーチャーを生成し、ディスク上でタイルID順にソートしてから、タイルごとにエンコードします。コードは [NOTICE](https://github.com/Kartore/planetore/blob/main/NOTICE) に記載された部分を除き、Rustでゼロから書かれています。
+
+<CardGrid>
+  <LinkCard
+    title="はじめる"
+    description="Planetore をインストールし、最小構成のサンプルをビルドして MapLibre で表示します。"
+    href="/ja/getting-started/"
+  />
+  <LinkCard
+    title="スキーマガイド"
+    description="ソース、レイヤー、フィーチャールール、条件、結合、後処理を YAML で書く方法。"
+    href="/ja/guides/schema/"
+  />
+  <LinkCard
+    title="式（Expressions）"
+    description="${...} 式での演算、比較、関数、結合、リレーション、collect テーブル。"
+    href="/ja/guides/expressions/"
+  />
+  <LinkCard
+    title="CLIリファレンス"
+    description="コマンドとオプションの一覧。コマンドラインヘルプから自動生成しています。"
+    href="/ja/reference/cli/"
+  />
+</CardGrid>
+
+## 特徴
+
+- **レイヤーはスキーマファイルで定義します。** フィルター、属性の式、ズーム範囲、線・ポリゴンのマージ、ラベルの間引き、外部データとの結合はすべて YAML で書けます。YAML で表現しづらい処理は、バイナリに組み込む Rust プラグインか、実行時に読み込む WASM プラグインに書けます。
+- **多数の入力形式。** OSM PBF と OSM XML、GeoJSON（改行区切りも可）と TopoJSON、FlatGeobuf、GeoPackage、Shapefile、CSV、GeoParquet、GML、KML/KMZ、GPX。Zip アーカイブも直接読めます。
+- **大きな入力でも高速。** 地球全体を64コアで約6分でビルドできます。[パフォーマンス](/ja/performance/)を参照してください。
+
+![外部データ：GeoJSONのポリゴン・線・点とCSVの点をOSMの道路に重ね、CSVテーブルの属性を結合した例](../../../../images/external-z15.jpg)
+
+<CardGrid>
+  <Card title="PMTiles・MBTiles・MLT" icon="laptop">
+    PMTiles（S3 / GCS への出力も可）、MBTiles、`{z}/{x}/{y}.pbf` ディレクトリに出力します。タイル形式は MVT または MapLibre Tiles（`--tile-type mlt`）です。
+  </Card>
+  <Card title="Rust / WASM プラグイン" icon="puzzle">
+    複雑なレイヤーは Rust プラグインか、JSON プロトコルでやり取りするポータブルな WASM モジュールとして書けます。
+  </Card>
+  <Card title="日本語テキスト" icon="pencil">
+    Sudachi や Lindera でラベルを分割し、OSM から読みを学習し、日本語名をローマ字化します。
+  </Card>
+  <Card title="OpenMapTiles 互換" icon="open-book">
+    OpenMapTiles 3.x の完全なサンプルが2つあります。スキーマ YAML だけの版と Rust プラグイン版です。
+  </Card>
+</CardGrid>

@@ -146,7 +146,7 @@ pub fn collects(_: &mut SchemaGenerator) -> Schema {
         "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["source"],
+            "required": ["source", "reduce"],
             "properties": {
                 "source": source,
                 "when": {"description": "Condition for features to collect"},

@@ -82,7 +82,7 @@ pub(crate) struct RawOutput {
     #[serde(default)]
     path: Option<String>,
     /// Area to output: `[west, south, east, north]` in degrees or `"west,south,east,north"`; `world`
-    /// for the whole world. Defaults to the bounds in the OSM PBF header
+    /// (or `planet`) for the whole world. Defaults to the bounds in the OSM PBF header
     #[serde(default)]
     bounds: Option<RawBounds>,
     /// Tile format (`mvt` / `mlt`, default `mvt`)
@@ -91,8 +91,9 @@ pub(crate) struct RawOutput {
     /// Tile compression (`gzip` / `none`, default `gzip`)
     #[serde(default)]
     tile_compression: Option<RawTileCompression>,
-    /// Max tile size (KiB after compression, default 500). Larger tiles drop features from
-    /// `drop_as_needed: true` layers to fit
+    /// Max tile size (KiB after compression, default 500). Larger tiles are reduced by merging
+    /// `coalesce_as_needed` layers and thinning `drop_as_needed` layers (not at max zoom for
+    /// thinning)
     #[serde(default)]
     max_tile_size: Option<u64>,
     /// Max features per tile (unlimited by default). Tiles over it are reduced as for the size limit:

@@ -1,0 +1,71 @@
+---
+title: Planetore
+description: A vector tile generator written in Rust. Build PMTiles or MBTiles from OpenStreetMap and other geodata using a schema written in YAML.
+template: splash
+hero:
+  tagline: A vector tile generator written in Rust. Build PMTiles or MBTiles from OpenStreetMap and other geodata using a schema written in YAML.
+  image:
+    file: ../../../images/minimal-z14.jpg
+    alt: Roads around Sapporo Station at zoom 14
+  actions:
+    - text: Get started
+      link: /getting-started/
+      icon: right-arrow
+    - text: CLI reference
+      link: /reference/cli/
+      variant: secondary
+    - text: GitHub
+      link: https://github.com/Kartore/planetore
+      variant: minimal
+      icon: external
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Planetore follows the design of [Planetiler](https://github.com/onthegomap/planetiler): features are generated from the input, sorted by tile ID on disk, then encoded tile by tile. The code is written from scratch in Rust, except for the parts listed in [NOTICE](https://github.com/Kartore/planetore/blob/main/NOTICE).
+
+<CardGrid>
+  <LinkCard
+    title="Getting started"
+    description="Install Planetore, build the minimal example and view it in MapLibre."
+    href="/getting-started/"
+  />
+  <LinkCard
+    title="Schema guide"
+    description="Sources, layers, feature rules, conditions, joins and post-processing in YAML."
+    href="/guides/schema/"
+  />
+  <LinkCard
+    title="Expressions"
+    description="Arithmetic, comparisons, functions, joins, relations and collect tables in ${...} expressions."
+    href="/guides/expressions/"
+  />
+  <LinkCard
+    title="CLI reference"
+    description="Every command and option, generated from the command line help."
+    href="/reference/cli/"
+  />
+</CardGrid>
+
+## Highlights
+
+- **Layers are defined in a schema file.** Filters, attribute expressions, zoom ranges, line and polygon merging, label thinning and joins with external data are all written in YAML. Logic that is hard to express in YAML can go into a Rust plugin, compiled into the binary, or a WASM plugin, loaded at run time.
+- **Many inputs.** OSM PBF and OSM XML, GeoJSON (also newline-delimited) and TopoJSON, FlatGeobuf, GeoPackage, Shapefile, CSV, GeoParquet, GML, KML/KMZ and GPX. Zip archives can be read directly.
+- **Fast on large inputs.** The whole planet builds in about 6 minutes on 64 cores. See [Performance](/performance/).
+
+![External data: GeoJSON polygons, lines and points and CSV points over OSM roads, with attributes joined from a CSV table](../../../images/external-z15.jpg)
+
+<CardGrid>
+  <Card title="PMTiles, MBTiles and MLT" icon="laptop">
+    Write PMTiles (including to S3 / GCS), MBTiles, or `{z}/{x}/{y}.pbf` directories. Tiles are MVT or MapLibre Tiles (`--tile-type mlt`).
+  </Card>
+  <Card title="Rust and WASM plugins" icon="puzzle">
+    Write complex layers as a Rust plugin or as a portable WASM module with a JSON protocol.
+  </Card>
+  <Card title="Japanese text" icon="pencil">
+    Segment labels with Sudachi or Lindera, learn readings from OSM, and romanize Japanese names.
+  </Card>
+  <Card title="OpenMapTiles compatible" icon="open-book">
+    Two complete OpenMapTiles 3.x examples: one in schema YAML only, one as a Rust plugin.
+  </Card>
+</CardGrid>
