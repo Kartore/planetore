@@ -1,0 +1,136 @@
+{
+  "cli": [
+    {
+      "label": "Overview",
+      "translations": {
+        "ja": "概要"
+      },
+      "slug": "reference/cli"
+    },
+    {
+      "label": "build",
+      "slug": "reference/cli/build"
+    },
+    {
+      "label": "tile",
+      "slug": "reference/cli/tile"
+    },
+    {
+      "label": "inspect",
+      "slug": "reference/cli/inspect"
+    },
+    {
+      "label": "compare",
+      "slug": "reference/cli/compare"
+    },
+    {
+      "label": "merge",
+      "slug": "reference/cli/merge"
+    },
+    {
+      "label": "join",
+      "slug": "reference/cli/join"
+    },
+    {
+      "label": "convert",
+      "slug": "reference/cli/convert"
+    },
+    {
+      "label": "check",
+      "slug": "reference/cli/check"
+    },
+    {
+      "label": "check-style",
+      "slug": "reference/cli/check-style"
+    },
+    {
+      "label": "validate",
+      "slug": "reference/cli/validate"
+    },
+    {
+      "label": "prune",
+      "slug": "reference/cli/prune"
+    },
+    {
+      "label": "extract",
+      "slug": "reference/cli/extract"
+    },
+    {
+      "label": "json-schema",
+      "slug": "reference/cli/json-schema"
+    },
+    {
+      "label": "readings",
+      "slug": "reference/cli/readings"
+    },
+    {
+      "label": "wikidata",
+      "slug": "reference/cli/wikidata"
+    },
+    {
+      "label": "dict",
+      "items": [
+        {
+          "label": "list",
+          "slug": "reference/cli/dict-list"
+        },
+        {
+          "label": "download",
+          "slug": "reference/cli/dict-download"
+        }
+      ]
+    },
+    {
+      "label": "serve",
+      "slug": "reference/cli/serve"
+    },
+    {
+      "label": "completions",
+      "slug": "reference/cli/completions"
+    }
+  ],
+  "schema": [
+    {
+      "label": "Overview",
+      "translations": {
+        "ja": "概要"
+      },
+      "slug": "reference/schema"
+    },
+    {
+      "label": "Sources, joins and patches",
+      "translations": {
+        "ja": "ソース・結合・パッチ"
+      },
+      "slug": "reference/schema/sources"
+    },
+    {
+      "label": "Layers and feature rules",
+      "translations": {
+        "ja": "レイヤーとフィーチャールール"
+      },
+      "slug": "reference/schema/layers"
+    },
+    {
+      "label": "Merging and post-processing",
+      "translations": {
+        "ja": "マージと後処理"
+      },
+      "slug": "reference/schema/postprocessing"
+    },
+    {
+      "label": "Japanese text and romanization",
+      "translations": {
+        "ja": "日本語テキストとローマ字化"
+      },
+      "slug": "reference/schema/text"
+    },
+    {
+      "label": "Output settings",
+      "translations": {
+        "ja": "出力設定"
+      },
+      "slug": "reference/schema/output"
+    }
+  ]
+}

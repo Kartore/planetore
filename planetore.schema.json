@@ -319,10 +319,11 @@
       "properties": {
         "geometry": {
           "default": false,
-          "description": "Also read geometries (for the rule's `geometry_from`)",
+          "description": "Also read geometries (required for `within()` / `near()` / `intersects()`, collect's\n`each: overlaps`, and the rule's `geometry_from`)",
           "type": "boolean"
         },
         "key": {
+          "description": "Column used as the lookup key",
           "type": "string"
         },
         "layer": {
@@ -334,6 +335,7 @@
           ]
         },
         "source": {
+          "description": "Name of the source (defined under `sources:`) to read the table from",
           "type": "string"
         }
       },
@@ -458,10 +460,11 @@
               "type": "null"
             }
           ],
-          "description": "Merge features with identical values within a tile"
+          "description": "Remove duplicate features with identical values within a tile"
         },
         "description": {
           "default": "",
+          "description": "Layer description (written to `vector_layers` metadata)",
           "type": "string"
         },
         "drop_as_needed": {
@@ -490,6 +493,7 @@
           ]
         },
         "features": {
+          "description": "Feature rules that emit features into this layer",
           "items": {
             "$ref": "#/$defs/RawRule"
           },
@@ -516,6 +520,7 @@
           ]
         },
         "id": {
+          "description": "Layer name in the output tiles",
           "type": "string"
         },
         "label_grid": {
@@ -526,7 +531,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Thin point labels with a grid and optionally assign ranks"
         },
         "limit": {
           "description": "Limit the number of features (N per tile in attribute order, or one per grid cell of the tile)",
@@ -546,6 +552,7 @@
         },
         "max_zoom": {
           "default": null,
+          "description": "Maximum zoom written to `vector_layers` (derived from rules by default)",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -562,7 +569,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Merge line features with identical attributes within each tile"
         },
         "merge_multi": {
           "anyOf": [
@@ -583,11 +591,12 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Merge polygon features with identical attributes within each tile"
         },
         "min_zoom": {
           "default": null,
-          "description": "Zoom range written to vector_layers (derived from rules by default)",
+          "description": "Minimum zoom written to `vector_layers` (derived from rules by default)",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -823,6 +832,7 @@
         },
         "max_zoom": {
           "default": null,
+          "description": "Maximum zoom to merge at (default: one below the schema's max zoom)",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -832,7 +842,8 @@
           ]
         },
         "min_area": {
-          "default": null
+          "default": null,
+          "description": "Polygons: drop polygons smaller than this (square pixels; zoom table allowed)"
         },
         "min_features": {
           "default": 0,
@@ -842,13 +853,16 @@
           "type": "integer"
         },
         "min_hole_area": {
-          "default": null
+          "default": null,
+          "description": "Polygons: drop interior holes smaller than this (square pixels; zoom table allowed)"
         },
         "min_length": {
-          "default": null
+          "default": null,
+          "description": "Lines: drop lines shorter than this (pixels; zoom table allowed; `${...}` allowed with\n`drop_short: all`)"
         },
         "min_zoom": {
           "default": 0,
+          "description": "Minimum zoom to merge at (default 0)",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -863,7 +877,8 @@
           "description": "Lines (drop_short: all): also join ends closer than this (pixels). A zoom table is allowed"
         },
         "tolerance": {
-          "default": null
+          "default": null,
+          "description": "Simplification tolerance after merging (pixels; zoom table allowed)"
         },
         "trim_buffer": {
           "default": null,
@@ -985,7 +1000,7 @@
               "type": "null"
             }
           ],
-          "description": "Area to output: `[west, south, east, north]` in degrees or `\"west,south,east,north\"`; `world`\nfor the whole world. Defaults to the bounds in the OSM PBF header"
+          "description": "Area to output: `[west, south, east, north]` in degrees or `\"west,south,east,north\"`; `world`\n(or `planet`) for the whole world. Defaults to the bounds in the OSM PBF header"
         },
         "fail_on_oversize": {
           "default": null,
@@ -1007,7 +1022,7 @@
         },
         "max_tile_size": {
           "default": null,
-          "description": "Max tile size (KiB after compression, default 500). Larger tiles drop features from\n`drop_as_needed: true` layers to fit",
+          "description": "Max tile size (KiB after compression, default 500). Larger tiles are reduced by merging\n`coalesce_as_needed` layers and thinning `drop_as_needed` layers (not at max zoom for\nthinning)",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -1300,7 +1315,7 @@
         },
         "geometry_from": {
           "default": null,
-          "description": "Look up the geometry from a table: {join, on, else: label_point}"
+          "description": "Look up the geometry from a join table (`geometry: true`): `{join, on, else: label_point | skip}` (default `skip`)"
         },
         "id": {
           "default": null,
@@ -1473,7 +1488,7 @@
           "$ref": "#/$defs/RawSharedBordersWith"
         }
       ],
-      "description": "Settings for simplifying shared polygon borders"
+      "description": "Settings for simplifying shared polygon borders or shared line nodes"
     },
     "RawSharedBordersWith": {
       "additionalProperties": false,
@@ -1882,7 +1897,8 @@
           }
         },
         "required": [
-          "source"
+          "source",
+          "reduce"
         ],
         "type": "object"
       },
@@ -1911,13 +1927,13 @@
           "type": "null"
         }
       ],
-      "description": "Base schemas (relative to this file; a list is merged in order). `layers` with the same `id`\nand `plugins` / `patches` with the same `name` replace the base in place, new ones are appended.\n`sources`, `joins`, `relations`, `collect` and `args` are replaced per name, `output` per field;\nother keys replace the base's"
+      "description": "Base schemas (relative to this file; a list is merged in order). `layers` with the same `id`\nand `plugins` / `patches` with the same `name` replace the base in place, new ones are appended.\n`sources`, `joins`, `relations`, `collect`, `args` and `defs` are replaced per name, `output`\nper field; other keys replace the base's"
     },
     "joins": {
       "additionalProperties": {
         "$ref": "#/$defs/RawJoin"
       },
-      "description": "Tables looked up by key (name -> definition), for the expression functions join / within / near\nand the rule's geometry_from",
+      "description": "Tables looked up by key (name -> definition), for the expression functions join / within /\nnear / intersects, collect's `each: overlaps` and the rule's geometry_from",
       "type": "object"
     },
     "layers": {
@@ -1953,7 +1969,7 @@
           "type": "null"
         }
       ],
-      "description": "Output settings (file, bounds, tile format and compression, size limit). Defaults for\n`planetore build` `-o`, `--bounds`, `--tile-type`, `--tile-compression`, `--max-tile-size`\n(options given take precedence)"
+      "description": "Output settings (file, bounds, tile format and compression, size / feature limits, tilestats).\nDefaults for `planetore build` `-o`, `--bounds`, `--tile-type`, `--tile-compression`,\n`--max-tile-size`, `--max-tile-features`, `--fail-on-oversize` and `--tilestats` (options\ngiven take precedence)"
     },
     "patches": {
       "description": "Patches: after tiling, delete or cut features of some sources where they meet a mask\npolygon, and add features from other files (applied in order)",

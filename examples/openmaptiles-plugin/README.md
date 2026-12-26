@@ -71,12 +71,12 @@ plugins:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `building_merge_z13` | `true` | Merge neighbouring buildings at z13 (`false` is faster, keeping z13 buildings detailed) |
-| `building_hide_outlines_with_parts` | `false` | Leave out the outlines of buildings that have `building:part`s |
+| `building_hide_outlines_with_parts` | `false` | Set `hide_3d: true` on building outlines mostly covered (more than 50%) by `building:part`s |
 | `boundary_country_names` | `true` | Add `adm0_l` / `adm0_r` (the countries on the left and right) to country borders |
 | `boundary_osm_only` | `false` | Take country borders and boundaries of admin_level 4 and below from OSM at low zooms too (from z0), without Natural Earth |
 | `transportation_z13_paths` | `false` | Show minor paths (path, track, ...) from z13 whether they have a name or not |
 | `transportation_name_brunnel` | `false` | Add `brunnel` to transportation_name (not on lines shorter than 3 pixels; lines merge less) |
-| `transportation_name_size_for_shield` | `false` | Keep lines with a `ref` if they are 6 pixels long, whatever the length of the name (for styles with route shields) |
+| `transportation_name_size_for_shield` | `false` | Keep lines with a `ref` if they are at least 6 pixels long, whatever the length of the name (for styles with route shields) |
 | `transportation_name_limit_merge` | `false` | Do not merge lines of different route relations (such as the two directions of a road), or ramps with other lines |
 | `transportation_name_minor_refs` | `false` | Without a `ref`, also use the `ref` of route relations whose network is unknown |
 | `transliterate` | `false` | Without a Latin name, transliterate Cyrillic, Greek, Hangul and other scripts into name:latin and name_int (Planetiler's `--transliterate`) |

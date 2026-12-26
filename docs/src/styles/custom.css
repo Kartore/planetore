@@ -1,0 +1,54 @@
+:root {
+  --sl-color-accent-low: #083b36;
+  --sl-color-accent: #2dd4bf;
+  --sl-color-accent-high: #ccfbf1;
+
+  /* Use more of the viewport for the wide reference tables. */
+  --sl-content-width: 64rem;
+  --sl-sidebar-width: 16rem;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #ccfbf1;
+  --sl-color-accent: #0d9488;
+  --sl-color-accent-high: #115e59;
+}
+
+@media (min-width: 72rem) {
+  :root {
+    --sl-content-pad-x: 1.25rem;
+  }
+}
+
+/* Reference tables: keep option names / field names / defaults readable and let descriptions
+   take the remaining width instead of squeezing the other columns. */
+.sl-markdown-content table:not(:where(.not-content *)) {
+  width: 100%;
+}
+
+.sl-markdown-content table:not(:where(.not-content *)) :is(th, td):first-child {
+  white-space: nowrap;
+}
+
+/* Only the description column may break long code tokens; option/name/type columns stay intact. */
+.sl-markdown-content table:not(:where(.not-content *)) :is(th, td):last-child code {
+  overflow-wrap: anywhere;
+}
+
+/* Schema reference tables: Name | Type | Default | Description */
+.sl-markdown-content
+  table:not(:where(.not-content *)):has(th:nth-child(4))
+  :is(th, td):nth-child(2) {
+  min-width: 13rem;
+}
+
+.sl-markdown-content
+  table:not(:where(.not-content *)):has(th:nth-child(4))
+  :is(th, td):nth-child(3) {
+  min-width: 5rem;
+  white-space: nowrap;
+}
+
+.sl-markdown-content img {
+  border-radius: 0.5rem;
+}

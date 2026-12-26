@@ -262,7 +262,8 @@ struct CompareArgs {
 struct ConvertArgs {
     /// PMTiles or MBTiles (detected from contents), or a `{z}/{x}/{y}.pbf` directory
     input: PathBuf,
-    /// Output (MBTiles if the extension is `.mbtiles`, otherwise PMTiles)
+    /// Output (MBTiles if the extension is `.mbtiles`, a `{z}/{x}/{y}.pbf` directory if it ends
+    /// with `/`, otherwise PMTiles; `s3://` and `gs://` URLs also work)
     output: PathBuf,
     /// Tile compression (`gzip` / `none`). Default: same as input for PMTiles, otherwise gzip
     #[arg(long, value_name = "gzip|none")]
@@ -278,7 +279,8 @@ struct MergeArgs {
     /// Part files
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
-    /// Output PMTiles (MBTiles if the extension is `.mbtiles`)
+    /// Output PMTiles (MBTiles for `.mbtiles`, a `{z}/{x}/{y}.pbf` directory if it ends with `/`;
+    /// `s3://` and `gs://` URLs also work)
     #[arg(short, long)]
     output: PathBuf,
     /// Tile compression (`gzip` / `none`). Default: same as the part files
@@ -400,7 +402,8 @@ struct TileArgs {
     /// layer; tippecanoe's `-L`)
     #[arg(short = 'L', long = "named-layer", value_name = "NAME:FILE")]
     named_layers: Vec<String>,
-    /// Output PMTiles (MBTiles if the extension is `.mbtiles`). Not needed with `--print-schema`
+    /// Output PMTiles (MBTiles for `.mbtiles`, a `{z}/{x}/{y}.pbf` directory if it ends with `/`;
+    /// `s3://` and `gs://` URLs also work). Not needed with `--print-schema` or `--save-schema`
     #[arg(short, long, required_unless_present_any = ["print_schema", "save_schema"])]
     output: Option<PathBuf>,
     /// Put all files into one layer with this name (tippecanoe's `-l`)
@@ -650,8 +653,8 @@ struct BuildArgs {
     /// Schema (YAML / JSON / JSONC / JSON5, by extension). `-` reads stdin (JSON or YAML
     /// detected from contents; relative source paths resolve from the current directory)
     schema: PathBuf,
-    /// Output PMTiles (MBTiles if the extension is `.mbtiles`). Default: the schema's
-    /// `output: {path: ...}`
+    /// Output PMTiles (MBTiles for `.mbtiles`, a `{z}/{x}/{y}.pbf` directory if it ends with `/`;
+    /// `s3://` and `gs://` URLs also work). Default: the schema's `output: {path: ...}`
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Override a source path (e.g. --source osm=data/hokkaido.osm.pbf)
@@ -751,8 +754,8 @@ struct BuildArgs {
     #[arg(long, value_name = "mvt|mlt")]
     tile_type: Option<TileType>,
     /// Maximum tile size (KiB after compression; default 500 or the schema's
-    /// `output: {max_tile_size: ...}`). Larger tiles are fitted by thinning features of
-    /// `drop_as_needed: true` layers (not at max zoom)
+    /// `output: {max_tile_size: ...}`). Larger tiles are fitted by merging `coalesce_as_needed`
+    /// layers and thinning `drop_as_needed` layers (not at max zoom for thinning)
     #[arg(long, value_name = "KIB")]
     max_tile_size: Option<u64>,
     /// Maximum features per tile (default unlimited or the schema's

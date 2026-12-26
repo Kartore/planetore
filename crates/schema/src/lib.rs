@@ -93,8 +93,8 @@ struct RawSchema {
     defs: BTreeMap<String, String>,
     /// Base schemas (relative to this file; a list is merged in order). `layers` with the same `id`
     /// and `plugins` / `patches` with the same `name` replace the base in place, new ones are appended.
-    /// `sources`, `joins`, `relations`, `collect` and `args` are replaced per name, `output` per field;
-    /// other keys replace the base's
+    /// `sources`, `joins`, `relations`, `collect`, `args` and `defs` are replaced per name, `output`
+    /// per field; other keys replace the base's
     #[serde(default)]
     #[allow(dead_code)]
     extends: Option<OneOrMany>,
@@ -116,8 +116,8 @@ struct RawSchema {
     /// Inputs (name -> definition)
     #[serde(default)]
     sources: BTreeMap<String, SourceDef>,
-    /// Tables looked up by key (name -> definition), for the expression functions join / within / near
-    /// and the rule's geometry_from
+    /// Tables looked up by key (name -> definition), for the expression functions join / within /
+    /// near / intersects, collect's `each: overlaps` and the rule's geometry_from
     #[serde(default)]
     joins: BTreeMap<String, RawJoin>,
     /// Pass OSM relation values to their members (name -> definition); read with rel_ functions
@@ -144,9 +144,10 @@ struct RawSchema {
     /// takes precedence
     #[serde(default)]
     wikidata: Option<RawWikidata>,
-    /// Output settings (file, bounds, tile format and compression, size limit). Defaults for
-    /// `planetore build` `-o`, `--bounds`, `--tile-type`, `--tile-compression`, `--max-tile-size`
-    /// (options given take precedence)
+    /// Output settings (file, bounds, tile format and compression, size / feature limits, tilestats).
+    /// Defaults for `planetore build` `-o`, `--bounds`, `--tile-type`, `--tile-compression`,
+    /// `--max-tile-size`, `--max-tile-features`, `--fail-on-oversize` and `--tilestats` (options
+    /// given take precedence)
     #[serde(default)]
     output: Option<output::RawOutput>,
     /// Patches: after tiling, delete or cut features of some sources where they meet a mask
@@ -410,9 +411,12 @@ fn expand_paths(base: &Path, patterns: &OneOrMany) -> Result<Vec<PathBuf>> {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawJoin {
+    /// Name of the source (defined under `sources:`) to read the table from
     source: String,
+    /// Column used as the lookup key
     key: String,
-    /// Also read geometries (for the rule's `geometry_from`)
+    /// Also read geometries (required for `within()` / `near()` / `intersects()`, collect's
+    /// `each: overlaps`, and the rule's `geometry_from`)
     #[serde(default)]
     geometry: bool,
     /// For multi-file sources, the file to read (name without extension, same as `$source_layer`)
@@ -494,16 +498,21 @@ impl Patterns {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawLayer {
+    /// Layer name in the output tiles
     id: String,
+    /// Layer description (written to `vector_layers` metadata)
     #[serde(default)]
     description: String,
+    /// Merge line features with identical attributes within each tile
     #[serde(default)]
     merge_lines: Option<RawMerge>,
+    /// Merge polygon features with identical attributes within each tile
     #[serde(default)]
     merge_polygons: Option<RawMerge>,
+    /// Thin point labels with a grid and optionally assign ranks
     #[serde(default)]
     label_grid: Option<RawLabelGrid>,
-    /// Merge features with identical values within a tile
+    /// Remove duplicate features with identical values within a tile
     #[serde(default)]
     dedupe: Option<RawDedupe>,
     /// Merge points / lines / polygons with identical attributes into one multi-feature (shapes unchanged)
@@ -538,9 +547,10 @@ struct RawLayer {
     /// last)
     #[serde(default)]
     zoom_element: Vec<String>,
-    /// Zoom range written to vector_layers (derived from rules by default)
+    /// Minimum zoom written to `vector_layers` (derived from rules by default)
     #[serde(default)]
     min_zoom: Option<u8>,
+    /// Maximum zoom written to `vector_layers` (derived from rules by default)
     #[serde(default)]
     max_zoom: Option<u8>,
     /// Thin this layer's features when a tile exceeds the limit (`build --max-tile-size`, default
@@ -605,6 +615,7 @@ struct RawLayer {
     /// `--order-descending-by` / `--order-smallest-first` / `--order-largest-first`)
     #[serde(default)]
     order_by: Vec<RawOrderKey>,
+    /// Feature rules that emit features into this layer
     features: Vec<RawRule>,
 }
 
@@ -687,7 +698,7 @@ struct RawPointDensityWith {
     max_zoom: Option<u8>,
 }
 
-/// Settings for simplifying shared polygon borders
+/// Settings for simplifying shared polygon borders or shared line nodes
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum RawSharedBorders {
@@ -906,16 +917,23 @@ struct RawLabelGrid {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawMerge {
+    /// Minimum zoom to merge at (default 0)
     #[serde(default)]
     min_zoom: u8,
+    /// Maximum zoom to merge at (default: one below the schema's max zoom)
     #[serde(default)]
     max_zoom: Option<u8>,
+    /// Lines: drop lines shorter than this (pixels; zoom table allowed; `${...}` allowed with
+    /// `drop_short: all`)
     #[serde(default)]
     min_length: Option<J>,
+    /// Simplification tolerance after merging (pixels; zoom table allowed)
     #[serde(default)]
     tolerance: Option<J>,
+    /// Polygons: drop polygons smaller than this (square pixels; zoom table allowed)
     #[serde(default)]
     min_area: Option<J>,
+    /// Polygons: drop interior holes smaller than this (square pixels; zoom table allowed)
     #[serde(default)]
     min_hole_area: Option<J>,
     /// Polygons: join polygons closer than this (pixels) by buffering, unioning and unbuffering
@@ -2298,7 +2316,7 @@ struct RawRule {
     /// transliterate})
     #[serde(default)]
     names: Option<J>,
-    /// Look up the geometry from a table: {join, on, else: label_point}
+    /// Look up the geometry from a join table (`geometry: true`): `{join, on, else: label_point | skip}` (default `skip`)
     #[serde(default)]
     geometry_from: Option<J>,
     /// Attributes (name -> value: constant, {tag}, `${...}`, match / coalesce / join, {value, min_zoom})

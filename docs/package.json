@@ -1,0 +1,27 @@
+{
+  "name": "planetore-docs",
+  "version": "0.1.2",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build && node scripts/generate-markdown.mjs",
+    "preview": "astro preview",
+    "generate": "node scripts/generate.mjs",
+    "new": "node scripts/new-page.mjs",
+    "deploy": "cf deploy ./dist",
+    "check": "astro check && node scripts/check-translations.mjs",
+    "check:i18n": "node scripts/check-translations.mjs",
+    "i18n:update": "node scripts/check-translations.mjs --update"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.4",
+    "astro": "^7.5.3",
+    "sharp": "^0.34.5"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.6",
+    "cf": "^1.4.0",
+    "typescript": "^5.9.3"
+  }
+}
