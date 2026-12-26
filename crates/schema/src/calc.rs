@@ -19,7 +19,7 @@
 //! - `and` / `or` / `not` (`&&` / `||` / `!`). null, false, 0 and the empty string are false,
 //!   everything else true
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 use anyhow::{Context, Result, anyhow, bail};
 use planetore_core::geom::Geometry;
@@ -38,10 +38,78 @@ const WORLD_CIRCUMFERENCE_METERS: f64 = 40_075_016.685_578_49;
 // ---------------------------------------------------------------------------
 // Context
 
+/// Tag name in a condition or expression, with its bit in [`Ctx`]'s mask of the tags present.
+/// Most lookups are for tags the feature does not have; the mask answers them without comparing
+/// names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagKey {
+    name: Box<str>,
+    bit: u64,
+}
+
+impl TagKey {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            bit: tag_bit(name),
+        }
+    }
+}
+
+impl std::ops::Deref for TagKey {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Values a string is looked for in. A mask of their [`tag_bit`]s rejects most others without
+/// comparing strings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueSet {
+    values: Vec<String>,
+    mask: u64,
+}
+
+impl ValueSet {
+    pub fn new(values: Vec<String>) -> Self {
+        let mask = values.iter().fold(0, |m, v| m | tag_bit(v));
+        Self { values, mask }
+    }
+
+    pub fn has(&self, v: &str) -> bool {
+        // Comparing a single value is as quick as its mask
+        (self.values.len() == 1 || self.mask & tag_bit(v) != 0)
+            && self.values.iter().any(|x| x == v)
+    }
+}
+
+impl std::ops::Deref for ValueSet {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.values
+    }
+}
+
+/// One of 64 bits, from the length and three bytes of a tag name
+fn tag_bit(name: &str) -> u64 {
+    let b = name.as_bytes();
+    let Some(&last) = b.last() else {
+        return 1;
+    };
+    let h = u64::from(b[0])
+        | u64::from(b[b.len() / 2]) << 8
+        | u64::from(last) << 16
+        | (b.len() as u64) << 24;
+    1 << (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
+
 /// Context for evaluating expressions on one input feature. Geometries and relation memberships
 /// are computed lazily.
 pub struct Ctx<'r, 'a> {
     pub f: &'r SourceFeature<'a>,
+    /// [`tag_bit`]s of the feature's tags
+    tag_mask: u64,
     rels: Option<&'r RelationStore>,
     /// Geometry type of the rule being evaluated (read by `$area` / `$length` / `size_zoom`)
     geometry_type: Cell<Option<GeometryType>>,
@@ -50,6 +118,8 @@ pub struct Ctx<'r, 'a> {
     innermost: OnceCell<Option<Geometry>>,
     centroids: [OnceCell<Option<Geometry>>; 2],
     memberships: OnceCell<Vec<Membership>>,
+    /// Results of [`Node::Memo`] by slot (few per feature, so scanned)
+    memo: RefCell<Vec<(u32, Option<Value>)>>,
     /// Zoom when evaluated at the tile stage (`$zoom`)
     zoom: Option<u8>,
     /// Overlap area when collecting with collect's `each: overlaps` (`$overlap_area`)
@@ -65,6 +135,7 @@ impl<'r, 'a> Ctx<'r, 'a> {
     pub fn new(f: &'r SourceFeature<'a>) -> Self {
         Self {
             f,
+            tag_mask: f.tags.iter().fold(0, |m, (k, _)| m | tag_bit(k)),
             rels: None,
             geometry_type: Cell::new(None),
             geoms: Default::default(),
@@ -73,8 +144,18 @@ impl<'r, 'a> Ctx<'r, 'a> {
             centroids: Default::default(),
             zoom: None,
             memberships: OnceCell::new(),
+            memo: RefCell::new(Vec::new()),
             overlap_area: None,
         }
+    }
+
+    /// Value of a tag
+    #[inline]
+    pub fn tag(&self, key: &TagKey) -> Option<&'a str> {
+        if self.tag_mask & key.bit == 0 {
+            return None;
+        }
+        self.f.tag(&key.name)
     }
 
     /// Fixes the relation memberships (when collect's `each: relations` visits them one by one)
@@ -229,7 +310,12 @@ fn num(v: &Value) -> Option<f64> {
 }
 
 fn num_str(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok().filter(|d| d.is_finite())
+    let s = s.trim();
+    // Most strings compared are words; finite numbers can only start like this
+    if !matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'+' | b'-' | b'.')) {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|d| d.is_finite())
 }
 
 /// Converts numbers with integral values to integers
@@ -276,7 +362,10 @@ fn text(v: &Value) -> String {
 
 /// Reads a length or height in meters: "12", "12.5 m", "3 km", "100 ft", "6'2\"", etc.
 pub fn parse_meters(s: &str) -> Option<f64> {
-    let s = s.trim().replace(',', ".");
+    let mut s = std::borrow::Cow::Borrowed(s.trim());
+    if s.contains(',') {
+        s = s.replace(',', ".").into();
+    }
     if s.is_empty() {
         return None;
     }
@@ -601,7 +690,7 @@ impl Func {
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
     Lit(Option<Value>),
-    Tag(String),
+    Tag(TagKey),
     Var(Var),
     Not(Box<Node>),
     Neg(Box<Node>),
@@ -625,6 +714,211 @@ enum Node {
     Romanize(crate::expr::SegmenterRef, Box<Node>, Option<Box<Node>>),
     /// `regex(string, 'pattern')`
     Regex(Box<Node>, Re),
+    // The rest is only in [`Calc::fast`]
+    /// `in(value, ...)` with only constants
+    InSet(Box<Node>, ValueSet),
+    /// Chain of `if`s comparing one tag with constants
+    Switch(Box<Switch>),
+    /// Expression that occurs several times in the rules, evaluated once per feature (slot)
+    Memo(u32, Box<Node>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Switch {
+    key: TagKey,
+    /// Index into `arms` by tag value
+    by_value: planetore_core::fasthash::HashMap<String, u32>,
+    arms: Vec<Node>,
+    default: Node,
+}
+
+impl Switch {
+    fn pick(&self, ctx: &Ctx<'_, '_>) -> &Node {
+        ctx.tag(&self.key)
+            .and_then(|v| self.by_value.get(v))
+            .map_or(&self.default, |&i| &self.arms[i as usize])
+    }
+}
+
+/// The tag and values a condition compares, if it holds for exactly these
+fn compared(n: &Node) -> Option<(&TagKey, Vec<&str>)> {
+    match n {
+        // Numeric constants also equal other spellings of the number
+        Node::Bin(Op::Eq, a, b) => match (&**a, &**b) {
+            (Node::Tag(k), Node::Lit(Some(Value::String(v)))) if num_str(v).is_none() => {
+                Some((k, vec![v]))
+            }
+            _ => None,
+        },
+        Node::InSet(a, set) => match &**a {
+            Node::Tag(k) => Some((k, set.iter().map(String::as_str).collect())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Rewrites a tree into one that gives the same values faster
+fn optimize(n: &mut Node) {
+    const MIN_ARMS: usize = 3;
+    n.children_mut().into_iter().for_each(optimize);
+    if let Node::Call(Func::In, args) = n
+        && args[1..].iter().all(|a| matches!(a, Node::Lit(_)))
+    {
+        // null equals nothing
+        let values = args[1..]
+            .iter()
+            .filter_map(|a| match a {
+                Node::Lit(v) => v.as_ref().map(text),
+                _ => None,
+            })
+            .collect();
+        *n = Node::InSet(Box::new(args.swap_remove(0)), ValueSet::new(values));
+        return;
+    }
+    // Children come first, so the rest of a chain may already be a switch
+    let mut by_value = planetore_core::fasthash::HashMap::default();
+    let mut arms = Vec::new();
+    let mut key: Option<TagKey> = None;
+    let mut rest = Some(&*n);
+    while let Some(Node::Call(Func::If, args)) = rest {
+        let Some((k, values)) = compared(&args[0]) else {
+            break;
+        };
+        if key.as_ref().is_some_and(|key| key != k) {
+            break;
+        }
+        key.get_or_insert_with(|| k.clone());
+        for v in values {
+            by_value.entry(v.to_string()).or_insert(arms.len() as u32);
+        }
+        arms.push(args[1].clone());
+        rest = args.get(2);
+    }
+    let Some(key) = key else {
+        return;
+    };
+    let default = match rest {
+        Some(Node::Switch(s)) if s.key == key => {
+            for (v, i) in &s.by_value {
+                by_value.entry(v.clone()).or_insert(arms.len() as u32 + i);
+            }
+            arms.extend(s.arms.iter().cloned());
+            s.default.clone()
+        }
+        Some(d) => d.clone(),
+        None => Node::Lit(None),
+    };
+    if arms.len() >= MIN_ARMS {
+        *n = Node::Switch(Box::new(Switch {
+            key,
+            by_value,
+            arms,
+            default,
+        }));
+    }
+}
+
+impl Node {
+    fn children_mut(&mut self) -> Vec<&mut Node> {
+        match self {
+            Node::Lit(_) | Node::Tag(_) | Node::Var(_) | Node::Within(..) => Vec::new(),
+            Node::Not(a)
+            | Node::Neg(a)
+            | Node::Join(_, a, _)
+            | Node::Agg(_, a)
+            | Node::Segment(_, a)
+            | Node::Regex(a, _)
+            | Node::Intersects(_, _, a)
+            | Node::InSet(a, _)
+            | Node::Memo(_, a) => vec![&mut **a],
+            Node::Bin(_, a, b) => vec![&mut **a, &mut **b],
+            Node::Romanize(_, a, b) => std::iter::once(a).chain(b).map(|x| &mut **x).collect(),
+            Node::Side(_, _, d) => d.iter_mut().map(|x| &mut **x).collect(),
+            Node::Near(_, d, _, pairs) => std::iter::once(&mut **d)
+                .chain(pairs.iter_mut().map(|(_, v)| v))
+                .collect(),
+            Node::Call(_, args) => args.iter_mut().collect(),
+            Node::Switch(s) => s.arms.iter_mut().chain([&mut s.default]).collect(),
+        }
+    }
+
+    /// Whether the node itself (not its children) depends on more than the feature, such as the
+    /// geometry type of the rule
+    fn varies(&self) -> bool {
+        match self {
+            Node::Var(v) => !matches!(
+                v,
+                Var::Id | Var::Kind | Var::Source | Var::SourceLayer | Var::Closed | Var::Coord
+            ),
+            Node::Call(f, _) => *f == Func::SizeZoom,
+            Node::Side(..) | Node::Intersects(..) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Finds the expressions that occur several times in a set of rules, and has each evaluated once
+/// per feature ([`Node::Memo`]). Every expression is passed to [`Memos::count`], then to
+/// [`Memos::apply`].
+#[derive(Default)]
+pub struct Memos {
+    /// Occurrences and, from the first use on, the slot
+    seen: planetore_core::fasthash::HashMap<String, (u32, Option<u32>)>,
+    slots: u32,
+}
+
+impl Memos {
+    /// Smaller expressions are as quick to evaluate as to look up
+    const MIN_NODES: usize = 5;
+
+    pub fn count(&mut self, c: &mut Calc) {
+        self.count_node(&mut c.fast);
+    }
+
+    /// Size of the tree and whether it varies
+    fn count_node(&mut self, n: &mut Node) -> (usize, bool) {
+        let (mut size, mut varies) = (1, n.varies());
+        for c in n.children_mut() {
+            let (s, v) = self.count_node(c);
+            size += s;
+            varies |= v;
+        }
+        if size >= Self::MIN_NODES && !varies {
+            self.seen.entry(format!("{n:?}")).or_default().0 += 1;
+        }
+        (size, varies)
+    }
+
+    pub fn apply(&mut self, c: &mut Calc) {
+        self.apply_node(&mut c.fast);
+    }
+
+    fn apply_node(&mut self, n: &mut Node) {
+        if let Some((2.., slot)) = self.seen.get_mut(&format!("{n:?}")) {
+            let slot = *slot.get_or_insert_with(|| {
+                self.slots += 1;
+                self.slots
+            });
+            let node = std::mem::replace(n, Node::Lit(None));
+            *n = Node::Memo(slot, Box::new(node));
+            return;
+        }
+        n.children_mut()
+            .into_iter()
+            .for_each(|c| self.apply_node(c));
+    }
+}
+
+/// Result of a [`Node::Memo`], through `f` to copy only what is needed
+fn memo<T>(slot: u32, n: &Node, ctx: &Ctx<'_, '_>, f: impl Fn(&Option<Value>) -> T) -> T {
+    if let Some((_, v)) = ctx.memo.borrow().iter().find(|(s, _)| *s == slot) {
+        return f(v);
+    }
+    let v = eval(n, ctx);
+    let out = f(&v);
+    ctx.memo.borrow_mut().push((slot, v));
+    out
 }
 
 /// Regex compiled at parse time (compared by its pattern string)
@@ -647,7 +941,10 @@ impl PartialEq for Re {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Calc {
     src: String,
+    /// As written; what the expression reads is found here
     root: Node,
+    /// What is evaluated
+    fast: Node,
 }
 
 /// Body of a `${...}` expression. If not closed with `}`, returns everything from `${` so that
@@ -694,14 +991,17 @@ impl Calc {
             bail!("unexpected '{}'", p.tokens[p.pos]);
         }
         check(&root)?;
+        let mut fast = root.clone();
+        optimize(&mut fast);
         Ok(Calc {
             src: src.to_string(),
             root,
+            fast,
         })
     }
 
     pub fn eval(&self, ctx: &Ctx<'_, '_>) -> Option<Value> {
-        eval(&self.root, ctx)
+        eval(&self.fast, ctx)
     }
 
     /// Relation definition names used by the expression
@@ -885,6 +1185,9 @@ fn any_node(n: &Node, p: &dyn Fn(&Node) -> bool) -> bool {
     }
     match n {
         Node::Lit(_) | Node::Tag(_) | Node::Var(_) | Node::Within(..) => false,
+        Node::InSet(..) | Node::Switch(_) | Node::Memo(..) => {
+            unreachable!("not in the tree as written")
+        }
         Node::Not(a)
         | Node::Neg(a)
         | Node::Join(_, a, _)
@@ -1473,6 +1776,10 @@ impl Parser<'_> {
                             args.len()
                         );
                     }
+                    // `tag('name')` is the tag itself
+                    if let (Func::Tag, [Node::Lit(Some(Value::String(k)))]) = (f, &args[..]) {
+                        return Ok(Node::Tag(TagKey::new(k)));
+                    }
                     return Ok(Node::Call(f, args));
                 }
                 Ok(match name.as_str() {
@@ -1497,7 +1804,7 @@ impl Parser<'_> {
                         VARIABLES.join(" / ")
                     ),
                     "and" | "or" | "not" => bail!("unexpected '{name}'"),
-                    _ => Node::Tag(name),
+                    _ => Node::Tag(TagKey::new(&name)),
                 })
             }
             t => bail!("unexpected '{t}'"),
@@ -1539,20 +1846,92 @@ impl Ev<'_> {
             Ev::Val(v) => truthy_value(v),
         }
     }
+
+    /// The value if it is a string
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Ev::Str(s) => Some(s),
+            Ev::Val(v) => v.as_str(),
+        }
+    }
+
+    /// `==` of two values that are not null: as numbers if both are, otherwise as strings
+    fn equals(&self, other: &Ev<'_>) -> bool {
+        // Equal strings are equal either way, so numbers are parsed only when they differ
+        if let (Some(a), Some(b)) = (self.as_str(), other.as_str()) {
+            return a == b || num_str(b).is_some_and(|q| num_str(a) == Some(q));
+        }
+        match (self.num(), other.num()) {
+            (Some(p), Some(q)) => p == q,
+            _ => self.text() == other.text(),
+        }
+    }
 }
 
 fn eval_ev<'x, 'a: 'x>(n: &'x Node, ctx: &Ctx<'_, 'a>) -> Option<Ev<'x>> {
     match n {
         Node::Lit(v) => v.as_ref().map(|v| Ev::Val(std::borrow::Cow::Borrowed(v))),
-        Node::Tag(k) => ctx.f.tag(k).map(Ev::Str),
+        Node::Tag(k) => ctx.tag(k).map(Ev::Str),
+        Node::Call(Func::If, args) => eval_ev(if_branch(args, ctx)?, ctx),
+        Node::Call(Func::Coalesce, args) => args
+            .iter()
+            .find_map(|x| eval_ev(x, ctx).filter(|v| v.as_str() != Some(""))),
+        Node::Switch(s) => eval_ev(s.pick(ctx), ctx),
         _ => eval(n, ctx).map(|v| Ev::Val(std::borrow::Cow::Owned(v))),
+    }
+}
+
+/// The argument `if(cond, a, b)` evaluates to (`None` without `b`)
+fn if_branch<'x>(args: &'x [Node], ctx: &Ctx<'_, '_>) -> Option<&'x Node> {
+    if test(&args[0], ctx) {
+        args.get(1)
+    } else {
+        args.get(2)
+    }
+}
+
+/// Whether the value is truthy, without building it for conditions
+fn test(n: &Node, ctx: &Ctx<'_, '_>) -> bool {
+    match n {
+        Node::Not(a) => !test(a, ctx),
+        Node::Bin(Op::And, a, b) => test(a, ctx) && test(b, ctx),
+        Node::Bin(Op::Or, a, b) => test(a, ctx) || test(b, ctx),
+        Node::Bin(op @ (Op::Eq | Op::Ne), a, b) => {
+            let eq = match (eval_ev(a, ctx), eval_ev(b, ctx)) {
+                (None, None) => true,
+                (Some(x), Some(y)) => x.equals(&y),
+                _ => false,
+            };
+            eq == (*op == Op::Eq)
+        }
+        Node::Call(Func::Has, args) => {
+            eval_ev(&args[0], ctx).is_some_and(|v| v.as_str() != Some(""))
+        }
+        Node::Call(Func::Bool, args) => eval_ev(&args[0], ctx).is_some_and(|v| match v.as_str() {
+            Some(s) => !matches!(s, "" | "0" | "false" | "no"),
+            None => v.truthy(),
+        }),
+        Node::Call(Func::In, args) => {
+            let Some(x) = eval_ev(&args[0], ctx) else {
+                return false;
+            };
+            let t = x.text();
+            args[1..].iter().any(|a| match a {
+                Node::Lit(Some(Value::String(s))) => *s == *t,
+                _ => eval_ev(a, ctx).is_some_and(|v| v.text() == t),
+            })
+        }
+        Node::InSet(a, set) => eval_ev(a, ctx).is_some_and(|v| set.has(&v.text())),
+        Node::Switch(s) => test(s.pick(ctx), ctx),
+        Node::Memo(slot, a) => memo(*slot, a, ctx, truthy),
+        _ => eval_ev(n, ctx).is_some_and(|v| v.truthy()),
     }
 }
 
 fn eval(n: &Node, ctx: &Ctx<'_, '_>) -> Option<Value> {
     match n {
         Node::Lit(v) => v.clone(),
-        Node::Tag(k) => ctx.f.tag(k).map(Value::from),
+        Node::Tag(k) => ctx.tag(k).map(Value::from),
         Node::Var(v) => match v {
             Var::Id => Some(Value::Int(ctx.f.id)),
             Var::Kind => Some(Value::from(match ctx.f.kind {
@@ -1607,32 +1986,13 @@ fn eval(n: &Node, ctx: &Ctx<'_, '_>) -> Option<Value> {
                 number(length(g) * scale)
             }
         },
-        Node::Not(a) => Some(Value::Bool(!eval_ev(a, ctx).is_some_and(|v| v.truthy()))),
-        Node::Neg(a) => number(-num(&eval(a, ctx)?)?),
+        Node::Not(_) => Some(Value::Bool(test(n, ctx))),
+        Node::Neg(a) => number(-eval_ev(a, ctx)?.num()?),
         Node::Bin(op, a, b) => match op {
-            Op::And => {
-                let t = |n| eval_ev(n, ctx).is_some_and(|v| v.truthy());
-                Some(Value::Bool(t(a) && t(b)))
-            }
-            Op::Or => {
-                let t = |n| eval_ev(n, ctx).is_some_and(|v| v.truthy());
-                Some(Value::Bool(t(a) || t(b)))
-            }
-            Op::Eq | Op::Ne => {
-                let (l, r) = (eval_ev(a, ctx), eval_ev(b, ctx));
-                let eq = match (&l, &r) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => match (x.num(), y.num()) {
-                        (Some(p), Some(q)) => p == q,
-                        _ => x.text() == y.text(),
-                    },
-                    _ => false,
-                };
-                Some(Value::Bool(eq == (*op == Op::Eq)))
-            }
+            Op::And | Op::Or | Op::Eq | Op::Ne => Some(Value::Bool(test(n, ctx))),
             _ => {
-                let l = num(&eval(a, ctx)?)?;
-                let r = num(&eval(b, ctx)?)?;
+                let l = eval_ev(a, ctx)?.num()?;
+                let r = eval_ev(b, ctx)?.num()?;
                 match op {
                     Op::Add => number(l + r),
                     Op::Sub => number(l - r),
@@ -1647,6 +2007,11 @@ fn eval(n: &Node, ctx: &Ctx<'_, '_>) -> Option<Value> {
                 }
             }
         },
+        Node::Call(Func::Has | Func::Bool | Func::In, _) | Node::InSet(..) => {
+            Some(Value::Bool(test(n, ctx)))
+        }
+        Node::Switch(s) => eval(s.pick(ctx), ctx),
+        Node::Memo(slot, a) => memo(*slot, a, ctx, Option::clone),
         Node::Call(f, args) => call(*f, args, ctx),
         Node::Join(t, key, field) => {
             let key = key_string(eval(key, ctx)?);
@@ -1740,29 +2105,14 @@ fn call(f: Func, args: &[Node], ctx: &Ctx<'_, '_>) -> Option<Value> {
             let k = e(0)?;
             ctx.f.tag(&k.text()).map(Value::from)
         }
-        Has => Some(Value::Bool(e(0).is_some_and(|v| match v {
-            Ev::Str(s) => !s.is_empty(),
-            Ev::Val(v) => !matches!(v.as_ref(), Value::String(s) if s.is_empty()),
-        }))),
+        Has | Bool | In => unreachable!("evaluated by test"),
         Coalesce => args
             .iter()
             .find_map(|x| eval(x, ctx).filter(|v| !matches!(v, Value::String(s) if s.is_empty()))),
-        If => {
-            if e(0).is_some_and(|v| v.truthy()) {
-                a(1)
-            } else if args.len() > 2 {
-                a(2)
-            } else {
-                None
-            }
-        }
+        If => eval(if_branch(args, ctx)?, ctx),
         Num => number(n(0)?),
         Int => a(0).and_then(|v| int_value(&v)).map(Value::Int),
         Str => a(0).map(|v| Value::String(text(&v))),
-        Bool => Some(Value::Bool(e(0).is_some_and(|v| match &v {
-            Ev::Val(x) if !matches!(x.as_ref(), Value::String(_)) => truthy_value(x),
-            _ => !matches!(&*v.text(), "" | "0" | "false" | "no"),
-        }))),
         Meters => number(parse_meters(&e(0)?.text())?),
         LeadingInt => parse_leading_int(&e(0)?.text()).map(Value::Int),
         Round => number(n(0)?.round()),
@@ -1804,15 +2154,6 @@ fn call(f: Func, args: &[Node], ctx: &Ctx<'_, '_>) -> Option<Value> {
         Contains => Some(Value::Bool(e(0)?.text().contains(&*e(1)?.text()))),
         Len => Some(Value::Int(e(0)?.text().chars().count() as i64)),
         Utf16Len => Some(Value::Int(e(0)?.text().encode_utf16().count() as i64)),
-        In => {
-            let Some(x) = e(0) else {
-                return Some(Value::Bool(false));
-            };
-            let t = x.text();
-            Some(Value::Bool(
-                (1..args.len()).any(|i| e(i).is_some_and(|v| v.text() == t)),
-            ))
-        }
         Split => {
             let s = e(0)?;
             let s = s.text();
@@ -1969,6 +2310,10 @@ fn interpolate(stops: &[(f64, f64)], x: f64, base: f64) -> Option<f64> {
 fn relation_call(f: Func, args: &[Node], ctx: &Ctx<'_, '_>) -> Option<Value> {
     use Func::*;
     let store = ctx.relations()?;
+    // Most features are in no relation; only these have a value then
+    if ctx.memberships().is_empty() && !matches!(f, RelCount | RelAny) {
+        return None;
+    }
     let def = store.def_index(lit_str(&args[0]))?;
     let value = match f {
         RelCount => None,
@@ -2129,6 +2474,99 @@ mod tests {
         );
     }
 
+    /// The rewritten tree gives the values of the tree as written, also when they are memoized
+    #[test]
+    fn optimized_expressions_keep_their_meaning() {
+        let srcs = [
+            "if(k == 'a', 1, if(k == 'b', x, if(in(k, 'c', 'a', 'd'), 3, if(k == 'e', 4))))",
+            "if(k == 'a', 1, if(k == 'b', x, if(in(k, 'c', 'a', 'd'), 3, if(has(x), 5, 6))))",
+            "if(k == 'a', 1, if(k == '1', 2, if(k == 'b', 3, if(k == 'c', 4, if(k == 'd', 5)))))",
+            "if(k == 'a', '', if(k == 'b', null, if(k == 'c', 0, x))) == x",
+            "if(k == 'a', 1, if(x == 'a', 2, if(k == 'b', 3, if(k == 'c', 4, if(k == 'd', 5)))))",
+            "in(k, 1, 'a', null, 2.5, true)",
+            "in(num(k), 1, '2.5') or in(x, 'x', 'y')",
+            "not if(k == 'a', 0, if(k == 'b', 'q', if(k == 'c', '', 1)))",
+            "coalesce(if(k == 'a', '', if(k == 'b', null, if(k == 'c', x))), 'z')",
+        ];
+        let mut calcs: Vec<Calc> = srcs
+            .iter()
+            .chain(&srcs)
+            .map(|s| Calc::parse(s).unwrap())
+            .collect();
+        assert!(matches!(calcs[0].fast, Node::Switch(_)));
+        assert!(matches!(calcs[5].fast, Node::InSet(..)));
+        let plain = calcs.clone();
+        let mut memos = Memos::default();
+        calcs.iter_mut().for_each(|c| memos.count(c));
+        calcs.iter_mut().for_each(|c| memos.apply(c));
+        assert!(matches!(calcs[0].fast, Node::Memo(..)));
+        for k in [
+            None,
+            Some(""),
+            Some("a"),
+            Some("b"),
+            Some("c"),
+            Some("d"),
+            Some("e"),
+            Some("1"),
+            Some("1.0"),
+            Some("2.5"),
+            Some("true"),
+        ] {
+            for x in [None, Some(""), Some("x"), Some("a"), Some("0")] {
+                let tags: Vec<(&str, &str)> = [("k", k), ("x", x)]
+                    .into_iter()
+                    .filter_map(|(n, v)| Some((n, v?)))
+                    .collect();
+                let g = planetore_core::ReadyGeometry(Geometry::Point(vec![[0.5, 0.5]]));
+                let sf = SourceFeature {
+                    text_tags: &[],
+                    source: "osm",
+                    source_layer: None,
+                    kind: ElementKind::Node,
+                    id: 1,
+                    tags: &tags,
+                    geometry: &g,
+                };
+                let ctx = Ctx::new(&sf);
+                for (c, p) in calcs.iter().zip(&plain) {
+                    let want = eval(&p.root, &ctx);
+                    assert_eq!(p.eval(&ctx), want, "{p} {tags:?}");
+                    assert_eq!(c.eval(&ctx), want, "memo {p} {tags:?}");
+                    assert_eq!(test(&c.fast, &ctx), truthy(&want), "test {p} {tags:?}");
+                }
+            }
+        }
+    }
+
+    /// Sizes depend on the geometry type of the rule, so they are not shared between rules
+    #[test]
+    fn varying_expressions_are_not_memoized() {
+        for src in ["if(size_zoom(4) > 3, 1, 2) + 1", "round($area / 2 + 1) + 1"] {
+            let mut c = [Calc::parse(src).unwrap(), Calc::parse(src).unwrap()];
+            let before = c.clone();
+            let mut memos = Memos::default();
+            c.iter_mut().for_each(|c| memos.count(c));
+            c.iter_mut().for_each(|c| memos.apply(c));
+            assert_eq!(c, before);
+        }
+    }
+
+    /// Tags sharing a mask bit, and names that differ only where the bit does not look
+    #[test]
+    fn tag_mask_never_hides_a_tag() {
+        let names: Vec<String> = (0..500).map(|i| format!("k{i}:x")).collect();
+        for w in names.chunks(3) {
+            let tags: Vec<(&str, &str)> = w.iter().map(|k| (k.as_str(), k.as_str())).collect();
+            for k in &names {
+                let want = w.contains(k).then(|| Value::from(k.as_str()));
+                assert_eq!(ev(&format!("tag('{k}')"), &tags), want, "{k}");
+                assert_eq!(ev(k, &tags), want, "{k}");
+            }
+        }
+        assert_eq!(ev("tag('')", &[("", "x")]), Some(Value::from("x")));
+    }
+
     /// Expressions that only compare, test truthiness or read strings borrow tags and literals;
     /// mixing numbers, strings, empty values and null must give the same results as with owned
     /// values
@@ -2174,6 +2612,19 @@ mod tests {
             ("in(n, 2, '1.0')", b(true)),
             ("in(n, 1)", b(false)),
             ("in(missing, 1)", b(false)),
+            ("in(n, 1.5, k, name, '1.0')", b(true)),
+            ("n == ' 1 '", b(true)),
+            ("n == '+1'", b(true)),
+            ("'inf' == 'infinity'", b(false)),
+            ("'.5' == '0.50'", b(true)),
+            ("if(e, 'a', name) == 'X'", b(true)),
+            ("if(e, 'a') == null", b(true)),
+            ("coalesce(missing, e, name) == 'X'", b(true)),
+            ("coalesce(missing, e) == null", b(true)),
+            ("bool(if(w, 'no', 1))", b(false)),
+            ("has(coalesce(e, 0))", b(true)),
+            ("-n < if(w, z)", b(true)),
+            ("(missing < 1) == null", b(true)),
             ("contains(s, ';')", b(true)),
             ("starts_with(1.5, 1)", b(true)),
             ("if(e, 1, 2)", Some(Value::Int(2))),

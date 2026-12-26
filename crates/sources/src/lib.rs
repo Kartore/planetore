@@ -216,16 +216,23 @@ pub fn read_table(
     external::read_table(format, path, &Options::parse(format, options)?)
 }
 
-/// Reads as a table including geometry (schema `joins` with `geometry: true`).
+/// Reads as a table including geometry (schema `joins` with `geometry: true`). With `bbox` (lon/lat
+/// `[west, south, east, north]`), rows outside it may be left out, where the format can skip them
+/// without reading them; callers that need only rows inside still have to filter.
 pub fn read_table_with_geometry(
     kind: &str,
     path: &Path,
     options: &BTreeMap<String, serde_json::Value>,
+    bbox: Option<[f64; 4]>,
 ) -> Result<Vec<external::TableRow>> {
     let Some(format) = Format::from_type(kind) else {
         bail!("type '{kind}' cannot be used as a join table");
     };
-    external::read_table_with_geometry(format, path, &Options::parse(format, options)?)
+    let options = Options {
+        bbox,
+        ..Options::parse(format, options)?
+    };
+    external::read_table_with_geometry(format, path, &options)
 }
 
 #[cfg(test)]

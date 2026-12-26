@@ -2289,10 +2289,15 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
             // For `read_bounds: strict` sources, drop rows outside the bounds' bbox, like the
             // source's features (avoids holding worldwide Natural Earth country polygons or lake centerlines).
             let keep = strict_bounds_world(def, bounds);
+            // Formats that can skip rows outside a bbox read only those around it (a little more, as
+            // the filter below decides in world coordinates)
+            let bbox = bounds
+                .filter(|_| keep.is_some())
+                .map(|[w, s, e, n]| [w - 1e-6, s - 1e-6, e + 1e-6, n + 1e-6]);
             let mut rows = Vec::new();
             for p in &paths {
                 rows.extend(
-                    planetore_sources::read_table_with_geometry(&kind, p, &def.options)
+                    planetore_sources::read_table_with_geometry(&kind, p, &def.options, bbox)
                         .with_context(|| format!("join '{name}': read {}", p.display()))?
                         .into_iter()
                         .filter(|(_, g)| {

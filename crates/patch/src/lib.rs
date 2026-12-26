@@ -95,8 +95,9 @@ pub fn load_mask(paths: &[impl AsRef<Path>], kind: Option<&str>) -> Result<Mask>
                 )
             })?,
         };
-        let rows = planetore_sources::read_table_with_geometry(kind, path, &Default::default())
-            .with_context(|| format!("read mask {}", path.display()))?;
+        let rows =
+            planetore_sources::read_table_with_geometry(kind, path, &Default::default(), None)
+                .with_context(|| format!("read mask {}", path.display()))?;
         for (_, g) in rows {
             match g {
                 Some(g @ planetore_core::Geometry::Polygon(_)) => geometries.push(g),
