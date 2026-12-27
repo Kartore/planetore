@@ -427,6 +427,150 @@ pub fn merge_lines_drop_short(
     });
 }
 
+/// Key of the leftmost edge of a ring: the overlay sorts edges by their smaller endpoint and then
+/// the larger one, and extracts shapes in that order.
+fn leftmost_link(ring: &[IPoint]) -> ([i32; 2], [i32; 2]) {
+    let n = ring.len().saturating_sub(1);
+    if n == 0 {
+        return ([i32::MAX; 2], [i32::MAX; 2]);
+    }
+    let mut ai = 0;
+    for i in 1..n {
+        if ring[i] < ring[ai] {
+            ai = i;
+        }
+    }
+    let prev = ring[(ai + n - 1) % n];
+    let next = ring[(ai + 1) % n];
+    (ring[ai], if prev < next { prev } else { next })
+}
+
+/// Normalizes a valid single ring the way the overlay's union does: drops duplicate and collinear
+/// vertices, orients it positive and starts it at the predecessor of the smallest vertex.
+fn normalize_union_ring(ring: &[IPoint]) -> Option<Vec<IPoint>> {
+    if ring.len() < 4 || ring[0] != ring[ring.len() - 1] {
+        return None;
+    }
+    let mut pts: Vec<IPoint> = ring[..ring.len() - 1].to_vec();
+    loop {
+        pts.dedup();
+        while pts.len() > 1 && pts[0] == pts[pts.len() - 1] {
+            pts.pop();
+        }
+        if pts.len() < 3 {
+            return None;
+        }
+        let n = pts.len();
+        let mut out = Vec::with_capacity(n);
+        let mut changed = false;
+        for i in 0..n {
+            let prev = pts[(i + n - 1) % n];
+            let cur = pts[i];
+            let next = pts[(i + 1) % n];
+            let cross = (cur[0] - prev[0]) as i64 * (next[1] - cur[1]) as i64
+                - (cur[1] - prev[1]) as i64 * (next[0] - cur[0]) as i64;
+            if cross == 0 {
+                changed = true;
+            } else {
+                out.push(cur);
+            }
+        }
+        pts = out;
+        if !changed {
+            break;
+        }
+    }
+    let mut r = pts;
+    r.push(r[0]);
+    let area = ring_area2(&r);
+    if area == 0 {
+        return None;
+    }
+    if area < 0 {
+        r.reverse();
+    }
+    let n = r.len() - 1;
+    let mut ai = 0;
+    for i in 1..n {
+        if r[i] < r[ai] {
+            ai = i;
+        }
+    }
+    let bi = (ai + n - 1) % n;
+    let mut out: Vec<IPoint> = (0..n).map(|k| r[(bi + k) % n]).collect();
+    out.push(out[0]);
+    Some(out)
+}
+
+/// Unions a group of valid polygons with identical attributes. Polygons whose bounding boxes
+/// overlap no other polygon's cannot touch or overlap them, so single-ring ones are normalized
+/// without the overlay; only the remaining polygons (including any with holes) go through it
+/// together. Shapes are re-sorted into the overlay's leftmost-link order.
+fn merge_polygon_group(polys: Vec<Vec<Vec<IPoint>>>) -> Vec<Vec<Vec<IPoint>>> {
+    let count = polys.len();
+    let mut boxes = Vec::with_capacity(count);
+    let mut valid = Vec::with_capacity(count);
+    for poly in &polys {
+        if let Some(r) = poly.first()
+            && !r.is_empty()
+        {
+            let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+            for q in r {
+                b = [
+                    b[0].min(q[0]),
+                    b[1].min(q[1]),
+                    b[2].max(q[0]),
+                    b[3].max(q[1]),
+                ];
+            }
+            boxes.push(b);
+            valid.push(true);
+        } else {
+            boxes.push([0; 4]);
+            valid.push(false);
+        }
+    }
+    let mut overlap: Vec<bool> = valid.iter().map(|v| !v).collect();
+    let mut order: Vec<usize> = (0..count).filter(|&i| valid[i]).collect();
+    order.sort_unstable_by_key(|&i| boxes[i][0]);
+    let mut active: Vec<usize> = Vec::new();
+    for &i in &order {
+        let bi = boxes[i];
+        active.retain(|&j| boxes[j][2] >= bi[0]);
+        for &j in &active {
+            if overlap[i] && overlap[j] {
+                continue;
+            }
+            let bj = boxes[j];
+            if bj[1] <= bi[3] && bj[3] >= bi[1] {
+                overlap[i] = true;
+                overlap[j] = true;
+            }
+        }
+        active.push(i);
+    }
+    let mut out: Vec<Vec<Vec<IPoint>>> = Vec::with_capacity(count);
+    let mut overlay_polys: Vec<Vec<Vec<IPoint>>> = Vec::new();
+    for (i, poly) in polys.into_iter().enumerate() {
+        if !overlap[i]
+            && poly.len() == 1
+            && let Some(r) = normalize_union_ring(&poly[0])
+        {
+            out.push(vec![r]);
+        } else {
+            overlay_polys.push(poly);
+        }
+    }
+    if !overlay_polys.is_empty() {
+        out.extend(fix_polygons(&overlay_polys).unwrap_or(overlay_polys));
+    }
+    out.sort_by_key(|p| {
+        p.first()
+            .map_or(([i32::MAX; 2], [i32::MAX; 2]), |r| leftmost_link(r))
+    });
+    out
+}
+
 /// Merges polygons with identical attributes (removing overlaps and shared edges) and drops small
 /// polygons and holes.
 pub fn merge_polygons(features: &mut Vec<TileFeature>, opts: &PolygonMerge) {
@@ -440,7 +584,9 @@ pub fn merge_polygons(features: &mut Vec<TileFeature>, opts: &PolygonMerge) {
             })
             .collect();
         // A single polygon was already fixed when sliced into tiles; nothing to merge.
-        let polys = if n > 1 {
+        let polys = if n > 1 && polys.len() > 1 {
+            merge_polygon_group(polys)
+        } else if n > 1 {
             fix_polygons(&polys).unwrap_or(polys)
         } else {
             polys
