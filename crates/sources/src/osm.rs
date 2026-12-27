@@ -86,8 +86,8 @@ pub struct OsmPbfSource {
 struct MpRelation {
     id: i64,
     tags: Vec<(String, String)>,
-    /// Member way IDs and whether the role is inner.
-    ways: Vec<(i64, bool)>,
+    /// Member way IDs with the inner role in the low bit (`id << 1 | inner`).
+    ways: Vec<i64>,
 }
 
 /// Member way kept in pass 2 (coordinates packed with [`pack`]).
@@ -711,7 +711,9 @@ impl OsmPbfSource {
                             ways: r
                                 .members()
                                 .filter(|m| m.member_type == RelMemberType::Way)
-                                .map(|m| (m.member_id, m.role().is_ok_and(|r| r == "inner")))
+                                .map(|m| {
+                                    (m.member_id << 1) | m.role().is_ok_and(|r| r == "inner") as i64
+                                })
                                 .collect(),
                         });
                     }
@@ -792,6 +794,10 @@ impl OsmPbfSource {
         let mut late_nodes = 0u64;
         // The packed table's encoding is done in parallel too.
         let encode_runs = matches!(kind, NodeStoreKind::Packed | NodeStoreKind::Auto);
+        // Reuse feature workers across blocks: creating one per block reserved (and dropped) a
+        // flush-sized record buffer for every node and way block.
+        let workers = Mutex::new(Vec::new());
+        let max_workers = rayon::current_num_threads().max(1);
         // Nodes: collected in parallel, then sent to the store in block order (to keep the order).
         let first = |_: usize, blob: osmpbf::Blob| -> Result<NodePart> {
             let offset = blob.offset().map_or(u64::MAX, |o| o.0);
@@ -808,15 +814,25 @@ impl OsmPbfSource {
                 );
             }
             let coords = {
-                let (mut w, mut tags) = (ctx.worker(), Vec::new());
-                process_nodes(
+                let mut w = workers
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .unwrap_or_else(|| ctx.worker());
+                let mut tags = Vec::new();
+                let coords = process_nodes(
                     &self.name,
                     &block,
                     &mut w,
                     &mut tags,
                     &stats,
                     !locations_on_ways,
-                )
+                );
+                let mut pool = workers.lock().unwrap();
+                if pool.len() < max_workers {
+                    pool.push(w);
+                }
+                coords
             };
             let coords = match encode_runs.then(|| PackedRun::encode(&coords)).flatten() {
                 Some(run) => NodeCoords::Run(run),
@@ -856,6 +872,7 @@ impl OsmPbfSource {
                     Some(planetore_core::stats::CacheReservation::new(s.file_bytes()));
                 drop(store.set(s));
             }
+            let workers = &workers;
             Ok(Some(Box::new(move || {
                 let ways = Ways {
                     source: &self.name,
@@ -864,9 +881,18 @@ impl OsmPbfSource {
                     untagged: plugins,
                     stats,
                 };
-                let mut w = ctx.worker();
+                let mut w = workers
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .unwrap_or_else(|| ctx.worker());
                 let (mut tags, mut refs, mut locs) = (Vec::new(), Vec::new(), Vec::new());
-                Ok(ways.process(&block, &mut w, &mut tags, &mut refs, &mut locs))
+                let found = ways.process(&block, &mut w, &mut tags, &mut refs, &mut locs);
+                let mut pool = workers.lock().unwrap();
+                if pool.len() < max_workers {
+                    pool.push(w);
+                }
+                Ok(found)
             })))
         };
         let on_second = |_: usize, found: Vec<(i64, StoredWay)>| -> Result<()> {
@@ -973,7 +999,9 @@ impl RelationGeometry<'_> {
         let r = self.relation;
         let mut members = Vec::with_capacity(r.ways.len());
         let mut missing = 0;
-        for &(id, inner) in &r.ways {
+        for &w in &r.ways {
+            let id = w >> 1;
+            let inner = (w & 1) != 0;
             // Skip missing members (ways outside the extract) and build from the remaining closed
             // rings (as Planetiler does).
             let Some(w) = self.ways.get(id) else {
@@ -1222,10 +1250,26 @@ impl Ways<'_> {
         let mut kept = Vec::new();
         let mut n = 0u64;
         let mut tagged = 0u64;
+        // Way IDs are ascending in type-sorted PBFs, so walk the sorted member list with a cursor
+        // instead of binary searching for every way.
+        let mut member_cursor = 0usize;
+        let mut last_id = i64::MIN;
         for g in block.groups() {
             for way in g.ways() {
                 n += 1;
-                let member = self.members.binary_search(&way.id()).is_ok();
+                let id = way.id();
+                let member = if self.members.is_empty() {
+                    false
+                } else if id < last_id || last_id == i64::MIN {
+                    member_cursor = self.members.partition_point(|&m| m < id);
+                    self.members.get(member_cursor) == Some(&id)
+                } else {
+                    while member_cursor < self.members.len() && self.members[member_cursor] < id {
+                        member_cursor += 1;
+                    }
+                    self.members.get(member_cursor) == Some(&id)
+                };
+                last_id = id;
                 tags.clear();
                 tags.extend(way.tags());
                 if tags.is_empty() && !member && !self.untagged {
@@ -1245,7 +1289,7 @@ impl Ways<'_> {
                     cache: OnceCell::new(),
                 };
                 if member && let Some(s) = geom.stored() {
-                    kept.push((way.id(), s));
+                    kept.push((id, s));
                 }
                 if tags.is_empty() && !self.untagged {
                     continue;
@@ -1256,7 +1300,7 @@ impl Ways<'_> {
                     source: self.source,
                     source_layer: None,
                     kind: ElementKind::Way,
-                    id: way.id(),
+                    id,
                     tags,
                     geometry: &geom,
                 });
@@ -1352,7 +1396,7 @@ impl OsmPbfSource {
         };
         let mut members: Vec<i64> = relations
             .iter()
-            .flat_map(|r| r.ways.iter().map(|&(id, _)| id))
+            .flat_map(|r| r.ways.iter().map(|&w| w >> 1))
             .collect();
         members.sort_unstable();
         members.dedup();
