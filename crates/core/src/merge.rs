@@ -3927,7 +3927,7 @@ mod tests {
             }
         };
         let (left, right) = (fix(left), fix(right));
-        let area = |fs: &[TileFeature]| -> i64 {
+        let area = |fs: &[TileFeature]| -> i128 {
             fs.iter()
                 .map(|f| match &f.geometry {
                     TileGeometry::Polygon(ps) => ps.iter().flatten().map(|r| ring_area2(r)).sum(),
@@ -3963,7 +3963,7 @@ mod tests {
         // One polygon without holes (gaps).
         assert_eq!(union.len(), 1, "{union:?}");
         assert_eq!(union[0].len(), 1, "{union:?}");
-        let union_area: i64 = union.iter().flatten().map(|r| ring_area2(r)).sum();
+        let union_area: i128 = union.iter().flatten().map(|r| ring_area2(r)).sum();
         assert_eq!(union_area, area(&fs));
         assert_eq!(area(&fs), before);
     }

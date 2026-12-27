@@ -415,7 +415,15 @@ pub fn serialize_directory(entries: &[Entry]) -> Vec<u8> {
 pub fn deserialize_directory(compressed: &[u8]) -> Result<Vec<Entry>> {
     let raw = gunzip(compressed)?;
     let mut r = Reader::new(&raw);
-    let n = r.varint()? as usize;
+    let n = usize::try_from(r.varint()?).context("bad directory entry count")?;
+    // Every entry needs at least four bytes (tile ID, run length, length and offset varints).
+    // Reject a count that cannot fit before allocating: a damaged file must not be able to make
+    // us reserve an arbitrary amount of memory.
+    let remaining = raw.len() - r.pos;
+    ensure!(
+        n <= remaining / 4,
+        "directory entry count {n} is too large for {remaining} bytes"
+    );
     let mut entries = vec![
         Entry {
             tile_id: 0,
@@ -427,19 +435,24 @@ pub fn deserialize_directory(compressed: &[u8]) -> Result<Vec<Entry>> {
     ];
     let mut last = 0u64;
     for e in entries.iter_mut() {
-        last += r.varint()?;
+        last = last
+            .checked_add(r.varint()?)
+            .context("directory tile ID overflow")?;
         e.tile_id = last;
     }
     for e in entries.iter_mut() {
-        e.run_length = r.varint()? as u32;
+        e.run_length = u32::try_from(r.varint()?).context("directory run length is too large")?;
     }
     for e in entries.iter_mut() {
-        e.length = r.varint()? as u32;
+        e.length = u32::try_from(r.varint()?).context("directory entry length is too large")?;
     }
     for i in 0..n {
         let v = r.varint()?;
         entries[i].offset = if v == 0 && i > 0 {
-            entries[i - 1].offset + entries[i - 1].length as u64
+            entries[i - 1]
+                .offset
+                .checked_add(entries[i - 1].length as u64)
+                .context("directory offset overflow")?
         } else {
             v.checked_sub(1).context("bad directory offset")?
         };
@@ -873,7 +886,12 @@ impl PmtilesReader {
 
     /// Tile data an entry points to (still compressed).
     pub fn entry_data(&self, e: &Entry) -> Result<&[u8]> {
-        self.slice(self.header.data_offset + e.offset, e.length as u64)
+        let offset = self
+            .header
+            .data_offset
+            .checked_add(e.offset)
+            .context("tile data offset overflows")?;
+        self.slice(offset, e.length as u64)
     }
 
     fn slice(&self, offset: u64, len: u64) -> Result<&[u8]> {
@@ -917,12 +935,16 @@ impl PmtilesReader {
     }
 
     fn leaf(&self, e: &Entry) -> Result<Vec<Entry>> {
-        let offset = self.header.leaf_offset + e.offset;
+        let offset = self
+            .header
+            .leaf_offset
+            .checked_add(e.offset)
+            .context("leaf directory offset overflows")?;
         deserialize_directory(self.slice(offset, e.length as u64)?).with_context(|| {
             format!(
                 "read the leaf directory for tiles from {} (bytes {offset}..{}): the file is damaged",
                 TileCoord::from_tile_id(e.tile_id),
-                offset + e.length as u64
+                offset.saturating_add(e.length as u64)
             )
         })
     }
@@ -974,8 +996,12 @@ impl PmtilesReader {
         for e in self.entry_iter() {
             let e = e?;
             let d = self.entry_data(&e)?;
-            for i in 0..e.run_length as u64 {
-                out.push((TileCoord::from_tile_id(e.tile_id + i), d));
+            let end = e
+                .tile_id
+                .checked_add(e.run_length as u64)
+                .context("tile ID run overflows")?;
+            for id in e.tile_id..end {
+                out.push((TileCoord::from_tile_id(id), d));
             }
         }
         Ok(out)
@@ -1013,7 +1039,11 @@ pub fn find_in_directories<D: AsRef<[Entry]>>(
             dir = leaf(&e)?;
             continue;
         }
-        return Ok((id < e.tile_id + e.run_length as u64).then_some(e));
+        let end = e
+            .tile_id
+            .checked_add(e.run_length as u64)
+            .context("directory run length overflows tile IDs")?;
+        return Ok((id < end).then_some(e));
     }
     bail!("leaf directories are nested too deeply")
 }
@@ -1026,7 +1056,11 @@ pub fn count_per_zoom(
     let mut out = std::collections::BTreeMap::<u8, (u64, u64)>::new();
     for e in entries {
         let e = e?;
-        let (mut id, end) = (e.tile_id, e.tile_id + e.run_length as u64);
+        let end = e
+            .tile_id
+            .checked_add(e.run_length as u64)
+            .context("tile ID run overflows")?;
+        let mut id = e.tile_id;
         while id < end {
             // PMTiles tile IDs go up to zoom 31 (the first zoom-32 ID still fits in u64).
             let z = (0..=31u8)
@@ -1035,8 +1069,13 @@ pub fn count_per_zoom(
             let next = crate::tileid::zoom_base(z + 1).min(end);
             ensure!(next > id, "tile id {id} is out of range");
             let c = out.entry(z).or_default();
-            c.0 += next - id;
-            c.1 += (next - id) * e.length as u64;
+            c.0 = c.0.checked_add(next - id).context("tile count overflows")?;
+            let bytes = (next - id)
+                .checked_mul(e.length as u64)
+                .context("tile byte count overflows")?;
+            c.1 =
+                c.1.checked_add(bytes)
+                    .context("tile byte count overflows")?;
             id = next;
         }
     }
@@ -1466,6 +1505,43 @@ pub fn merge_tilestats(layers: impl IntoIterator<Item = serde_json::Value>) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Damaged directories are reported as errors, never trusted for allocation or arithmetic.
+    #[test]
+    fn damaged_directories_are_errors() {
+        let read = |raw: &[u8]| deserialize_directory(&gzip(raw));
+        let mut raw = Vec::new();
+        write_varint(&mut raw, 1_000_000_000);
+        let err = read(&raw).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+
+        // Two entries whose offsets add up past u64::MAX.
+        let mut raw = Vec::new();
+        write_varint(&mut raw, 2);
+        write_varint(&mut raw, 0); // tile id deltas
+        write_varint(&mut raw, 0);
+        write_varint(&mut raw, 1); // run lengths
+        write_varint(&mut raw, 1);
+        write_varint(&mut raw, 2); // lengths
+        write_varint(&mut raw, 1);
+        write_varint(&mut raw, u64::MAX); // offsets: u64::MAX - 1, then continue
+        write_varint(&mut raw, 0);
+        let err = read(&raw).unwrap_err().to_string();
+        assert!(err.contains("overflow"), "{err}");
+
+        // A run whose end tile ID overflows.
+        let e = Entry {
+            tile_id: u64::MAX,
+            offset: 0,
+            length: 1,
+            run_length: 1,
+        };
+        assert!(
+            find_in_directories([e], u64::MAX, |_| -> Result<[Entry; 1]> { unreachable!() })
+                .is_err()
+        );
+        assert!(count_per_zoom([Ok(e)]).is_err());
+    }
 
     /// Leaves serialized in parallel groups: the same bytes whatever the group size, and every
     /// entry in order.

@@ -533,11 +533,11 @@ mod tests {
         assert_eq!(g, TileGeometry::Line(vec![inner]));
     }
 
-    fn area(ps: &[Vec<Vec<IPoint>>]) -> i64 {
+    fn area(ps: &[Vec<Vec<IPoint>>]) -> i128 {
         ps.iter()
             .flatten()
             .map(|r| planetore_core::geom::ring_area2(r))
-            .sum::<i64>()
+            .sum::<i128>()
             .abs()
             / 2
     }
