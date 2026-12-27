@@ -303,10 +303,14 @@ fn encode_layer_inner<F: FeatureView>(
     write_varint(&mut layer, 2);
     len_field(&mut layer, 1, name.as_bytes());
 
-    let mut keys: Vec<&str> = Vec::new();
-    let mut key_index: HashMap<&str, u32> = HashMap::default();
-    let mut values: Vec<&Value> = Vec::new();
-    let mut value_index: HashMap<ValueKey, u32> = HashMap::default();
+    // Attributes per layer are few, but values can be many (names, IDs). Reserve room up front so
+    // large layers do not rehash their way up.
+    let mut keys: Vec<&str> = Vec::with_capacity(features.len().min(16));
+    let mut key_index: HashMap<&str, u32> =
+        HashMap::with_capacity_and_hasher(features.len().min(16), Default::default());
+    let mut values: Vec<&Value> = Vec::with_capacity(features.len().min(256));
+    let mut value_index: HashMap<ValueKey, u32> =
+        HashMap::with_capacity_and_hasher(features.len().min(256), Default::default());
     for f in features {
         encode_geometry_into(f.geometry(), geom);
         if geom.is_empty() {
