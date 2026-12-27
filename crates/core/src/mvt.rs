@@ -215,7 +215,8 @@ fn rescale(g: &TileGeometry, extent: u32) -> TileGeometry {
 /// Encodes one layer with the given extent (input coordinates are in 4096 units).
 pub fn encode_layer_with_extent(name: &str, features: &[TileFeature], extent: u32) -> Vec<u8> {
     let mut scratch = EncodeScratch::default();
-    encode_layer_with_extent_scratch(name, features, extent, &mut scratch)
+    encode_layer_with_extent_into(name, features, extent, &mut scratch);
+    scratch.layer
 }
 
 #[derive(Default)]
@@ -223,14 +224,17 @@ struct EncodeScratch {
     fbuf: Vec<u8>,
     geom: Vec<u32>,
     tags: Vec<u32>,
+    /// The layer currently being encoded (reused across layers).
+    layer: Vec<u8>,
 }
 
-fn encode_layer_with_extent_scratch(
+/// Encodes one layer into `scratch.layer`.
+fn encode_layer_with_extent_into(
     name: &str,
     features: &[TileFeature],
     extent: u32,
     scratch: &mut EncodeScratch,
-) -> Vec<u8> {
+) {
     if extent != EXTENT {
         let scaled: Vec<ScaledFeature<'_>> = features
             .iter()
@@ -240,7 +244,7 @@ fn encode_layer_with_extent_scratch(
                 geometry: rescale(&f.geometry, extent),
             })
             .collect();
-        let mut out = encode_layer_inner(name, &scaled, scratch);
+        encode_layer_inner(name, &scaled, scratch);
         // Overwrite the trailing extent value.
         let tail = {
             let mut t = Vec::new();
@@ -248,12 +252,12 @@ fn encode_layer_with_extent_scratch(
             write_varint(&mut t, EXTENT as u64);
             t
         };
-        out.truncate(out.len() - tail.len());
-        tag(&mut out, 5, WT_VARINT);
-        write_varint(&mut out, extent as u64);
-        return out;
+        scratch.layer.truncate(scratch.layer.len() - tail.len());
+        tag(&mut scratch.layer, 5, WT_VARINT);
+        write_varint(&mut scratch.layer, extent as u64);
+        return;
     }
-    encode_layer_inner(name, features, scratch)
+    encode_layer_inner(name, features, scratch);
 }
 
 trait FeatureView {
@@ -292,16 +296,17 @@ impl FeatureView for ScaledFeature<'_> {
     }
 }
 
-fn encode_layer_inner<F: FeatureView>(
-    name: &str,
-    features: &[F],
-    scratch: &mut EncodeScratch,
-) -> Vec<u8> {
-    let EncodeScratch { fbuf, geom, tags } = scratch;
-    let mut layer = Vec::new();
-    tag(&mut layer, 15, WT_VARINT);
-    write_varint(&mut layer, 2);
-    len_field(&mut layer, 1, name.as_bytes());
+fn encode_layer_inner<F: FeatureView>(name: &str, features: &[F], scratch: &mut EncodeScratch) {
+    let EncodeScratch {
+        fbuf,
+        geom,
+        tags,
+        layer,
+    } = scratch;
+    layer.clear();
+    tag(layer, 15, WT_VARINT);
+    write_varint(layer, 2);
+    len_field(layer, 1, name.as_bytes());
 
     // Attributes per layer are few, but values can be many (names, IDs). Reserve room up front so
     // large layers do not rehash their way up.
@@ -340,18 +345,17 @@ fn encode_layer_inner<F: FeatureView>(
         tag(fbuf, 3, WT_VARINT);
         write_varint(fbuf, f.geometry().geometry_type() as u64);
         packed(fbuf, 4, geom);
-        len_field(&mut layer, 2, fbuf);
+        len_field(layer, 2, fbuf);
     }
     for k in keys {
-        len_field(&mut layer, 3, k.as_bytes());
+        len_field(layer, 3, k.as_bytes());
     }
     for v in values {
         encode_value(fbuf, v);
-        len_field(&mut layer, 4, fbuf);
+        len_field(layer, 4, fbuf);
     }
-    tag(&mut layer, 5, WT_VARINT);
-    write_varint(&mut layer, EXTENT as u64);
-    layer
+    tag(layer, 5, WT_VARINT);
+    write_varint(layer, EXTENT as u64);
 }
 
 /// Builds a tile from (layer name, features) pairs, skipping empty layers.
@@ -369,8 +373,8 @@ pub fn encode_tile_with_extent<'a>(
         if features.is_empty() {
             continue;
         }
-        let l = encode_layer_with_extent_scratch(name, features, extent, &mut scratch);
-        len_field(&mut tile, 3, &l);
+        encode_layer_with_extent_into(name, features, extent, &mut scratch);
+        len_field(&mut tile, 3, &scratch.layer);
     }
     tile
 }
