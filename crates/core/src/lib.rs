@@ -12,6 +12,7 @@ pub mod feature;
 pub mod files;
 pub mod fill;
 pub mod geom;
+pub mod incremental;
 pub mod join;
 pub mod label;
 pub mod limit;

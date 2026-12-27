@@ -21,6 +21,8 @@ planetore join [OPTIONS] --output <OUTPUT> <INPUTS>...
 
 | オプション | 説明 |
 |---|---|
+| `--log-level <LEVEL>` | ログレベル（error / warn / info / debug / trace）。デフォルト：RUST_LOG、無ければ info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | ログ形式：plain（人間向け）または json（コンテナのログ収集向けに1行1 JSON オブジェクト） [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `-o, --output <OUTPUT>` | 出力（`.mbtiles` なら MBTiles、`/` で終わればディレクトリ） |
 | `--exclude-layers <LAYERS>` | これらのレイヤーを除く（カンマ区切り。`--rename` 後の名前） |
 | `--layers <LAYERS>` | これらのレイヤーだけを残す（カンマ区切り。`--rename` 後の名前） |

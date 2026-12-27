@@ -25,6 +25,7 @@ Planetore はサブコマンドを持つ1つのコマンドです。すべての
 | `readings`, `wikidata`, `dict` | 日本語テキスト機能のための読み、Wikidata の名称翻訳、辞書を準備する |
 | `json-schema` | スキーマ形式の JSON Schema を出力する（エディターの補完用） |
 | `completions` | シェル補完スクリプトを出力する |
+| `doctor` | 実行環境を確認する（CPU、メモリ / cgroup 制限、一時・出力ディレクトリの書き込み可否、空き容量） |
 
 ## `build` の主なオプション
 
@@ -35,6 +36,9 @@ Planetore はサブコマンドを持つ1つのコマンドです。すべての
 - `--part K/N` で N 個のパートのうち1つをビルドし、`merge` で結合する
 - `--explain w123` で、あるフィーチャーがどのルールでどのレイヤー・ズーム・属性になったか表示する
 - `--watch` でスキーマや入力が変わったら再ビルドする（`serve` と一緒に使う）
+- `--incremental` で、スキーマ・入力・出力に影響するオプションが前回から変わっていなければビルドを省略する（入力の SHA-256 フィンガープリントを持つマニフェストを使用。変更された入力はログに出る）。`--verify-inputs` はサイズと mtime が同じ入力も再ハッシュする
+- `--download-only` で不足入力を取得して終了し、`--offline` でネットワークアクセスを禁止し、`--dry-run` で書き込みやダウンロードをせずにビルド内容を表示する
+- `--log-format json` で1行1 JSON のログを出力し、主なオプションは `PLANETORE_*` 環境変数（`PLANETORE_TMP_DIR`、`PLANETORE_THREADS` など）から設定できる
 - `-o s3://bucket/key.pmtiles` や `gs://bucket/key.pmtiles` でオブジェクトストレージに直接出力できる
 
 ## 使用例
@@ -82,3 +86,4 @@ planetore json-schema -o planetore.schema.json
 - [`dict`](/ja/reference/cli/dict/)
 - [`json-schema`](/ja/reference/cli/json-schema/)
 - [`completions`](/ja/reference/cli/completions/)
+- [`doctor`](/ja/reference/cli/doctor/)

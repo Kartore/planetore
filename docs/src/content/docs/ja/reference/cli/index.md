@@ -10,7 +10,7 @@ description: "すべての planetore コマンドとオプション（CLI ヘル
 ## 使い方
 
 ```sh
-planetore <COMMAND>
+planetore [OPTIONS] <COMMAND>
 ```
 
 ## コマンド
@@ -35,11 +35,14 @@ planetore <COMMAND>
 | [`dict`](/ja/reference/cli/dict/) | スキーマの `segmenter:` 用の辞書をダウンロードする（`segmenter: {download: NAME}` のスキーマでは `build --download` が行う）、または一覧する |
 | [`serve`](/ja/reference/cli/serve/) | ローカルの HTTP サーバーから PMTiles / MBTiles を配信し、ブラウザー（MapLibre）で表示する |
 | [`completions`](/ja/reference/cli/completions/) | シェル補完スクリプトを出力する（例：`planetore completions bash > ~/.local/share/bash-completion/completions/planetore`） |
+| [`doctor`](/ja/reference/cli/doctor/) | コンテナ実行向けに実行環境（CPU、メモリ / cgroup 制限、一時・出力ディレクトリ、空き容量）を確認する |
 
 ## オプション
 
 | オプション | 説明 |
 |---|---|
+| `--log-level <LEVEL>` | ログレベル（error / warn / info / debug / trace）。デフォルト：RUST_LOG、無ければ info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | ログ形式：plain（人間向け）または json（コンテナのログ収集向けに1行1 JSON オブジェクト） [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `-h, --help` | ヘルプを表示する |
 | `-V, --version` | バージョンを表示する |
 

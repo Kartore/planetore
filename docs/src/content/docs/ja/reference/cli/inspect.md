@@ -21,6 +21,8 @@ planetore inspect [OPTIONS] <FILE>
 
 | オプション | 説明 |
 |---|---|
+| `--log-level <LEVEL>` | ログレベル（error / warn / info / debug / trace）。デフォルト：RUST_LOG、無ければ info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | ログ形式：plain（人間向け）または json（コンテナのログ収集向けに1行1 JSON オブジェクト） [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `--tile <TILE>` | このタイルのフィーチャーを JSON で表示する（`z/x/y`、またはその点を含むタイルを `14/139.767,35.681` のように `z/lon,lat` で指定） |
 | `--geojson` | `--tile` のフィーチャーをタイル座標ではなく経緯度の GeoJSON（FeatureCollection）で出力する（QGIS などに重ねる用）。`--tile` が無ければ `--zoom`（デフォルトは最大ズーム）の全タイルのフィーチャーを GeoJSONSeq で出力する（属性 `_tile` に `z/x/y`。バッファーは隣接タイルと重なる） |
 | `--layer <LAYER>` | `--tile` / `--attributes` で表示するレイヤー（カンマ区切り） |

@@ -21,6 +21,8 @@ planetore readings [OPTIONS] <INPUTS>...
 
 | オプション | 説明 |
 |---|---|
+| `--log-level <LEVEL>` | ログレベル（error / warn / info / debug / trace）。デフォルト：RUST_LOG、無ければ info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | ログ形式：plain（人間向け）または json（コンテナのログ収集向けに1行1 JSON オブジェクト） [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `-o, --output <OUTPUT>` | 出力 TSV（name、reading、count） |
 | `--source <NAME=PATH>` | スキーマのソースパスを上書きする（build と同じ） |
 | `--arg <NAME=VALUE>` | スキーマ引数（`args:`）の値（build と同じ） |

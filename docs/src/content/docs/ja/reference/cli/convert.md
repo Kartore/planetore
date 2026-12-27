@@ -22,6 +22,8 @@ planetore convert [OPTIONS] <INPUT> <OUTPUT>
 
 | オプション | 説明 |
 |---|---|
+| `--log-level <LEVEL>` | ログレベル（error / warn / info / debug / trace）。デフォルト：RUST_LOG、無ければ info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | ログ形式：plain（人間向け）または json（コンテナのログ収集向けに1行1 JSON オブジェクト） [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `--tile-compression <gzip\|none>` | タイル圧縮（`gzip` / `none`）。デフォルト：PMTiles なら入力と同じ、それ以外は gzip |
 | `--tile-type <mvt\|mlt>` | タイル形式（`mvt` / `mlt`）。デフォルト：入力と同じ。`mlt` は MVT タイルを MapLibre Tile に変換する（`mvt` は MLT を MVT に戻す） |
 | `-h, --help` | ヘルプを表示する |

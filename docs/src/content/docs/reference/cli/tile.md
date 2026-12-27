@@ -22,6 +22,8 @@ planetore tile [OPTIONS] [FILES]...
 | Option | Description |
 |---|---|
 | `-L, --named-layer <NAME:FILE>` | File with an explicit layer name (`NAME:FILE`; repeatable; files with the same name share one layer; tippecanoe's `-L`) |
+| `--log-level <LEVEL>` | Log level (error / warn / info / debug / trace). Default: RUST_LOG, or info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | Log format: plain (human-readable) or json (one JSON object per line, for container log collectors) [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `-o, --output <OUTPUT>` | Output PMTiles (MBTiles for `.mbtiles`, a `{z}/{x}/{y}.pbf` directory if it ends with `/`; `s3://` and `gs://` URLs also work). Not needed with `--print-schema` or `--save-schema` |
 | `-l, --layer <LAYER>` | Put all files into one layer with this name (tippecanoe's `-l`) |
 | `-n, --name <NAME>` | Tileset name (default: the layer name or the first file's name; tippecanoe's `-n`) |
@@ -29,8 +31,8 @@ planetore tile [OPTIONS] [FILES]...
 | `-Z, --minzoom <MINZOOM>` | Minimum zoom (tippecanoe's `-Z`) [default: 0] |
 | `-z, --maxzoom <ZOOM\|g>` | Maximum zoom. `g` guesses it from feature spacing (tippecanoe's `-z` and `-zg`; `g` reads the files one extra time) [default: 14] |
 | `--bounds <BOUNDS>` | Output bounds (lon/lat west,south,east,north). Default: the whole world (tiles are only made where features exist) [alias: --bbox] |
-| `--tmp-dir <TMP_DIR>` | Directory for temporary files [default: system temporary directory] |
-| `--threads <THREADS>` | Number of threads (default: number of CPUs) |
+| `--tmp-dir <TMP_DIR>` | Directory for temporary files [env: PLANETORE_TMP_DIR=] [default: system temporary directory] |
+| `--threads <THREADS>` | Number of threads (default: number of CPUs) [env: PLANETORE_THREADS=] |
 | `--tile-compression <gzip\|none>` | Tile compression (`gzip` / `none`) [default: gzip] |
 | `--tile-type <mvt\|mlt>` | Tile format (`mvt` / `mlt`). `mlt` is MapLibre Tile (MapLibre GL JS 5.12 or later) [default: mvt] |
 | `--progress-interval <SECS>` | Progress log interval in seconds; 0 disables it [default: 10] |
