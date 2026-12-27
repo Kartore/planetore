@@ -16,14 +16,14 @@ use rayon::prelude::*;
 
 use crate::feature::{Feature, LayerData, LayerId, RelationInfo, SourceFeature, Value};
 use crate::fill::{FillIter, FillRect};
-use crate::geom::{Geometry, SimplifyCache, lonlat_to_world, world_to_lonlat};
+use crate::geom::{Geometry, lonlat_to_world, world_to_lonlat};
 use crate::mask::TileMask;
 use crate::mvt;
 use crate::plugin::{FinishedFeature, LayerRegistry, Plugin, TilePatch};
 use crate::pmtiles::{TileCompression, TileType, WriterOptions, gzip_capped};
 use crate::progress::{Progress, Unit, human_bytes};
 use crate::record::{SortKey, decode_feature, decode_tagged_feature};
-use crate::render::Renderer;
+use crate::render::{RenderScratch, Renderer};
 use crate::sorter::{RecordBuf, SortedRuns, Sorter, SorterSink};
 use crate::stats::peak_rss_bytes;
 use crate::tileid::TileCoord;
@@ -273,7 +273,7 @@ impl<'a> SourceContext<'a> {
             source_features: 0,
             out_features: 0,
             records: 0,
-            simplify_cache: SimplifyCache::new(),
+            render_scratch: RenderScratch::new(),
         }
     }
 }
@@ -304,7 +304,7 @@ pub struct FeatureWorker<'a> {
     source_features: u64,
     out_features: u64,
     records: u64,
-    simplify_cache: SimplifyCache,
+    render_scratch: RenderScratch,
 }
 
 impl FeatureWorker<'_> {
@@ -403,13 +403,13 @@ impl FeatureWorker<'_> {
                 self.bounds[3] = self.bounds[3].max(b[3]);
             }
             self.out_features += 1;
-            self.records += self.ctx.renderer.render_tagged_with_bbox_cached(
+            self.records += self.ctx.renderer.render_tagged_with_bbox_scratch(
                 &f,
                 &mut self.buf,
                 Some(&mut self.fills),
                 tag,
                 Some(b),
-                &mut self.simplify_cache,
+                &mut self.render_scratch,
             ) as u64;
         }
         self.features = features;

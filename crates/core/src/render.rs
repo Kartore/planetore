@@ -50,6 +50,27 @@ pub fn in_part(z: u8, id: u64, k: u32, n: u32) -> bool {
     ((id - zoom_base(z)) / block) % n as u64 == k as u64
 }
 
+/// Per-worker scratch buffers reused while rendering features.
+pub struct RenderScratch {
+    simplify: SimplifyCache,
+    attrs: Vec<u8>,
+}
+
+impl Default for RenderScratch {
+    fn default() -> Self {
+        Self {
+            simplify: SimplifyCache::new(),
+            attrs: Vec::new(),
+        }
+    }
+}
+
+impl RenderScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 impl Renderer {
     /// Union of the zoom-`z` tiles touching `bounds`, plus the buffer (world coordinates).
     pub fn reach(&self, z: u8, buffer_px: f64) -> Option<[f64; 4]> {
@@ -114,18 +135,17 @@ impl Renderer {
         self.render_tagged_with_bbox_inner(f, buf, fills, tag, bbox, None)
     }
 
-    /// Like [`Self::render_tagged_with_bbox`], reusing `cache` across features (it is reset for
-    /// each feature).
-    pub fn render_tagged_with_bbox_cached(
+    /// Like [`Self::render_tagged_with_bbox`], reusing per-worker scratch buffers across features.
+    pub fn render_tagged_with_bbox_scratch(
         &self,
         f: &Feature,
         buf: &mut RecordBuf,
         fills: Option<&mut Vec<FillRect>>,
         tag: u64,
         bbox: Option<[f64; 4]>,
-        cache: &mut SimplifyCache,
+        scratch: &mut RenderScratch,
     ) -> usize {
-        self.render_tagged_with_bbox_inner(f, buf, fills, tag, bbox, Some(cache))
+        self.render_tagged_with_bbox_inner(f, buf, fills, tag, bbox, Some(scratch))
     }
 
     fn render_tagged_with_bbox_inner(
@@ -135,12 +155,17 @@ impl Renderer {
         mut fills: Option<&mut Vec<FillRect>>,
         tag: u64,
         bbox: Option<[f64; 4]>,
-        mut cache: Option<&mut SimplifyCache>,
+        scratch: Option<&mut RenderScratch>,
     ) -> usize {
         let lo = f.min_zoom.max(self.min_zoom);
         let hi = f.max_zoom.min(self.max_zoom);
         let mut count = 0;
-        let mut attrs = Vec::new();
+        let mut local_attrs = Vec::new();
+        let (attrs_buf, mut cache) = match scratch {
+            Some(s) => (&mut s.attrs, Some(&mut s.simplify)),
+            None => (&mut local_attrs, None),
+        };
+        attrs_buf.clear();
         let mut attrs_zoom = None;
         let bbox = self.bounds.and(bbox.or_else(|| f.geometry.bbox()));
         let geometry_type = f.geometry.geometry_type();
@@ -161,9 +186,9 @@ impl Renderer {
             }
             let n_attrs = f.attrs.iter().filter(|a| a.min_zoom <= z).count();
             if attrs_zoom != Some(n_attrs) {
-                attrs.clear();
+                attrs_buf.clear();
                 let it = f.attrs.iter().filter(|a| a.min_zoom <= z);
-                encode_attrs_len(&mut attrs, n_attrs, it.map(|a| (a.key.as_str(), &a.value)));
+                encode_attrs_len(attrs_buf, n_attrs, it.map(|a| (a.key.as_str(), &a.value)));
                 attrs_zoom = Some(n_attrs);
             }
             let at_max = z == self.max_zoom;
@@ -200,21 +225,23 @@ impl Renderer {
             let num_points = std::cell::Cell::new(None);
             let attrs_n: OnceCell<Vec<u8>> = OnceCell::new();
             let value = |out: &mut Vec<u8>, g: &crate::geom::TileGeometry| {
-                let attrs = match (&f.num_points_attr, num_points.get()) {
-                    (Some(key), Some(n)) => attrs_n.get_or_init(|| {
-                        let v = Value::Int(n as i64);
-                        let mut list: Vec<(&str, &Value)> = f
-                            .attrs
-                            .iter()
-                            .filter(|a| a.min_zoom <= z && a.key != *key)
-                            .map(|a| (a.key.as_str(), &a.value))
-                            .collect();
-                        list.push((key.as_str(), &v));
-                        let mut out = Vec::new();
-                        encode_attrs(&mut out, list.into_iter());
-                        out
-                    }),
-                    _ => &attrs,
+                let attrs: &[u8] = match (&f.num_points_attr, num_points.get()) {
+                    (Some(key), Some(n)) => attrs_n
+                        .get_or_init(|| {
+                            let v = Value::Int(n as i64);
+                            let mut list: Vec<(&str, &Value)> = f
+                                .attrs
+                                .iter()
+                                .filter(|a| a.min_zoom <= z && a.key != *key)
+                                .map(|a| (a.key.as_str(), &a.value))
+                                .collect();
+                            list.push((key.as_str(), &v));
+                            let mut out = Vec::new();
+                            encode_attrs(&mut out, list.into_iter());
+                            out
+                        })
+                        .as_slice(),
+                    _ => attrs_buf.as_slice(),
                 };
                 out.extend_from_slice(attrs);
                 encode_geometry(out, g);
