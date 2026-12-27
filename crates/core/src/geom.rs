@@ -469,6 +469,18 @@ fn simplify_forced(points: &[Point], tolerance: f64, forced: i32) -> Vec<Point> 
     simplify_forced_side(points, tolerance, forced, None)
 }
 
+#[derive(Default)]
+struct SimplifyScratch {
+    keep: Vec<bool>,
+    stack: Vec<(usize, usize, i32)>,
+    sig_stack: Vec<(usize, usize, i32, f64)>,
+}
+
+thread_local! {
+    static SIMPLIFY_SCRATCH: std::cell::RefCell<SimplifyScratch> =
+        std::cell::RefCell::new(SimplifyScratch::default());
+}
+
 /// With `side = Some(s)`, points where the cross product of edge a->b and p times s is negative
 /// (removing them would shrink the polygon) are always kept.
 fn simplify_forced_side(
@@ -480,53 +492,60 @@ fn simplify_forced_side(
     if points.len() <= 2 || (tolerance <= 0.0 && forced == 0) {
         return points.to_vec();
     }
+    let n = points.len();
     let sq = tolerance.max(0.0).powi(2);
-    let mut keep = vec![false; points.len()];
-    keep[0] = true;
-    keep[points.len() - 1] = true;
-    let mut stack = vec![(0usize, points.len() - 1, forced)];
-    while let Some((first, last, forced)) = stack.pop() {
-        let force = forced > 0;
-        let mut max = if force { -1.0 } else { sq };
-        let mut index = 0;
-        // Even within tolerance, split at the farthest point outside the edge (where removal
-        // shrinks).
-        let mut outside = -1.0;
-        let mut outside_index = 0;
-        for i in first + 1..last {
-            let (a, b, p) = (points[first], points[last], points[i]);
-            let d = seg_dist2(p, a, b);
-            if d > max {
-                max = d;
-                index = i;
+    SIMPLIFY_SCRATCH.with_borrow_mut(|scratch| {
+        let keep = &mut scratch.keep;
+        keep.clear();
+        keep.resize(n, false);
+        keep[0] = true;
+        keep[n - 1] = true;
+        let stack = &mut scratch.stack;
+        stack.clear();
+        stack.push((0usize, n - 1, forced));
+        while let Some((first, last, forced)) = stack.pop() {
+            let force = forced > 0;
+            let mut max = if force { -1.0 } else { sq };
+            let mut index = 0;
+            // Even within tolerance, split at the farthest point outside the edge (where removal
+            // shrinks).
+            let mut outside = -1.0;
+            let mut outside_index = 0;
+            for i in first + 1..last {
+                let (a, b, p) = (points[first], points[last], points[i]);
+                let d = seg_dist2(p, a, b);
+                if d > max {
+                    max = d;
+                    index = i;
+                }
+                if let Some(sg) = side {
+                    let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+                    if cross * sg < 0.0 && d > outside {
+                        outside = d;
+                        outside_index = i;
+                    }
+                }
             }
-            if let Some(sg) = side {
-                let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-                if cross * sg < 0.0 && d > outside {
-                    outside = d;
-                    outside_index = i;
+            if !force && max <= sq && outside >= 0.0 {
+                max = f64::INFINITY;
+                index = outside_index;
+            }
+            if force || max > sq {
+                keep[index] = true;
+                if index - first > 1 {
+                    stack.push((first, index, forced - 1));
+                }
+                if last - index > 1 {
+                    stack.push((index, last, forced - 2));
                 }
             }
         }
-        if !force && max <= sq && outside >= 0.0 {
-            max = f64::INFINITY;
-            index = outside_index;
-        }
-        if force || max > sq {
-            keep[index] = true;
-            if index - first > 1 {
-                stack.push((first, index, forced - 1));
-            }
-            if last - index > 1 {
-                stack.push((index, last, forced - 2));
-            }
-        }
-    }
-    points
-        .iter()
-        .zip(keep)
-        .filter_map(|(p, k)| k.then_some(*p))
-        .collect()
+        points
+            .iter()
+            .zip(keep.iter())
+            .filter_map(|(p, k)| (*k).then_some(*p))
+            .collect()
+    })
 }
 
 /// Computes, per point, the squared Douglas-Peucker tolerance at which it is kept: for squared
@@ -545,26 +564,30 @@ fn simplify_significance(points: &[Point], forced: i32) -> Vec<f64> {
     if points.len() <= 2 {
         return sig;
     }
-    let mut stack = vec![(0usize, points.len() - 1, forced, f64::INFINITY)];
-    while let Some((first, last, forced, parent)) = stack.pop() {
-        let mut max = -1.0;
-        let mut index = 0;
-        for i in first + 1..last {
-            let d = seg_dist2(points[i], points[first], points[last]);
-            if d > max {
-                max = d;
-                index = i;
+    SIMPLIFY_SCRATCH.with_borrow_mut(|scratch| {
+        let stack = &mut scratch.sig_stack;
+        stack.clear();
+        stack.push((0usize, points.len() - 1, forced, f64::INFINITY));
+        while let Some((first, last, forced, parent)) = stack.pop() {
+            let mut max = -1.0;
+            let mut index = 0;
+            for i in first + 1..last {
+                let d = seg_dist2(points[i], points[first], points[last]);
+                if d > max {
+                    max = d;
+                    index = i;
+                }
+            }
+            let v = if forced > 0 { parent } else { max.min(parent) };
+            sig[index] = v;
+            if index - first > 1 {
+                stack.push((first, index, forced - 1, v));
+            }
+            if last - index > 1 {
+                stack.push((index, last, forced - 2, v));
             }
         }
-        let v = if forced > 0 { parent } else { max.min(parent) };
-        sig[index] = v;
-        if index - first > 1 {
-            stack.push((first, index, forced - 1, v));
-        }
-        if last - index > 1 {
-            stack.push((index, last, forced - 2, v));
-        }
-    }
+    });
     sig
 }
 
