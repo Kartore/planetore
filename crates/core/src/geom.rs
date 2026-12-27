@@ -553,8 +553,9 @@ fn simplify_forced_side(
 /// points do not depend on the tolerance, and a point survives iff its distance and those of all
 /// ancestor splits exceed the tolerance, so the value is the min with the parent's. Endpoints and
 /// `forced` points get infinity.
-fn simplify_significance(points: &[Point], forced: i32) -> Vec<f64> {
-    let mut sig = vec![0.0; points.len()];
+fn simplify_significance_into(points: &[Point], forced: i32, sig: &mut Vec<f64>) {
+    sig.clear();
+    sig.resize(points.len(), 0.0);
     if let Some(s) = sig.first_mut() {
         *s = f64::INFINITY;
     }
@@ -562,7 +563,7 @@ fn simplify_significance(points: &[Point], forced: i32) -> Vec<f64> {
         *s = f64::INFINITY;
     }
     if points.len() <= 2 {
-        return sig;
+        return;
     }
     SIMPLIFY_SCRATCH.with_borrow_mut(|scratch| {
         let stack = &mut scratch.sig_stack;
@@ -588,19 +589,44 @@ fn simplify_significance(points: &[Point], forced: i32) -> Vec<f64> {
             }
         }
     });
-    sig
 }
 
 /// Per-line/ring `simplify_significance` of a feature, computed in world coordinates and reused
 /// across zooms. Scales are powers of 2, so world and per-zoom distances compare exactly.
 #[derive(Default)]
+struct PartSig {
+    sig: Vec<f64>,
+    generation: u32,
+}
+
 pub struct SimplifyCache {
-    parts: Vec<Option<Vec<f64>>>,
+    parts: Vec<PartSig>,
+    generation: u32,
+}
+
+impl Default for SimplifyCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SimplifyCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            parts: Vec::new(),
+            generation: 1,
+        }
+    }
+
+    /// Starts a new feature: cached significance values are invalidated but their buffers are kept.
+    pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            for p in &mut self.parts {
+                p.generation = 0;
+            }
+            self.generation = 1;
+        }
     }
 
     /// Simplifies line/ring `part` (`world` in world coordinates) given as `scaled` at scale
@@ -618,9 +644,14 @@ impl SimplifyCache {
             return scaled.to_vec();
         }
         if self.parts.len() <= part {
-            self.parts.resize(part + 1, None);
+            self.parts.resize_with(part + 1, PartSig::default);
         }
-        let sig = self.parts[part].get_or_insert_with(|| simplify_significance(world, forced));
+        let p = &mut self.parts[part];
+        if p.generation != self.generation {
+            simplify_significance_into(world, forced, &mut p.sig);
+            p.generation = self.generation;
+        }
+        let sig = &p.sig;
         let sq = tolerance.max(0.0).powi(2) / (scale * scale);
         scaled
             .iter()

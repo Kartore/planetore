@@ -107,9 +107,35 @@ impl Renderer {
         &self,
         f: &Feature,
         buf: &mut RecordBuf,
+        fills: Option<&mut Vec<FillRect>>,
+        tag: u64,
+        bbox: Option<[f64; 4]>,
+    ) -> usize {
+        self.render_tagged_with_bbox_inner(f, buf, fills, tag, bbox, None)
+    }
+
+    /// Like [`Self::render_tagged_with_bbox`], reusing `cache` across features (it is reset for
+    /// each feature).
+    pub fn render_tagged_with_bbox_cached(
+        &self,
+        f: &Feature,
+        buf: &mut RecordBuf,
+        fills: Option<&mut Vec<FillRect>>,
+        tag: u64,
+        bbox: Option<[f64; 4]>,
+        cache: &mut SimplifyCache,
+    ) -> usize {
+        self.render_tagged_with_bbox_inner(f, buf, fills, tag, bbox, Some(cache))
+    }
+
+    fn render_tagged_with_bbox_inner(
+        &self,
+        f: &Feature,
+        buf: &mut RecordBuf,
         mut fills: Option<&mut Vec<FillRect>>,
         tag: u64,
         bbox: Option<[f64; 4]>,
+        mut cache: Option<&mut SimplifyCache>,
     ) -> usize {
         let lo = f.min_zoom.max(self.min_zoom);
         let hi = f.max_zoom.min(self.max_zoom);
@@ -121,7 +147,10 @@ impl Renderer {
         let is_point = geometry_type == GeometryType::Point;
         // Reuse simplification across zooms only with 3+ zooms; otherwise it is slower because it
         // checks every point instead of stopping at the tolerance.
-        let mut cache = (hi >= lo.saturating_add(2)).then(SimplifyCache::new);
+        let use_cache = hi >= lo.saturating_add(2);
+        if use_cache && let Some(c) = cache.as_deref_mut() {
+            c.reset();
+        }
         let mut small_total = 0;
         for z in lo..=hi {
             // In-range tiles shrink with zoom, so once outside, higher zooms are outside too.
@@ -237,7 +266,11 @@ impl Renderer {
                     count += 1;
                 },
                 if use_fill { Some(&mut on_fill) } else { None },
-                cache.as_mut(),
+                if use_cache {
+                    cache.as_deref_mut()
+                } else {
+                    None
+                },
             );
             small_total += small;
         }
