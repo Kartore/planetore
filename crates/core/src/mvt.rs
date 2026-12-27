@@ -412,8 +412,10 @@ fn decode_geometry(gtype: u64, cmds: &[u32]) -> Result<TileGeometry, DecodeError
                         *cmds.get(i + 1).ok_or(DecodeError::Eof)?,
                     );
                     i += 2;
-                    x += unzz(dx);
-                    y += unzz(dy);
+                    // Malformed tiles can make the accumulated coordinates leave i32; wrapping
+                    // matches the two's-complement deltas and must not panic (debug builds).
+                    x = x.wrapping_add(unzz(dx));
+                    y = y.wrapping_add(unzz(dy));
                     if id == 1 {
                         parts.push(Vec::new());
                     }
@@ -555,6 +557,29 @@ mod tests {
         assert_eq!(
             d[0].features[0].geometry,
             TileGeometry::Line(vec![vec![[0, 0], [512, 256]]])
+        );
+    }
+
+    #[test]
+    fn overflowing_geometry_deltas_do_not_panic() {
+        let mut fbuf = Vec::new();
+        tag(&mut fbuf, 3, WT_VARINT);
+        write_varint(&mut fbuf, 1);
+        let geom = [command(1, 1), zz(i32::MAX), 0, command(1, 1), zz(1), 0];
+        packed(&mut fbuf, 4, &geom);
+        let mut layer = Vec::new();
+        tag(&mut layer, 15, WT_VARINT);
+        write_varint(&mut layer, 2);
+        len_field(&mut layer, 1, b"l");
+        len_field(&mut layer, 2, &fbuf);
+        tag(&mut layer, 5, WT_VARINT);
+        write_varint(&mut layer, EXTENT as u64);
+        let mut tile = Vec::new();
+        len_field(&mut tile, 3, &layer);
+        let decoded = decode_tile(&tile).unwrap();
+        assert_eq!(
+            decoded[0].features[0].geometry,
+            TileGeometry::Point(vec![[i32::MAX, 0], [i32::MIN, 0]])
         );
     }
 

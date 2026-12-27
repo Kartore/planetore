@@ -3879,7 +3879,7 @@ fn tile_shared_borders_leave_no_gaps() {
         serde_json::json!({"type": "FeatureCollection", "features": fc}).to_string(),
     )
     .unwrap();
-    let run = |name: &str, extra: &[&str]| -> Vec<(i64, i64, usize)> {
+    let run = |name: &str, extra: &[&str]| -> Vec<(i128, i128, usize)> {
         let out = dir.path().join(name);
         let status = Command::new(env!("CARGO_BIN_EXE_planetore"))
             .arg("tile")
@@ -3903,7 +3903,7 @@ fn tile_shared_borders_leave_no_gaps() {
         by_tile
             .values()
             .map(|ps| {
-                let area = |ps: &[Vec<Vec<[i32; 2]>>]| -> i64 {
+                let area = |ps: &[Vec<Vec<[i32; 2]>>]| -> i128 {
                     ps.iter()
                         .flatten()
                         .map(|r| planetore_core::geom::ring_area2(r))
@@ -6155,13 +6155,13 @@ fn probe_points(g: &TileGeometry) -> Vec<[i32; 2]> {
     out
 }
 
-fn polygon_area(g: &TileGeometry) -> i64 {
+fn polygon_area(g: &TileGeometry) -> i128 {
     match g {
         TileGeometry::Polygon(ps) => {
             ps.iter()
                 .flatten()
                 .map(|r| planetore_core::geom::ring_area2(r))
-                .sum::<i64>()
+                .sum::<i128>()
                 .abs()
                 / 2
         }

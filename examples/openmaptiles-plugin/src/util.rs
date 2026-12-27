@@ -777,7 +777,7 @@ mod areas_tests {
         let TileGeometry::Polygon(p) = &fs[0].geometry else {
             unreachable!()
         };
-        let areas: Vec<i64> = p.iter().map(|q| ring_area2_abs(&q[0])).collect();
+        let areas: Vec<i128> = p.iter().map(|q| ring_area2_abs(&q[0])).collect();
         // The squares plus the gap (corners stay sharp, so it is exactly a rectangle)
         let want = 2 * 206 * 100;
         assert!(areas.contains(&want), "{areas:?}");
@@ -792,7 +792,7 @@ mod areas_tests {
         assert!(fs.is_empty());
     }
 
-    fn ring_area2_abs(r: &[[i32; 2]]) -> i64 {
+    fn ring_area2_abs(r: &[[i32; 2]]) -> i128 {
         planetore_core::geom::ring_area2(r).abs()
     }
 }

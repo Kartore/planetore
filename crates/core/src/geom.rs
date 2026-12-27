@@ -136,10 +136,13 @@ impl TileGeometry {
 }
 
 /// Twice the ring area (clockwise is positive with y pointing down).
-pub fn ring_area2(ring: &[IPoint]) -> i64 {
-    let mut a = 0i64;
+pub fn ring_area2(ring: &[IPoint]) -> i128 {
+    // i128: two i32 coordinates give products up to 2^62, and their difference can exceed i64
+    // for arbitrary tile coordinates (e.g. a damaged MVT tile). Tile-sized coordinates are far
+    // below that, but the decoder accepts any i32.
+    let mut a = 0i128;
     for w in ring.windows(2) {
-        a += w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64;
+        a += i128::from(w[0][0]) * i128::from(w[1][1]) - i128::from(w[1][0]) * i128::from(w[0][1]);
     }
     a
 }
@@ -1934,7 +1937,7 @@ mod tests {
                     else {
                         panic!("z{z} {a:?} {b:?}");
                     };
-                    let area = |ps: &Vec<Vec<Vec<IPoint>>>| -> i64 {
+                    let area = |ps: &Vec<Vec<Vec<IPoint>>>| -> i128 {
                         ps.iter().flatten().map(|r| ring_area2(r)).sum()
                     };
                     assert_eq!(area(pa).abs(), area(pb).abs(), "z{z} {}/{}", a.0, a.1);
@@ -2014,7 +2017,7 @@ mod tests {
         let outer = closed(&[[0, 0], [10, 0], [10, 10], [0, 10]]);
         let hole = closed(&[[8, 4], [14, 4], [14, 6], [8, 6]]);
         let fixed = fix_polygons(&[vec![outer, hole]]).unwrap();
-        let area: i64 = fixed.iter().map(|p| ring_area2(&p[0]).abs()).sum();
+        let area: i128 = fixed.iter().map(|p| ring_area2(&p[0]).abs()).sum();
         assert_eq!(area, 2 * (100 - 4));
     }
 
