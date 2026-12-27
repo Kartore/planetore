@@ -1050,6 +1050,11 @@ fn small_segment(line: &[Point], size: f64, scale: f64, id: u64) -> Option<Vec<P
     ])
 }
 
+thread_local! {
+    /// Reusable buffer for world-to-pixel scaled coordinates, one per slicing thread.
+    static SLICE_SCALED: RefCell<Vec<Point>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Same as [`slice_to_tiles_fill`]. When slicing one feature at several zooms, pass `cache` to
 /// reuse simplification work across zooms (same result).
 pub fn slice_to_tiles_cached(
@@ -1074,30 +1079,33 @@ pub fn slice_to_tiles_cached(
         Geometry::Line(ls) => {
             let mut out = Vec::with_capacity(ls.len());
             for (part, l) in ls.iter().enumerate() {
-                let scaled: Vec<Point> = l.iter().map(sc).collect();
-                // Length is measured after simplification (same as Planetiler). Simplification only
-                // shortens lines, so drop those already too short before simplifying.
-                let kept = line_length(&scaled) >= opts.min_size && {
-                    let s = match cache.as_deref_mut() {
-                        _ if opts.visvalingam => simplify_visvalingam(&scaled, tol, 2),
-                        Some(c) => c.simplify(part, l, &scaled, scale, tol, 0),
-                        None => simplify(&scaled, tol),
+                SLICE_SCALED.with_borrow_mut(|scaled| {
+                    scaled.clear();
+                    scaled.extend(l.iter().map(sc));
+                    // Length is measured after simplification (same as Planetiler). Simplification
+                    // only shortens lines, so drop those already too short before simplifying.
+                    let kept = line_length(scaled) >= opts.min_size && {
+                        let s = match cache.as_deref_mut() {
+                            _ if opts.visvalingam => simplify_visvalingam(scaled, tol, 2),
+                            Some(c) => c.simplify(part, l, scaled, scale, tol, 0),
+                            None => simplify(scaled, tol),
+                        };
+                        let ok = s.len() >= 2
+                            && (opts.min_size <= 0.0 || line_length(&s) >= opts.min_size);
+                        if ok {
+                            out.push(s);
+                        }
+                        ok
                     };
-                    let ok =
-                        s.len() >= 2 && (opts.min_size <= 0.0 || line_length(&s) >= opts.min_size);
-                    if ok {
-                        out.push(s);
+                    if !kept {
+                        small += 1;
+                        if let Some(id) = opts.keep_small
+                            && let Some(seg) = small_segment(scaled, opts.min_size, scale, id)
+                        {
+                            out.push(seg);
+                        }
                     }
-                    ok
-                };
-                if !kept {
-                    small += 1;
-                    if let Some(id) = opts.keep_small
-                        && let Some(seg) = small_segment(&scaled, opts.min_size, scale, id)
-                    {
-                        out.push(seg);
-                    }
-                }
+                });
             }
             PxGeom::Lines(out)
         }
@@ -1109,44 +1117,47 @@ pub fn slice_to_tiles_cached(
                 let mut rings = Vec::with_capacity(poly.len());
                 let mut outer_kept = true;
                 for (i, ring) in poly.iter().enumerate() {
-                    let scaled: Vec<Point> = ring.iter().map(sc).collect();
-                    // Size is measured after simplification (same as Planetiler); thin polygons
-                    // collapse and shrink. Short rings that are not simplified are used as is (the
-                    // unsimplified ring feeds keep_small).
-                    let (s, original) = match cache.as_deref_mut() {
-                        _ if opts.outward && scaled.len() > 4 => {
-                            (simplify_ring_outward(&scaled, tol, i == 0), Some(scaled))
+                    SLICE_SCALED.with_borrow_mut(|scaled| {
+                        scaled.clear();
+                        scaled.extend(ring.iter().map(sc));
+                        // Size is measured after simplification (same as Planetiler); thin polygons
+                        // collapse and shrink. Short rings that are not simplified are used as is
+                        // (the unsimplified ring feeds keep_small).
+                        let (s, has_original) = match cache.as_deref_mut() {
+                            _ if opts.outward && scaled.len() > 4 => {
+                                (simplify_ring_outward(scaled, tol, i == 0), true)
+                            }
+                            _ if opts.visvalingam && scaled.len() > 4 => {
+                                (simplify_visvalingam(scaled, tol, 4), true)
+                            }
+                            Some(_) if scaled.len() <= 4 => (scaled.clone(), false),
+                            Some(c) => (c.simplify(part, ring, scaled, scale, tol, 2), true),
+                            None => (simplify_ring(scaled, tol), true),
+                        };
+                        // Count points of dropped rings too (Planetiler counts the geometry before
+                        // dropping).
+                        all_points += s.len();
+                        if !outer_kept {
+                            return;
                         }
-                        _ if opts.visvalingam && scaled.len() > 4 => {
-                            (simplify_visvalingam(&scaled, tol, 4), Some(scaled))
+                        if s.len() >= 4 && ring_area_f(&s).abs() >= min_area {
+                            rings.push(s);
+                        } else if i == 0 {
+                            outer_kept = false;
+                            small += 1;
+                            if let Some(id) = opts.keep_small
+                                && let Some(sq) = small_square(
+                                    if has_original { scaled } else { &s },
+                                    opts.min_size,
+                                    scale,
+                                    id,
+                                )
+                            {
+                                rings.push(sq);
+                            }
                         }
-                        Some(_) if scaled.len() <= 4 => (scaled, None),
-                        Some(c) => (c.simplify(part, ring, &scaled, scale, tol, 2), Some(scaled)),
-                        None => (simplify_ring(&scaled, tol), Some(scaled)),
-                    };
+                    });
                     part += 1;
-                    // Count points of dropped rings too (Planetiler counts the geometry before
-                    // dropping).
-                    all_points += s.len();
-                    if !outer_kept {
-                        continue;
-                    }
-                    if s.len() >= 4 && ring_area_f(&s).abs() >= min_area {
-                        rings.push(s);
-                    } else if i == 0 {
-                        outer_kept = false;
-                        small += 1;
-                        if let Some(id) = opts.keep_small
-                            && let Some(sq) = small_square(
-                                original.as_deref().unwrap_or(&s),
-                                opts.min_size,
-                                scale,
-                                id,
-                            )
-                        {
-                            rings.push(sq);
-                        }
-                    }
                 }
                 if !rings.is_empty() {
                     out.push(rings);
