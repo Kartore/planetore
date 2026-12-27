@@ -6,7 +6,7 @@
 //! - `tiles`: view joining the two (readable per the MBTiles spec)
 //! - `tile_row` is TMS order (counted from the south)
 
-use std::collections::HashMap;
+use crate::fasthash::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -64,7 +64,7 @@ impl Writer {
             conn: Some(conn),
             path: path.to_path_buf(),
             tmp: Some(tmp),
-            dedup: HashMap::new(),
+            dedup: HashMap::default(),
             next_id: 0,
             addressed: 0,
             last_tile_id: None,

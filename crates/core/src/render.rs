@@ -10,7 +10,7 @@ use crate::geom::{
     GeometryType, PX, SimplifyCache, SliceOptions, fill_square, slice_to_tiles_cached, tile_bounds,
 };
 use crate::mask::TileMask;
-use crate::record::{SortKey, encode_attrs, encode_geometry, encode_patch_tag};
+use crate::record::{SortKey, encode_attrs, encode_attrs_len, encode_geometry, encode_patch_tag};
 use crate::sorter::RecordBuf;
 use crate::tileid::{zoom_base, zxy_to_tile_id};
 
@@ -96,15 +96,29 @@ impl Renderer {
         &self,
         f: &Feature,
         buf: &mut RecordBuf,
+        fills: Option<&mut Vec<FillRect>>,
+        tag: u64,
+    ) -> usize {
+        self.render_tagged_with_bbox(f, buf, fills, tag, None)
+    }
+
+    /// Like [`Self::render_tagged`], taking the feature's bbox if the caller already computed it.
+    pub fn render_tagged_with_bbox(
+        &self,
+        f: &Feature,
+        buf: &mut RecordBuf,
         mut fills: Option<&mut Vec<FillRect>>,
         tag: u64,
+        bbox: Option<[f64; 4]>,
     ) -> usize {
         let lo = f.min_zoom.max(self.min_zoom);
         let hi = f.max_zoom.min(self.max_zoom);
         let mut count = 0;
         let mut attrs = Vec::new();
         let mut attrs_zoom = None;
-        let bbox = self.bounds.and(f.geometry.bbox());
+        let bbox = self.bounds.and(bbox.or_else(|| f.geometry.bbox()));
+        let geometry_type = f.geometry.geometry_type();
+        let is_point = geometry_type == GeometryType::Point;
         // Reuse simplification across zooms only with 3+ zooms; otherwise it is slower because it
         // checks every point instead of stopping at the tolerance.
         let mut cache = (hi >= lo.saturating_add(2)).then(SimplifyCache::new);
@@ -120,22 +134,15 @@ impl Renderer {
             if attrs_zoom != Some(n_attrs) {
                 attrs.clear();
                 let it = f.attrs.iter().filter(|a| a.min_zoom <= z);
-                encode_attrs(
-                    &mut attrs,
-                    it.map(|a| (a.key.as_str(), &a.value))
-                        .collect::<Vec<_>>()
-                        .into_iter(),
-                );
+                encode_attrs_len(&mut attrs, n_attrs, it.map(|a| (a.key.as_str(), &a.value)));
                 attrs_zoom = Some(n_attrs);
             }
             let at_max = z == self.max_zoom;
-            let is_point = f.geometry.geometry_type() == GeometryType::Point;
             let opts = SliceOptions {
                 buffer: f.buffer_px * PX,
                 // Shared-border polygons and shared-node lines are simplified at the tile stage.
-                tolerance: if (f.shared_borders
-                    && f.geometry.geometry_type() == GeometryType::Polygon)
-                    || (f.shared_nodes && f.geometry.geometry_type() == GeometryType::Line)
+                tolerance: if (f.shared_borders && geometry_type == GeometryType::Polygon)
+                    || (f.shared_nodes && geometry_type == GeometryType::Line)
                 {
                     0.0
                 } else if let Some(px) = threshold(&f.tolerance_thresholds, z) {

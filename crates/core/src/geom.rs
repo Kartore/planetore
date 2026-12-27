@@ -101,7 +101,12 @@ impl Geometry {
         match self {
             Geometry::Point(ps) => ps.iter().for_each(&mut add),
             Geometry::Line(ls) => ls.iter().flatten().for_each(&mut add),
-            Geometry::Polygon(ps) => ps.iter().flatten().flatten().for_each(&mut add),
+            // Holes are inside the exterior ring, so only it determines the bbox.
+            Geometry::Polygon(ps) => ps
+                .iter()
+                .filter_map(|p| p.first())
+                .flatten()
+                .for_each(&mut add),
         }
         (b[0] <= b[2]).then_some(b)
     }

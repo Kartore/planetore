@@ -263,7 +263,9 @@ impl<'a> SourceContext<'a> {
     pub fn worker(&self) -> FeatureWorker<'_> {
         FeatureWorker {
             ctx: self,
-            buf: RecordBuf::with_capacity(FLUSH_CAPACITY),
+            // Small sources (e.g. one OSM block) should not reserve a full flush buffer; it grows
+            // on demand and is replaced with a full one after the first flush.
+            buf: RecordBuf::with_capacity(64 << 10),
             fills: Vec::new(),
             features: Vec::new(),
             tags: None,
@@ -399,11 +401,13 @@ impl FeatureWorker<'_> {
                 self.bounds[3] = self.bounds[3].max(b[3]);
             }
             self.out_features += 1;
-            self.records +=
-                self.ctx
-                    .renderer
-                    .render_tagged(&f, &mut self.buf, Some(&mut self.fills), tag)
-                    as u64;
+            self.records += self.ctx.renderer.render_tagged_with_bbox(
+                &f,
+                &mut self.buf,
+                Some(&mut self.fills),
+                tag,
+                Some(b),
+            ) as u64;
         }
         self.features = features;
         if self.buf.bytes() >= FLUSH_BYTES {
@@ -855,6 +859,8 @@ pub struct Pipeline {
     mlt_mixed: Mutex<BTreeSet<(LayerId, String)>>,
     /// Per-layer stats for `tilestats` (by layer index).
     tilestats: Vec<Mutex<LayerStats>>,
+    /// Whether [`Self::collect_fields`] is needed (empty-layer metadata or dynamic fields).
+    collect_fields: bool,
 }
 
 /// tilestats for one layer.
@@ -950,8 +956,8 @@ type FillCache = Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>;
 const FILL_CACHE_ENTRIES: usize = 4096;
 
 /// Zoom followed by the records (key without tile ID, and value).
-fn fill_cache_key(z: u8, batch: &TileBatch, range: (usize, usize)) -> Vec<u8> {
-    let mut k = vec![z];
+fn fill_cache_key(z: u8, batch: &TileBatch, range: (usize, usize), k: &mut Vec<u8>) {
+    k.push(z);
     for i in range.0..range.1 {
         let key = &batch.keys[i];
         let (s, e) = batch.spans[i];
@@ -960,7 +966,6 @@ fn fill_cache_key(z: u8, batch: &TileBatch, range: (usize, usize)) -> Vec<u8> {
         k.extend_from_slice(&((e - s) as u64).to_le_bytes());
         k.extend_from_slice(&batch.data[s..e]);
     }
-    k
 }
 
 /// Numbers shown on the progress line while the pipeline runs.
@@ -1344,6 +1349,7 @@ impl Pipeline {
         let data_fields = (0..layers.len()).map(|_| Mutex::default()).collect();
         let seen_layers = (0..layers.len()).map(|_| AtomicBool::new(false)).collect();
         let tilestats = (0..layers.len()).map(|_| Mutex::default()).collect();
+        let collect_fields = options.omit_empty_layers || layers.iter().any(|l| l.fields_from_data);
         Self {
             options,
             layers: Arc::new(layers),
@@ -1356,6 +1362,7 @@ impl Pipeline {
             over_limit_at_max_zoom: AtomicU64::new(0),
             mlt_mixed: Mutex::default(),
             tilestats,
+            collect_fields,
         }
     }
 
@@ -1520,7 +1527,9 @@ impl Pipeline {
                 );
             }
         }
-        self.collect_fields(&layers);
+        if self.collect_fields {
+            self.collect_fields(&layers);
+        }
         if self.options.tilestats && tile.z >= self.options.max_zoom {
             self.collect_tilestats(&layers);
         }
@@ -1585,31 +1594,33 @@ impl Pipeline {
         let n = batch.tiles.len();
         // Fill-only tiles with the same zoom and records assemble identically. Deduplicate within
         // the batch (ocean batches are nearly all identical) and hit the cache once per batch.
-        let keys: Vec<Option<Vec<u8>>> = match fill_cache {
-            Some(_) => batch
-                .tiles
-                .iter()
-                .zip(&batch.fill_only)
-                .map(|(&(id, s, e), &fill_only)| {
-                    let tile = TileCoord::from_tile_id(id);
-                    // Patched tiles depend on their position.
-                    (fill_only && !self.plugins.iter().any(|p| p.patch_touches(tile)))
-                        .then(|| fill_cache_key(tile.z, batch, (s, e)))
-                })
-                .collect(),
-            None => vec![None; n],
-        };
+        let mut key_buf = Vec::new();
+        let mut key_ranges: Vec<Option<(usize, usize)>> = vec![None; n];
+        if fill_cache.is_some() {
+            for (i, (&(id, s, e), &fill_only)) in
+                batch.tiles.iter().zip(&batch.fill_only).enumerate()
+            {
+                let tile = TileCoord::from_tile_id(id);
+                // Patched tiles depend on their position.
+                if fill_only && !self.plugins.iter().any(|p| p.patch_touches(tile)) {
+                    let start = key_buf.len();
+                    fill_cache_key(tile.z, batch, (s, e), &mut key_buf);
+                    key_ranges[i] = Some((start, key_buf.len()));
+                }
+            }
+        }
+        let key = |i: usize| key_ranges[i].map(|(s, e)| &key_buf[s..e]);
         // Tile -> group of identical content; and the first tile of each group.
         let mut group: Vec<Option<usize>> = vec![None; n];
         let mut first: Vec<usize> = Vec::new();
         let mut index: crate::fasthash::HashMap<&[u8], usize> = Default::default();
-        for (i, k) in keys.iter().enumerate() {
-            if let Some(k) = k {
-                let g = *index.entry(k.as_slice()).or_insert_with(|| {
+        for (i, (range, slot)) in key_ranges.iter().zip(group.iter_mut()).enumerate() {
+            if let Some((s, e)) = *range {
+                let g = *index.entry(&key_buf[s..e]).or_insert_with(|| {
                     first.push(i);
                     first.len() - 1
                 });
-                group[i] = Some(g);
+                *slot = Some(g);
             }
         }
         let mut done: Vec<Option<Option<Vec<u8>>>> = match fill_cache {
@@ -1617,7 +1628,7 @@ impl Pipeline {
                 let c = cache.lock().unwrap();
                 first
                     .iter()
-                    .map(|&i| c.get(keys[i].as_deref().unwrap()).cloned())
+                    .map(|&i| c.get(key(i).unwrap()).cloned())
                     .collect()
             }
             _ => vec![None; first.len()],
@@ -1644,7 +1655,7 @@ impl Pipeline {
         for (&i, d) in todo.iter().zip(built?) {
             match group[i] {
                 Some(g) => {
-                    new_entries.push((keys[i].clone().unwrap(), d.clone()));
+                    new_entries.push((key(i).unwrap().to_vec(), d.clone()));
                     done[g] = Some(d);
                 }
                 None => data[i] = d,

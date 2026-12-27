@@ -6,10 +6,9 @@
 //! File layout: header + root directory (reserved in the first 16 KiB) -> tiles -> metadata ->
 //! leaf directories. The root directory space is reserved up front so tiles can be streamed.
 
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
+use crate::fasthash::HashMap;
 use std::fs::File;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -321,10 +320,13 @@ impl std::str::FromStr for TileCompression {
 const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
 
 thread_local! {
-    /// Per-thread reusable deflate state (creating one per tile costs more than compressing small
-    /// tiles, due to table allocation and initialization).
-    static DEFLATE: std::cell::RefCell<flate2::Compress> =
-        std::cell::RefCell::new(flate2::Compress::new(Compression::default(), false));
+    /// Per-thread reusable deflate state and output buffer (creating them per tile costs more
+    /// than compressing small tiles, due to table allocation and initialization).
+    static DEFLATE: std::cell::RefCell<(flate2::Compress, Vec<u8>)> =
+        std::cell::RefCell::new((
+            flate2::Compress::new(Compression::default(), false),
+            Vec::with_capacity(32 * 1024),
+        ));
 }
 
 /// gzip-compresses `data`, producing the same bytes as `GzEncoder`.
@@ -340,20 +342,20 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 /// (when dropping oversized tiles we only need to know it is well over the limit).
 /// `Ok` holds the same bytes as [`gzip`].
 pub fn gzip_capped(data: &[u8], cap: usize) -> Result<Vec<u8>, usize> {
-    const STEP: usize = 32 * 1024;
     let mut out = Vec::with_capacity(data.len() / 2 + 64);
     out.extend_from_slice(&GZIP_HEADER);
-    let complete = DEFLATE.with(|c| {
-        let mut c = c.borrow_mut();
+    let complete = DEFLATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let (c, buf) = &mut *state;
         c.reset();
-        let mut buf: Vec<u8> = Vec::with_capacity(STEP);
+        buf.clear();
         let mut input = data;
         while !input.is_empty() {
             let before = c.total_in();
-            c.compress_vec(input, &mut buf, flate2::FlushCompress::None)
+            c.compress_vec(input, buf, flate2::FlushCompress::None)
                 .expect("deflate");
             input = &input[(c.total_in() - before) as usize..];
-            out.extend_from_slice(&buf);
+            out.extend_from_slice(buf);
             buf.clear();
             // Output never shrinks, so exceeding the cap here means the final size exceeds it too.
             if out.len() > cap {
@@ -362,9 +364,9 @@ pub fn gzip_capped(data: &[u8], cap: usize) -> Result<Vec<u8>, usize> {
         }
         loop {
             let status = c
-                .compress_vec(&[], &mut buf, flate2::FlushCompress::Finish)
+                .compress_vec(&[], buf, flate2::FlushCompress::Finish)
                 .expect("deflate");
-            out.extend_from_slice(&buf);
+            out.extend_from_slice(buf);
             buf.clear();
             if status == flate2::Status::StreamEnd {
                 break;
@@ -703,11 +705,10 @@ impl Sink for FileSink {
 }
 
 pub(crate) fn content_hash(data: &[u8]) -> (u64, u64) {
-    let mut a = DefaultHasher::new();
-    data.hash(&mut a);
-    let mut b = DefaultHasher::new();
-    0xdead_beef_u32.hash(&mut b);
-    data.hash(&mut b);
+    let mut a = foldhash::fast::FixedState::with_seed(0).build_hasher();
+    let mut b = foldhash::fast::FixedState::with_seed(0xdead_beef).build_hasher();
+    a.write(data);
+    b.write(data);
     (a.finish(), b.finish())
 }
 
@@ -721,7 +722,7 @@ impl Writer {
             out: BufWriter::with_capacity(1 << 20, sink),
             entries: EntryLog::default(),
             offset: 0,
-            dedup: HashMap::new(),
+            dedup: HashMap::default(),
             last_small: None,
             addressed: 0,
             contents: 0,
@@ -1121,7 +1122,7 @@ pub fn merge_files(
         }
         use rayon::prelude::*;
         // Transcode entries sharing content (e.g. ocean) only once.
-        let mut first: HashMap<(usize, u64), usize> = HashMap::new();
+        let mut first: HashMap<(usize, u64), usize> = HashMap::default();
         let owner: Vec<usize> = batch
             .iter()
             .enumerate()

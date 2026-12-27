@@ -214,15 +214,33 @@ fn rescale(g: &TileGeometry, extent: u32) -> TileGeometry {
 
 /// Encodes one layer with the given extent (input coordinates are in 4096 units).
 pub fn encode_layer_with_extent(name: &str, features: &[TileFeature], extent: u32) -> Vec<u8> {
+    let mut scratch = EncodeScratch::default();
+    encode_layer_with_extent_scratch(name, features, extent, &mut scratch)
+}
+
+#[derive(Default)]
+struct EncodeScratch {
+    fbuf: Vec<u8>,
+    geom: Vec<u32>,
+    tags: Vec<u32>,
+}
+
+fn encode_layer_with_extent_scratch(
+    name: &str,
+    features: &[TileFeature],
+    extent: u32,
+    scratch: &mut EncodeScratch,
+) -> Vec<u8> {
     if extent != EXTENT {
-        let scaled: Vec<TileFeature> = features
+        let scaled: Vec<ScaledFeature<'_>> = features
             .iter()
-            .map(|f| TileFeature {
+            .map(|f| ScaledFeature {
+                id: f.id,
+                attrs: &f.attrs,
                 geometry: rescale(&f.geometry, extent),
-                ..f.clone()
             })
             .collect();
-        let mut out = encode_layer_inner(name, &scaled);
+        let mut out = encode_layer_inner(name, &scaled, scratch);
         // Overwrite the trailing extent value.
         let tail = {
             let mut t = Vec::new();
@@ -235,10 +253,51 @@ pub fn encode_layer_with_extent(name: &str, features: &[TileFeature], extent: u3
         write_varint(&mut out, extent as u64);
         return out;
     }
-    encode_layer_inner(name, features)
+    encode_layer_inner(name, features, scratch)
 }
 
-fn encode_layer_inner(name: &str, features: &[TileFeature]) -> Vec<u8> {
+trait FeatureView {
+    fn id(&self) -> u64;
+    fn attrs(&self) -> &[(String, Value)];
+    fn geometry(&self) -> &TileGeometry;
+}
+
+impl FeatureView for TileFeature {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn attrs(&self) -> &[(String, Value)] {
+        &self.attrs
+    }
+    fn geometry(&self) -> &TileGeometry {
+        &self.geometry
+    }
+}
+
+struct ScaledFeature<'a> {
+    id: u64,
+    attrs: &'a [(String, Value)],
+    geometry: TileGeometry,
+}
+
+impl FeatureView for ScaledFeature<'_> {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn attrs(&self) -> &[(String, Value)] {
+        self.attrs
+    }
+    fn geometry(&self) -> &TileGeometry {
+        &self.geometry
+    }
+}
+
+fn encode_layer_inner<F: FeatureView>(
+    name: &str,
+    features: &[F],
+    scratch: &mut EncodeScratch,
+) -> Vec<u8> {
+    let EncodeScratch { fbuf, geom, tags } = scratch;
     let mut layer = Vec::new();
     tag(&mut layer, 15, WT_VARINT);
     write_varint(&mut layer, 2);
@@ -248,16 +307,13 @@ fn encode_layer_inner(name: &str, features: &[TileFeature]) -> Vec<u8> {
     let mut key_index: HashMap<&str, u32> = HashMap::default();
     let mut values: Vec<&Value> = Vec::new();
     let mut value_index: HashMap<ValueKey, u32> = HashMap::default();
-    let mut fbuf = Vec::new();
-    let mut geom = Vec::new();
-    let mut tags = Vec::new();
     for f in features {
-        encode_geometry_into(&f.geometry, &mut geom);
+        encode_geometry_into(f.geometry(), geom);
         if geom.is_empty() {
             continue;
         }
         tags.clear();
-        for (k, v) in &f.attrs {
+        for (k, v) in f.attrs() {
             let ki = *key_index.entry(k.as_str()).or_insert_with(|| {
                 keys.push(k.as_str());
                 (keys.len() - 1) as u32
@@ -270,24 +326,24 @@ fn encode_layer_inner(name: &str, features: &[TileFeature]) -> Vec<u8> {
             tags.push(vi);
         }
         fbuf.clear();
-        if f.id != crate::feature::NO_ID {
-            tag(&mut fbuf, 1, WT_VARINT);
-            write_varint(&mut fbuf, f.id);
+        if f.id() != crate::feature::NO_ID {
+            tag(fbuf, 1, WT_VARINT);
+            write_varint(fbuf, f.id());
         }
         if !tags.is_empty() {
-            packed(&mut fbuf, 2, &tags);
+            packed(fbuf, 2, tags);
         }
-        tag(&mut fbuf, 3, WT_VARINT);
-        write_varint(&mut fbuf, f.geometry.geometry_type() as u64);
-        packed(&mut fbuf, 4, &geom);
-        len_field(&mut layer, 2, &fbuf);
+        tag(fbuf, 3, WT_VARINT);
+        write_varint(fbuf, f.geometry().geometry_type() as u64);
+        packed(fbuf, 4, geom);
+        len_field(&mut layer, 2, fbuf);
     }
     for k in keys {
         len_field(&mut layer, 3, k.as_bytes());
     }
     for v in values {
-        encode_value(&mut fbuf, v);
-        len_field(&mut layer, 4, &fbuf);
+        encode_value(fbuf, v);
+        len_field(&mut layer, 4, fbuf);
     }
     tag(&mut layer, 5, WT_VARINT);
     write_varint(&mut layer, EXTENT as u64);
@@ -304,11 +360,12 @@ pub fn encode_tile_with_extent<'a>(
     layers: impl IntoIterator<Item = (&'a str, &'a [TileFeature], u32)>,
 ) -> Vec<u8> {
     let mut tile = Vec::new();
+    let mut scratch = EncodeScratch::default();
     for (name, features, extent) in layers {
         if features.is_empty() {
             continue;
         }
-        let l = encode_layer_with_extent(name, features, extent);
+        let l = encode_layer_with_extent_scratch(name, features, extent, &mut scratch);
         len_field(&mut tile, 3, &l);
     }
     tile

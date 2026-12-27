@@ -64,7 +64,17 @@ pub fn encode_attrs<'a>(
     out: &mut Vec<u8>,
     attrs: impl ExactSizeIterator<Item = (&'a str, &'a Value)>,
 ) {
-    write_varint(out, attrs.len() as u64);
+    encode_attrs_len(out, attrs.len(), attrs);
+}
+
+/// Like [`encode_attrs`], with the attribute count passed separately (for iterators that are not
+/// `ExactSizeIterator`, e.g. filtered attributes).
+pub fn encode_attrs_len<'a>(
+    out: &mut Vec<u8>,
+    len: usize,
+    attrs: impl Iterator<Item = (&'a str, &'a Value)>,
+) {
+    write_varint(out, len as u64);
     for (k, v) in attrs {
         write_varint(out, k.len() as u64);
         out.extend_from_slice(k.as_bytes());

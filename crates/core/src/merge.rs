@@ -41,11 +41,11 @@ fn group_id(first: u64, n: usize) -> u64 {
     if n > 1 { merged_id(first) } else { first }
 }
 
-/// Grouping key: attributes and sort order.
-fn group_key(f: &TileFeature) -> Vec<u8> {
-    let mut k = f.sort_key.to_le_bytes().to_vec();
-    encode_attrs(&mut k, f.attrs.iter().map(|(k, v)| (k.as_str(), v)));
-    k
+/// Writes the grouping key (attributes and sort order) into `k`.
+fn group_key_into(k: &mut Vec<u8>, f: &TileFeature) {
+    k.clear();
+    k.extend_from_slice(&f.sort_key.to_le_bytes());
+    encode_attrs(k, f.attrs.iter().map(|(k, v)| (k.as_str(), v)));
 }
 
 /// Groups `ty` features by attributes and merges each group with `merge`, placing the result at
@@ -58,14 +58,21 @@ fn merge_groups(
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut by_key: HashMap<Vec<u8>, usize> = HashMap::default();
     let mut group_of = vec![usize::MAX; features.len()];
+    let mut key = Vec::new();
     for (i, f) in features.iter().enumerate() {
         if f.geometry.geometry_type() != ty {
             continue;
         }
-        let g = *by_key.entry(group_key(f)).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
+        group_key_into(&mut key, f);
+        let g = match by_key.get(&key) {
+            Some(&g) => g,
+            None => {
+                let g = groups.len();
+                groups.push(Vec::new());
+                by_key.insert(key.clone(), g);
+                g
+            }
+        };
         groups[g].push(i);
         group_of[i] = g;
     }
@@ -475,6 +482,7 @@ pub fn merge_multi_where(
 ) {
     let mut first_of: HashMap<Vec<u8>, usize> = HashMap::default();
     let mut out: Vec<TileFeature> = Vec::with_capacity(features.len());
+    let mut key = Vec::new();
     for (i, f) in features.drain(..).enumerate() {
         if !mergeable(i, &f) {
             out.push(f);
@@ -482,7 +490,8 @@ pub fn merge_multi_where(
         }
         // Value holds f64 and is not Hash; key on the geometry type plus the encoded attribute
         // bytes.
-        let mut key = vec![f.geometry.geometry_type() as u8];
+        key.clear();
+        key.push(f.geometry.geometry_type() as u8);
         encode_attrs(&mut key, f.attrs.iter().map(|(k, v)| (k.as_str(), v)));
         match first_of.get(&key) {
             Some(&i) => {
@@ -495,7 +504,7 @@ pub fn merge_multi_where(
                 }
             }
             None => {
-                first_of.insert(key, out.len());
+                first_of.insert(key.clone(), out.len());
                 out.push(f);
             }
         }
