@@ -143,7 +143,7 @@ function slugFor(pathParts) {
 function sanitizeDescription(text) {
   // `--tmp-dir` prints the current machine's temp directory as its default; keep the docs portable.
   return String(text ?? '').replace(
-    /\[default: [^\]]*(?:\/var\/folders\/|\/tmp\/|\\AppData\\|TemporaryItems)[^\]]*\]/g,
+    /\[default: [^\]]*(?:\/var\/folders\/|\/tmp|\\AppData\\|TemporaryItems)[^\]]*\]/g,
     '[default: system temporary directory]',
   );
 }

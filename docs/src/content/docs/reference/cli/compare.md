@@ -22,8 +22,10 @@ planetore compare [OPTIONS] <A> <B>
 
 | Option | Description |
 |---|---|
+| `--log-level <LEVEL>` | Log level (error / warn / info / debug / trace). Default: RUST_LOG, or info [env: PLANETORE_LOG_LEVEL=] |
 | `--zoom <ZOOM>` | Only these zooms (`10`, `6..10` or `6-10`) |
 | `--all` | Also print rows with equal values |
+| `--log-format <plain\|json>` | Log format: plain (human-readable) or json (one JSON object per line, for container log collectors) [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `--tiles` | Decode tiles and compare their contents (layers sorted by name, attributes by key), counting tiles that differ |
 | `--tile <TILE>` | Compare the features of this tile and print those only on one side (`z/x/y` or `z/lon,lat`) |
 | `--layer <LAYER>` | Layers compared with `--tile` (comma-separated) |

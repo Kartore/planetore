@@ -21,6 +21,8 @@ planetore tile [OPTIONS] [FILES]...
 
 | オプション | 説明 |
 |---|---|
+| `--log-level <LEVEL>` | ログレベル（error / warn / info / debug / trace）。デフォルト：RUST_LOG、無ければ info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | ログ形式：plain（人間向け）または json（コンテナのログ収集向けに1行1 JSON オブジェクト） [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `-L, --named-layer <NAME:FILE>` | レイヤー名を明示したファイル（`NAME:FILE`。繰り返し可。同じ名前のファイルは1つのレイヤーを共有する。tippecanoe の `-L`） |
 | `-o, --output <OUTPUT>` | 出力 PMTiles（拡張子が `.mbtiles` なら MBTiles、末尾が `/` なら `{z}/{x}/{y}.pbf` ディレクトリ。`s3://` と `gs://` の URL も可）。`--print-schema` または `--save-schema` では不要 |
 | `-l, --layer <LAYER>` | 全ファイルをこの名前の1つのレイヤーに入れる（tippecanoe の `-l`） |
@@ -29,8 +31,8 @@ planetore tile [OPTIONS] [FILES]...
 | `-Z, --minzoom <MINZOOM>` | 最小ズーム（tippecanoe の `-Z`） [default: 0] |
 | `-z, --maxzoom <ZOOM\|g>` | 最大ズーム。`g` はフィーチャーの間隔から推測する（tippecanoe の `-z` と `-zg`。`g` はファイルをもう一度読む） [default: 14] |
 | `--bounds <BOUNDS>` | 出力範囲（経緯度 west,south,east,north）。デフォルト：地球全体（タイルはフィーチャーがある場所にだけ作られる） [alias: --bbox] |
-| `--tmp-dir <TMP_DIR>` | 一時ファイルのディレクトリ [default: システムの一時ディレクトリ] |
-| `--threads <THREADS>` | スレッド数（デフォルト：CPU 数） |
+| `--tmp-dir <TMP_DIR>` | 一時ファイルのディレクトリ [env: PLANETORE_TMP_DIR=] [default: システムの一時ディレクトリ] |
+| `--threads <THREADS>` | スレッド数（デフォルト：CPU 数） [env: PLANETORE_THREADS=] |
 | `--tile-compression <gzip\|none>` | タイル圧縮（`gzip` / `none`） [default: gzip] |
 | `--tile-type <mvt\|mlt>` | タイル形式（`mvt` / `mlt`）。`mlt` は MapLibre Tile（MapLibre GL JS 5.12 以降） [default: mvt] |
 | `--progress-interval <SECS>` | 進捗ログの間隔（秒）。0 で無効 [default: 10] |

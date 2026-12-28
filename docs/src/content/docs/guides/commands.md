@@ -25,6 +25,7 @@ Planetore is a single command with subcommands. Run `planetore <command> --help`
 | `readings`, `wikidata`, `dict` | Prepare name readings, Wikidata name translations, and dictionaries for the Japanese text features |
 | `json-schema` | Print the JSON Schema of the schema format, for editor completion |
 | `completions` | Print a shell completion script |
+| `doctor` | Check the runtime environment (CPUs, memory / cgroup limits, temp and output directories, free space) |
 
 ## Notable `build` options
 
@@ -35,6 +36,9 @@ Planetore is a single command with subcommands. Run `planetore <command> --help`
 - `--part K/N` builds one of N parts, to be combined with `merge`
 - `--explain w123` shows which rule turned a feature into which layer, at which zooms and with which attributes
 - `--watch` rebuilds when the schema or the inputs change (use it together with `serve`)
+- `--incremental` skips the build when the schema, inputs and output-affecting options are unchanged (manifest with input SHA-256 fingerprints; changed inputs are logged); `--verify-inputs` re-hashes inputs whose mtime/size look unchanged
+- `--download-only` fetches missing inputs and exits, `--offline` forbids network access, and `--dry-run` reports what would be built without writing or downloading
+- `--log-format json` writes one JSON log object per line; common options read `PLANETORE_*` environment variables (e.g. `PLANETORE_TMP_DIR`, `PLANETORE_THREADS`)
 - Outputs can go straight to object storage: `-o s3://bucket/key.pmtiles` or `gs://bucket/key.pmtiles`
 
 ## Examples
@@ -82,3 +86,4 @@ planetore json-schema -o planetore.schema.json
 - [`dict`](/reference/cli/dict/)
 - [`json-schema`](/reference/cli/json-schema/)
 - [`completions`](/reference/cli/completions/)
+- [`doctor`](/reference/cli/doctor/)

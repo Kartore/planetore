@@ -44,6 +44,9 @@ use planetore_sources::NodeStoreChoice;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Set when logs are emitted as JSON lines, so plain-text summaries also go through the logger.
+static JSON_LOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Parser)]
 #[command(
     name = "planetore",
@@ -51,6 +54,20 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
     about = "Build PMTiles from OSM PBF and external data according to a schema"
 )]
 struct Cli {
+    /// Log level (error / warn / info / debug / trace). Default: RUST_LOG, or info
+    #[arg(long, global = true, env = "PLANETORE_LOG_LEVEL", value_name = "LEVEL")]
+    log_level: Option<String>,
+    /// Log format: plain (human-readable) or json (one JSON object per line, for container log
+    /// collectors)
+    #[arg(
+        long,
+        global = true,
+        env = "PLANETORE_LOG_FORMAT",
+        value_name = "plain|json",
+        value_parser = ["plain", "json"],
+        default_value = "plain"
+    )]
+    log_format: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -106,12 +123,28 @@ enum Command {
     /// Print a shell completion script (e.g. `planetore completions bash >
     /// ~/.local/share/bash-completion/completions/planetore`)
     Completions(CompletionsArgs),
+    /// Check the runtime environment (CPU, memory / cgroup limits, temp and output directories,
+    /// free space) for running in a container
+    Doctor(DoctorArgs),
 }
 
 #[derive(clap::Args)]
 struct CompletionsArgs {
     /// Shell (bash / zsh / fish / elvish / powershell)
     shell: clap_complete::Shell,
+}
+
+#[derive(clap::Args)]
+struct DoctorArgs {
+    /// Directory for temporary files (default: --tmp-dir / PLANETORE_TMP_DIR / system temp)
+    #[arg(long, env = "PLANETORE_TMP_DIR", default_value_os_t = std::env::temp_dir())]
+    tmp_dir: PathBuf,
+    /// Directory where outputs will be written (default: current directory)
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -427,10 +460,10 @@ struct TileArgs {
     #[arg(long, visible_alias = "bbox", allow_hyphen_values = true)]
     bounds: Option<String>,
     /// Directory for temporary files
-    #[arg(long, default_value_os_t = std::env::temp_dir())]
+    #[arg(long, env = "PLANETORE_TMP_DIR", default_value_os_t = std::env::temp_dir())]
     tmp_dir: PathBuf,
     /// Number of threads (default: number of CPUs)
-    #[arg(long)]
+    #[arg(long, env = "PLANETORE_THREADS")]
     threads: Option<usize>,
     /// Tile compression (`gzip` / `none`)
     #[arg(long, default_value = "gzip", value_name = "gzip|none")]
@@ -669,8 +702,20 @@ struct BuildArgs {
     #[arg(long, value_name = "NAME")]
     area: Option<String>,
     /// Download missing source files from the schema's `url`
-    #[arg(long)]
+    #[arg(long, env = "PLANETORE_DOWNLOAD")]
     download: bool,
+    /// Download missing source files (and dictionary) and exit without building (for a separate
+    /// fetch step in a container)
+    #[arg(long, env = "PLANETORE_DOWNLOAD_ONLY")]
+    download_only: bool,
+    /// Never use the network: fail if a source file is missing or a source is a URL (for
+    /// air-gapped containers; cannot be combined with --download)
+    #[arg(long, env = "PLANETORE_OFFLINE")]
+    offline: bool,
+    /// Validate the schema and inputs, report what would be built (sources, layers, zooms, missing
+    /// files, estimated disk use) and exit without downloading or writing tiles
+    #[arg(long, env = "PLANETORE_DRY_RUN")]
+    dry_run: bool,
     /// Omit layers with no features from the metadata (vector_layers), as Planetiler does (`tile`
     /// always does this)
     #[arg(long)]
@@ -681,27 +726,27 @@ struct BuildArgs {
     #[arg(long, value_name = "FILE")]
     wikidata: Option<PathBuf>,
     /// Directory for temporary files (local NVMe recommended)
-    #[arg(long, default_value_os_t = std::env::temp_dir())]
+    #[arg(long, env = "PLANETORE_TMP_DIR", default_value_os_t = std::env::temp_dir())]
     tmp_dir: PathBuf,
     /// Size of one external sort chunk (e.g. 512M, 2G, 1.5GiB). About twice this is held in memory
     /// (three times while the memory has room for many more).
     /// `auto` uses 1/8 of free memory (64M to 1G)
-    #[arg(long, default_value = "auto", value_parser = parse_chunk_size)]
+    #[arg(long, env = "PLANETORE_SORT_CHUNK_SIZE", default_value = "auto", value_parser = parse_chunk_size)]
     sort_chunk_size: usize,
     /// Sorted chunks kept in memory instead of temporary files, in all (e.g. 8G; 0 writes every
     /// chunk to a file). `auto` keeps each chunk while the available memory, less the node store's
     /// page cache and an eighth of all memory, has room for it (where the available memory is
     /// unknown, as on macOS, up to a quarter of all memory)
-    #[arg(long, default_value = "auto", value_parser = parse_memory_size)]
+    #[arg(long, env = "PLANETORE_SORT_MEMORY", default_value = "auto", value_parser = parse_memory_size)]
     // Spelled out so that clap takes the parser's `Option` as the value (`auto` is `None`).
     sort_memory: std::option::Option<u64>,
     /// Records of tile batches read ahead of writing, in all (e.g. 4G). Tiles are written in order,
     /// so more lets threads run further past a slow tile, holding more in memory. `auto` is 16 MiB
     /// per thread, at least 256 MiB
-    #[arg(long, default_value = "auto", value_parser = parse_memory_size)]
+    #[arg(long, env = "PLANETORE_ENCODE_MEMORY", default_value = "auto", value_parser = parse_memory_size)]
     encode_memory: std::option::Option<u64>,
     /// Number of threads (default: number of CPUs)
-    #[arg(long)]
+    #[arg(long, env = "PLANETORE_THREADS")]
     threads: Option<usize>,
     /// How node coordinates are stored (auto / packed / sorted / sparse)
     #[arg(long, default_value = "auto")]
@@ -715,7 +760,7 @@ struct BuildArgs {
     /// Output bounds (lon/lat west,south,east,north; e.g. --bounds 139.5,35.5,140.0,35.9).
     /// Default: the schema's `output: {bounds: ...}`, else the OSM PBF header bounds, else the extent
     /// of all features. `world` for the whole world
-    #[arg(long, visible_alias = "bbox", value_parser = parse_bounds, allow_hyphen_values = true)]
+    #[arg(long, env = "PLANETORE_BOUNDS", visible_alias = "bbox", value_parser = parse_bounds, allow_hyphen_values = true)]
     bounds: Option<Bounds>,
     /// Only emit tiles touching this polygon (Osmosis .poly or a vector file such as GeoJSON). For a
     /// Geofabrik extract, pass the .poly of the same name to skip tiles outside the extract
@@ -788,6 +833,19 @@ struct BuildArgs {
     /// after each save
     #[arg(long)]
     watch: bool,
+    /// Skip building when the schema, every input file and every option that affects the output
+    /// are unchanged since the previous build (state in the manifest file, `<output>.manifest.json`
+    /// by default). When something changed, the changed inputs are logged before rebuilding
+    #[arg(long)]
+    incremental: bool,
+    /// Write a build manifest (input fingerprints, options, output and statistics) to this file.
+    /// Implied by `--incremental`; defaults to `<output>.manifest.json`
+    #[arg(long, value_name = "FILE")]
+    manifest: Option<PathBuf>,
+    /// Re-hash every input when checking an incremental build, even if its size and modification
+    /// time match the manifest (for volumes or archives whose mtimes are not reliable)
+    #[arg(long, env = "PLANETORE_VERIFY_INPUTS")]
+    verify_inputs: bool,
     /// Log a hint to use `--keep-small` if many small lines/polygons were dropped (set by `tile`)
     #[arg(long, hide = true)]
     hint_keep_small: bool,
@@ -991,11 +1049,52 @@ or a file was changed or truncated while it was being read\n";
     }
 }
 
+/// Initializes logging from `--log-level` / `--log-format` (or `PLANETORE_LOG_LEVEL` /
+/// `PLANETORE_LOG_FORMAT`), falling back to `RUST_LOG` and then `info`.
+fn init_logging(cli: &Cli) {
+    let mut builder = env_logger::Builder::new();
+    if let Some(level) = &cli.log_level {
+        builder.parse_filters(level);
+    } else {
+        builder.parse_env(env_logger::Env::default().default_filter_or("info"));
+    }
+    if cli.log_format == "json" {
+        JSON_LOGS.store(true, std::sync::atomic::Ordering::Relaxed);
+        builder.format(|buf, record| {
+            use std::io::Write as _;
+            let ts = buf.timestamp();
+            let msg = record.args().to_string();
+            writeln!(
+                buf,
+                "{}",
+                serde_json::json!({
+                    "time": ts.to_string(),
+                    "level": record.level().as_str().to_ascii_lowercase(),
+                    "target": record.target(),
+                    "message": msg,
+                })
+            )
+        });
+    } else {
+        builder.format_timestamp_millis();
+    }
+    builder.init();
+}
+
+/// Sets up the rayon thread pool: `--threads` if given, otherwise the CPUs available to this
+/// process capped by the cgroup CPU quota (containers).
+fn configure_threads(threads: Option<usize>) -> Result<()> {
+    let n = threads.unwrap_or_else(planetore_core::stats::effective_cpus);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .build_global()
+        .context("set up thread pool")?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .format_timestamp_millis()
-        .init();
     let cli = Cli::parse();
+    init_logging(&cli);
     #[cfg(feature = "cloud")]
     planetore_core::output::set_remote(Box::new(planetore_cloud::ObjectStorage::new()));
     // Commands that only print results exit silently when the reader closes early (`| head`): Rust
@@ -1009,6 +1108,7 @@ fn main() -> Result<()> {
             | Command::CheckStyle(_)
             | Command::Validate(_)
             | Command::JsonSchema(_)
+            | Command::Doctor(_)
             | Command::Dict(DictCommand::List)
     ) {
         default_sigpipe();
@@ -1027,29 +1127,23 @@ fn main() -> Result<()> {
     }) {
         log::warn!("cannot handle Ctrl-C: {e}");
     }
+    let threads = match &cli.command {
+        Command::Build(a) => a.threads,
+        Command::Tile(a) => a.threads,
+        _ => None,
+    };
+    configure_threads(threads)?;
     match cli.command {
         Command::Build(args) => {
-            if let Some(n) = args.threads {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(n)
-                    .build_global()
-                    .context("set up thread pool")?;
-            }
             if args.watch {
                 build_watch(args)
+            } else if args.download_only {
+                download_only_build(args)
             } else {
                 build(args).map(drop)
             }
         }
-        Command::Tile(args) => {
-            if let Some(n) = args.threads {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(n)
-                    .build_global()
-                    .context("set up thread pool")?;
-            }
-            tile(args)
-        }
+        Command::Tile(args) => tile(args),
         Command::Inspect(args) => inspect(args),
         Command::Compare(args) => compare(args),
         Command::Merge(args) => merge(args),
@@ -1084,6 +1178,7 @@ fn main() -> Result<()> {
             std::io::Write::flush(&mut out)?;
             Ok(())
         }
+        Command::Doctor(args) => doctor(args),
         Command::Serve(a) => serve::run(serve::Options {
             file: a.file,
             bind: a.bind,
@@ -1343,6 +1438,108 @@ fn dict(c: DictCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `planetore doctor`: check the runtime environment for container / batch runs.
+fn doctor(args: DoctorArgs) -> Result<()> {
+    let output_dir = match &args.output_dir {
+        Some(p) => p.clone(),
+        None => std::env::current_dir().context("current directory")?,
+    };
+    let check_dir = |dir: &std::path::Path| -> (bool, Option<u64>, Option<String>) {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return (false, None, Some(format!("create {}: {e}", dir.display())));
+        }
+        let free = diskspace::free_space(dir).map(|f| f.bytes);
+        let probe = dir.join(format!(".planetore-doctor-{}", std::process::id()));
+        let writable = match std::fs::write(&probe, b"") {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                (true, None)
+            }
+            Err(e) => (false, Some(format!("write {}: {e}", dir.display()))),
+        };
+        (writable.0, free, writable.1)
+    };
+    let (tmp_ok, tmp_free, tmp_err) = check_dir(&args.tmp_dir);
+    let (out_ok, out_free, out_err) = check_dir(&output_dir);
+    let host_cpus = std::thread::available_parallelism().map(|n| n.get()).ok();
+    let cpus = planetore_core::stats::effective_cpus();
+    let cpu_quota = planetore_core::stats::cgroup_cpu_quota();
+    let total = planetore_core::stats::total_memory_bytes();
+    let available = planetore_core::stats::available_memory_bytes();
+    let cgroup = planetore_core::stats::cgroup_memory();
+    let v = serde_json::json!({
+        "version": env!("PLANETORE_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "cpus": cpus,
+        "host_cpus": host_cpus,
+        "cpu_quota_cpus": cpu_quota,
+        "total_memory_bytes": total,
+        "available_memory_bytes": available,
+        "memory_limit_bytes": cgroup.map(|(limit, _)| limit),
+        "memory_usage_bytes": cgroup.map(|(_, usage)| usage),
+        "tmp_dir": {
+            "path": args.tmp_dir.to_string_lossy(),
+            "writable": tmp_ok,
+            "free_bytes": tmp_free,
+            "error": tmp_err,
+        },
+        "output_dir": {
+            "path": output_dir.to_string_lossy(),
+            "writable": out_ok,
+            "free_bytes": out_free,
+            "error": out_err,
+        },
+    });
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        let size = |b: Option<u64>| b.map_or_else(|| "unknown".to_string(), human_bytes);
+        println!("planetore {}", env!("PLANETORE_VERSION"));
+        println!(
+            "platform: {} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        println!(
+            "cpus: {}{}",
+            cpus,
+            cpu_quota.map_or_else(String::new, |q| format!(
+                " (cgroup quota {q}, host {})",
+                host_cpus.map_or_else(|| "unknown".to_string(), |n| n.to_string())
+            ))
+        );
+        println!(
+            "memory: {} total, {} available{}",
+            size(total),
+            size(available),
+            cgroup.map_or_else(String::new, |(limit, usage)| format!(
+                " (cgroup limit {}, usage {})",
+                human_bytes(limit),
+                human_bytes(usage)
+            ))
+        );
+        println!(
+            "tmp-dir: {} ({}, {} free){}",
+            args.tmp_dir.display(),
+            if tmp_ok { "writable" } else { "NOT writable" },
+            size(tmp_free),
+            tmp_err.map_or_else(String::new, |e| format!(": {e}"))
+        );
+        println!(
+            "output-dir: {} ({}, {} free){}",
+            output_dir.display(),
+            if out_ok { "writable" } else { "NOT writable" },
+            size(out_free),
+            out_err.map_or_else(String::new, |e| format!(": {e}"))
+        );
+    }
+    if !tmp_ok || !out_ok {
+        bail!("environment check failed: a directory is not writable");
+    }
+    Ok(())
 }
 
 /// Loads a schema; `-` is stdin. `args` are the `--arg NAME=VALUE` values.
@@ -1774,6 +1971,9 @@ fn build_watch(args: BuildArgs) -> Result<()> {
     if args.schema.as_os_str() == "-" {
         bail!("--watch needs a schema file (not stdin)");
     }
+    if args.download_only {
+        bail!("--watch and --download-only cannot be combined");
+    }
     loop {
         // Compare against the state before building so changes made during the build are caught.
         let files = watched_files(&args);
@@ -1996,6 +2196,209 @@ fn output_settings(args: &BuildArgs, schema: &planetore_schema::Output) -> Resul
     })
 }
 
+/// Default build manifest path: `<output>.manifest.json`.
+fn default_manifest_path(output: &std::path::Path) -> PathBuf {
+    let mut s = output.as_os_str().to_os_string();
+    s.push(".manifest.json");
+    PathBuf::from(s)
+}
+
+/// `build --download-only`: fetch missing sources and dictionary, then exit without building.
+fn download_only_build(args: BuildArgs) -> Result<()> {
+    let _protection = planetore_core::paths::protection_scope();
+    if args.offline {
+        bail!("--download-only cannot be combined with --offline");
+    }
+    if args.dry_run {
+        bail!("--download-only cannot be combined with --dry-run");
+    }
+    let mut schema = load_schema_lazy(&args.schema, &args.args)?;
+    override_sources(&mut schema, &args.sources)?;
+    if let Some(area) = &args.area {
+        download::apply_area(&mut schema, area, &args.sources, true)?;
+    }
+    download::missing_sources(&schema, true)?;
+    download::segmenter_dictionary(&schema, true)?;
+    for (name, def) in &schema.sources {
+        let paths = def.expand_paths().unwrap_or_default();
+        if !def.optional && (paths.is_empty() || paths.iter().any(|p| !p.exists())) {
+            bail!(
+                "source '{name}': {} is still missing after downloading",
+                def.path.display()
+            );
+        }
+    }
+    for (name, def) in &schema.sources {
+        if download::is_url(&def.path.to_string_lossy()) {
+            log::warn!(
+                "source '{name}' is a URL; --download-only does not keep URL sources \
+                 (they are fetched into a temporary directory during a build)"
+            );
+        }
+    }
+    log::info!("downloads complete (--download-only; no tiles built)");
+    Ok(())
+}
+
+/// `build --dry-run`: report sources, layers, zooms, missing inputs and estimated disk use
+/// without downloading or writing tiles. `--stats-json` writes the same summary as JSON.
+fn dry_run_build(
+    args: &BuildArgs,
+    schema: &Schema,
+    out: &OutputSettings,
+    named: &[PathBuf],
+    manifest_path: &Option<PathBuf>,
+) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut sources = Vec::new();
+    let mut lines = Vec::new();
+    let (mut pbf, mut other) = (0u64, 0u64);
+    for (name, def) in &schema.sources {
+        let mut paths = def
+            .expand_paths()
+            .unwrap_or_else(|_| vec![def.path.clone()]);
+        if paths.is_empty() {
+            paths.push(def.path.clone());
+        }
+        let absent = paths.iter().any(|p| !p.exists());
+        let todo = download::missing_urls(name, def)?;
+        let status = if !absent {
+            "ok".to_string()
+        } else if !todo.is_empty() && args.download {
+            format!(
+                "missing; would download from {}",
+                crate::http::shown(todo[0].0)
+            )
+        } else if def.optional {
+            "missing (optional; skipped)".to_string()
+        } else if !todo.is_empty() {
+            missing.push(format!(
+                "source '{name}': {} is missing (run with --download to fetch it)",
+                def.path.display()
+            ));
+            format!(
+                "missing; would fail without --download ({})",
+                crate::http::shown(todo[0].0)
+            )
+        } else {
+            missing.push(format!(
+                "source '{name}': {} is missing",
+                def.path.display()
+            ));
+            "missing; would fail".to_string()
+        };
+        for p in &paths {
+            let len = std::fs::metadata(p).map_or(0, |m| m.len());
+            if p.to_string_lossy().ends_with(".pbf") {
+                pbf += len;
+            } else {
+                other += len;
+            }
+        }
+        let kind = def.kind.clone().unwrap_or_else(|| "?".to_string());
+        let shown_paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        sources.push(serde_json::json!({
+            "name": name,
+            "kind": kind,
+            "paths": shown_paths,
+            "optional": def.optional,
+            "status": status,
+        }));
+        lines.push(format!(
+            "source {name} ({kind}): {} [{status}]",
+            shown_paths.join(", ")
+        ));
+    }
+    let layers: Vec<String> = schema.layers.iter().map(|l| l.name.clone()).collect();
+    let min_zoom = args.minzoom.unwrap_or(schema.min_zoom);
+    let max_zoom = args.maxzoom.unwrap_or(schema.max_zoom);
+    let tile_compression = planetore_core::output::compression_for(
+        &out.path,
+        out.tile_compression,
+        TileCompression::Gzip,
+    )?;
+    let estimate = diskspace::estimate(
+        pbf,
+        other,
+        args.part.map_or(1, |(_, n)| n),
+        args.sort_chunk_size,
+    );
+    let tmp_free = diskspace::free_space(&args.tmp_dir).map(|f| f.bytes);
+    let out_free = if planetore_core::output::is_remote(&out.path) {
+        None
+    } else {
+        diskspace::free_space(&out.path).map(|f| f.bytes)
+    };
+    println!("dry run: would build {}", out.path.display());
+    println!("  schema: {} ({})", schema.name, args.schema.display());
+    println!(
+        "  zooms: {min_zoom}..{max_zoom}, tile type {}, compression {}",
+        out.tile_type.name(),
+        tile_compression.name()
+    );
+    println!("  layers ({}): {}", layers.len(), layers.join(", "));
+    for l in &lines {
+        println!("  {l}");
+    }
+    println!(
+        "  estimated temporary files: {}, output: {}",
+        human_bytes(estimate.tmp),
+        human_bytes(estimate.output)
+    );
+    if let Some(b) = tmp_free {
+        println!(
+            "  free space at --tmp-dir {}: {}",
+            args.tmp_dir.display(),
+            human_bytes(b)
+        );
+    }
+    if let Some(b) = out_free {
+        println!(
+            "  free space at output {}: {}",
+            out.path.display(),
+            human_bytes(b)
+        );
+    }
+    if let Some(m) = manifest_path {
+        println!("  manifest: {}", m.display());
+    }
+    if !missing.is_empty() {
+        bail!(
+            "dry run: {} missing input(s):\n  {}",
+            missing.len(),
+            missing.join("\n  ")
+        );
+    }
+    if let Some(p) = &args.stats_json {
+        let inputs: Vec<PathBuf> = named.iter().cloned().chain(schema.read_files()).collect();
+        let mut written = vec![("--stats-json", p.as_path())];
+        written.extend(manifest_path.as_deref().map(|p| ("--manifest", p)));
+        let j = serde_json::json!({
+            "dry_run": true,
+            "schema": schema.name,
+            "output": out.path.to_string_lossy(),
+            "min_zoom": min_zoom,
+            "max_zoom": max_zoom,
+            "tile_type": out.tile_type.name(),
+            "tile_compression": tile_compression.name(),
+            "layers": layers,
+            "sources": sources,
+            "estimated_tmp_bytes": estimate.tmp,
+            "estimated_output_bytes": estimate.output,
+            "free_tmp_bytes": tmp_free,
+            "free_output_bytes": out_free,
+        });
+        outputs::write_checked(
+            "--stats-json",
+            p,
+            serde_json::to_string_pretty(&j)?.as_bytes(),
+            &written,
+            inputs.iter().map(PathBuf::as_path),
+        )?;
+    }
+    Ok(())
+}
+
 /// Returns the path of the built output.
 fn build(args: BuildArgs) -> Result<PathBuf> {
     // The inputs registered by this build are released when it ends (also on failure), so a
@@ -2004,6 +2407,22 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
     let started = std::time::Instant::now();
     let mut schema = load_schema_lazy(&args.schema, &args.args)?;
     let out = output_settings(&args, &schema.output)?;
+    if args.offline && args.download {
+        bail!("--offline cannot be combined with --download (one forbids network access)");
+    }
+    if args.watch && args.dry_run {
+        bail!("--watch and --dry-run cannot be combined");
+    }
+    let manifest_path: Option<PathBuf> = args
+        .manifest
+        .clone()
+        .or_else(|| args.incremental.then(|| default_manifest_path(&out.path)));
+    if args.incremental && planetore_core::output::is_remote(&out.path) {
+        bail!(
+            "--incremental needs a local output file (the manifest is kept next to the output; \
+             use --manifest FILE for a manifest with an object storage output)"
+        );
+    }
     if planetore_core::output::is_remote(&out.path) {
         if args.watch {
             bail!("--watch serves the output from local disk; give a local output path");
@@ -2012,17 +2431,21 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
             bail!("--explain reads the output back; give a local output path");
         }
     }
+    override_sources(&mut schema, &args.sources)?;
+    if args.offline {
+        download::check_offline(&schema)?;
+    }
     // An engine a plugin provides is opened after the plugins are created (below), and a
     // dictionary to download after downloading it
-    if schema
-        .joins
-        .segmenter
-        .as_ref()
-        .is_some_and(|sg| !sg.is_deferred())
+    if !args.dry_run
+        && schema
+            .joins
+            .segmenter
+            .as_ref()
+            .is_some_and(|sg| !sg.is_deferred())
     {
         await_segmenter(&schema, args.watch)?;
     }
-    override_sources(&mut schema, &args.sources)?;
     // What is known to be read now (the command line's files, and the schema's with `--source`
     // applied) is kept from every download's work files from the first one on (`--area`); what
     // the downloads add is registered after them
@@ -2040,15 +2463,25 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
             .map(PathBuf::as_path),
     );
     if let Some(area) = &args.area {
-        download::apply_area(&mut schema, area, &args.sources)?;
+        let allow_download = !args.offline && !args.dry_run;
+        match download::apply_area(&mut schema, area, &args.sources, allow_download) {
+            Ok(()) => {}
+            Err(e) if args.dry_run => log::info!("dry run: {e:#}"),
+            Err(e) => return Err(e),
+        }
     }
     // Before downloading anything else: the outputs against the files known now (downloads only
     // create files that are not there; all inputs are checked again below)
     {
         let mut written = vec![("output", out.path.as_path())];
         written.extend(args.stats_json.as_deref().map(|p| ("--stats-json", p)));
+        written.extend(manifest_path.as_deref().map(|p| ("--manifest", p)));
         let known: Vec<PathBuf> = named.iter().cloned().chain(schema.read_files()).collect();
         outputs::check(&written, known.iter().map(PathBuf::as_path))?;
+    }
+    if args.dry_run {
+        dry_run_build(&args, &schema, &out, &named, &manifest_path)?;
+        return Ok(out.path);
     }
     download::missing_sources(&schema, args.download)?;
     if download::segmenter_dictionary(&schema, args.download)? {
@@ -2068,6 +2501,7 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
     let out_path = out.path.clone();
     let mut written = vec![("output", out_path.as_path())];
     written.extend(args.stats_json.as_deref().map(|p| ("--stats-json", p)));
+    written.extend(manifest_path.as_deref().map(|p| ("--manifest", p)));
     outputs::check(&written, inputs.iter().map(PathBuf::as_path))?;
     warn_about_disk_space(&schema, &args, &out.path);
     let min_zoom = args.minzoom.unwrap_or(schema.min_zoom);
@@ -2382,89 +2816,220 @@ fn build(args: BuildArgs) -> Result<PathBuf> {
         tilestats: out.tilestats,
         tilestats_limits: out.tilestats_limits,
     };
+    // Incremental builds: fingerprint the options and inputs, and skip the build when the
+    // previous manifest says the output is already up to date.
+    let incremental_options = serde_json::json!({
+        "schema": std::path::absolute(&args.schema)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| args.schema.to_string_lossy().into_owned()),
+        "output": out.path.to_string_lossy().into_owned(),
+        "args": args.args,
+        "sources": args.sources,
+        "area": args.area,
+        "min_zoom": min_zoom,
+        "max_zoom": max_zoom,
+        "bounds": bounds,
+        "world_bounds": options.world_bounds(),
+        "part": args.part,
+        "only_layers": args.only_layers,
+        "exclude_layers": args.exclude_layers,
+        "tile_compression": tile_compression.name(),
+        "tile_type": out.tile_type.name(),
+        "max_tile_bytes": options.max_tile_bytes,
+        "max_tile_features": options.max_tile_features,
+        "fail_on_oversize": options.fail_on_oversize,
+        "omit_empty_layers": options.omit_empty_layers,
+        "tilestats": options.tilestats,
+        "tilestats_limits": [
+            options.tilestats_limits.attributes,
+            options.tilestats_limits.sample_values,
+            options.tilestats_limits.values,
+        ],
+        "node_store": args.node_store.to_string(),
+        "explain": args.explain,
+        "polygon": args.polygon,
+        "wikidata": args.wikidata,
+        "planetore_version": env!("PLANETORE_VERSION"),
+    });
+    let previous = match &manifest_path {
+        Some(p) => match planetore_core::incremental::BuildManifest::load(p) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("{e:#}");
+                None
+            }
+        },
+        None => None,
+    };
+    let input_fingerprints = match &manifest_path {
+        Some(_) => planetore_core::incremental::fingerprint_inputs(
+            &inputs,
+            previous.as_ref(),
+            args.verify_inputs,
+        )?,
+        None => Vec::new(),
+    };
+    let build_fingerprint =
+        planetore_core::incremental::fingerprint(&incremental_options, &input_fingerprints);
+    if args.incremental
+        && targets.is_empty()
+        && let Some(prev) = &previous
+    {
+        if prev.is_up_to_date(&build_fingerprint, &out.path) {
+            log::info!(
+                "incremental: {} is up to date ({} inputs and options unchanged); skipping build",
+                out.path.display(),
+                input_fingerprints.len()
+            );
+            if let Some(p) = &args.stats_json {
+                outputs::write_checked(
+                    "--stats-json",
+                    p,
+                    serde_json::to_string_pretty(&prev.stats)?.as_bytes(),
+                    &written,
+                    inputs.iter().map(PathBuf::as_path),
+                )?;
+            }
+            return Ok(out.path);
+        }
+        let changed = planetore_core::incremental::changed_inputs(prev, &input_fingerprints);
+        if changed.is_empty() {
+            log::info!("incremental: build options changed since the last build; rebuilding");
+        } else {
+            let shown: Vec<String> = changed.iter().take(5).cloned().collect();
+            let more = changed.len().saturating_sub(shown.len());
+            log::info!(
+                "incremental: {} input(s) changed since the last build: {}{}; rebuilding",
+                changed.len(),
+                shown.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
     let pipeline = Pipeline::new(options, schema.layers.clone(), plugins);
     let refs: Vec<&dyn Source> = sources.iter().map(|s| s.as_ref()).collect();
     let setup_time = started.elapsed();
     let mut stats = pipeline.run(&refs, &out.path)?;
     stats.setup_time = setup_time;
-    eprint!("{stats}");
+    if JSON_LOGS.load(std::sync::atomic::Ordering::Relaxed) {
+        log::info!("{stats}");
+    } else {
+        eprint!("{stats}");
+    }
     if let Some(w) = empty_output_warning(&stats, args.part.is_some()) {
         log::warn!("{w}");
     }
     if !targets.is_empty() {
         print!("{}", explain::report(&recorder, &targets, &out.path)?);
     }
+    let a = &stats.assemble;
+    let stats_j = serde_json::json!({
+        "source_features": stats.source_features,
+        "features": stats.features,
+        "records": stats.records,
+        "sort_disk_bytes": stats.sort_disk_bytes,
+        "sort_send_wait_seconds": stats.sort_send_wait.as_secs_f64(),
+        "sort_writer_wait_seconds": stats.sort_writer_wait.as_secs_f64(),
+        "tiles": stats.tiles,
+        "tile_contents": stats.tile_contents,
+        "output_bytes": stats.output_bytes,
+        "cpus": planetore_core::stats::effective_cpus(),
+        "host_cpus": std::thread::available_parallelism().map(|n| n.get()).ok(),
+        "cpu_quota_cpus": planetore_core::stats::cgroup_cpu_quota(),
+        "total_memory_bytes": planetore_core::stats::total_memory_bytes(),
+        "available_memory_bytes": planetore_core::stats::available_memory_bytes(),
+        "memory_limit_bytes": planetore_core::stats::cgroup_memory().map(|(limit, _)| limit),
+        "memory_usage_bytes": planetore_core::stats::cgroup_memory().map(|(_, usage)| usage),
+        "read_seconds": stats.read_time.as_secs_f64(),
+        "sort_seconds": stats.sort_time.as_secs_f64(),
+        "write_seconds": stats.write_time.as_secs_f64(),
+        "setup_seconds": stats.setup_time.as_secs_f64(),
+        "total_seconds": (stats.setup_time + stats.total_time).as_secs_f64(),
+        "peak_rss_bytes": stats.peak_rss_bytes,
+        "large_tiles": stats.large_tiles,
+        "thinned_tiles": stats.thinned_tiles,
+        "coalesced_tiles": stats.coalesced_tiles,
+        "over_limit_tiles": stats.over_limit_tiles,
+        "over_limit_at_max_zoom": stats.over_limit_at_max_zoom,
+        "largest_tiles": stats.largest.iter().map(|(t, b)| serde_json::json!({
+            "tile": format!("{}/{}/{}", t.z, t.x, t.y),
+            "bytes": b,
+        })).collect::<Vec<_>>(),
+        "encode_loop_seconds": {
+            "batches": stats.encode_loop.batches,
+            "threads": stats.encode_loop.threads,
+            "wall": stats.encode_loop.wall.as_secs_f64(),
+            "cpu": stats.encode_loop.cpu.as_secs_f64(),
+            "read": stats.encode_loop.read.as_secs_f64(),
+            "readers": stats.encode_loop.readers,
+            "ranges": stats.encode_loop.ranges,
+            "write": stats.encode_loop.write.as_secs_f64(),
+            "waiting_for_encode": stats.encode_loop.waiting_for_encode.as_secs_f64(),
+            "waiting_for_room": stats.encode_loop.waiting_for_room.as_secs_f64(),
+        },
+        "encode_loop_full": {
+            "bytes": stats.encode_loop.full_of_bytes,
+            "batches": stats.encode_loop.full_of_batches,
+        },
+        "encode_in_flight": {
+            "limit_bytes": stats.encode_loop.limit.0,
+            "limit_batches": stats.encode_loop.limit.1,
+            "bytes": stats.encode_loop.in_flight.bytes,
+            "batches": stats.encode_loop.in_flight.batches,
+            "encoded_bytes": stats.encode_loop.done.bytes,
+            "encoded_batches": stats.encode_loop.done.batches,
+        },
+        "slowest_batches": stats.slowest_batches.iter().map(|b| serde_json::json!({
+            "first_tile": format!("{}/{}/{}", b.first.z, b.first.x, b.first.y),
+            "tiles": b.tiles,
+            "bytes": b.bytes,
+            "start_seconds": b.start.as_secs_f64(),
+            "seconds": b.took.as_secs_f64(),
+        })).collect::<Vec<_>>(),
+        "encode_cpu_seconds": {
+            "decode": a.decode.as_secs_f64(),
+            "tile_postprocess": a.tile.as_secs_f64(),
+            "mvt": a.mvt.as_secs_f64(),
+            "gzip": a.gzip.as_secs_f64(),
+            "layers": a.layers.iter().map(|(n, d)| (n.clone(), serde_json::json!(d.as_secs_f64())))
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+        },
+    });
     if let Some(p) = &args.stats_json {
-        let a = &stats.assemble;
-        let j = serde_json::json!({
-            "source_features": stats.source_features,
-            "features": stats.features,
-            "records": stats.records,
-            "sort_disk_bytes": stats.sort_disk_bytes,
-            "sort_send_wait_seconds": stats.sort_send_wait.as_secs_f64(),
-            "sort_writer_wait_seconds": stats.sort_writer_wait.as_secs_f64(),
-            "tiles": stats.tiles,
-            "tile_contents": stats.tile_contents,
-            "output_bytes": stats.output_bytes,
-            "read_seconds": stats.read_time.as_secs_f64(),
-            "sort_seconds": stats.sort_time.as_secs_f64(),
-            "write_seconds": stats.write_time.as_secs_f64(),
-            "setup_seconds": stats.setup_time.as_secs_f64(),
-            "total_seconds": (stats.setup_time + stats.total_time).as_secs_f64(),
-            "peak_rss_bytes": stats.peak_rss_bytes,
-            "large_tiles": stats.large_tiles,
-            "thinned_tiles": stats.thinned_tiles,
-            "coalesced_tiles": stats.coalesced_tiles,
-            "over_limit_tiles": stats.over_limit_tiles,
-            "over_limit_at_max_zoom": stats.over_limit_at_max_zoom,
-            "largest_tiles": stats.largest.iter().map(|(t, b)| serde_json::json!({
-                "tile": format!("{}/{}/{}", t.z, t.x, t.y),
-                "bytes": b,
-            })).collect::<Vec<_>>(),
-            "encode_loop_seconds": {
-                "batches": stats.encode_loop.batches,
-                "threads": stats.encode_loop.threads,
-                "wall": stats.encode_loop.wall.as_secs_f64(),
-                "cpu": stats.encode_loop.cpu.as_secs_f64(),
-                "read": stats.encode_loop.read.as_secs_f64(),
-                "readers": stats.encode_loop.readers,
-                "ranges": stats.encode_loop.ranges,
-                "write": stats.encode_loop.write.as_secs_f64(),
-                "waiting_for_encode": stats.encode_loop.waiting_for_encode.as_secs_f64(),
-                "waiting_for_room": stats.encode_loop.waiting_for_room.as_secs_f64(),
-            },
-            "encode_loop_full": {
-                "bytes": stats.encode_loop.full_of_bytes,
-                "batches": stats.encode_loop.full_of_batches,
-            },
-            "encode_in_flight": {
-                "limit_bytes": stats.encode_loop.limit.0,
-                "limit_batches": stats.encode_loop.limit.1,
-                "bytes": stats.encode_loop.in_flight.bytes,
-                "batches": stats.encode_loop.in_flight.batches,
-                "encoded_bytes": stats.encode_loop.done.bytes,
-                "encoded_batches": stats.encode_loop.done.batches,
-            },
-            "slowest_batches": stats.slowest_batches.iter().map(|b| serde_json::json!({
-                "first_tile": format!("{}/{}/{}", b.first.z, b.first.x, b.first.y),
-                "tiles": b.tiles,
-                "bytes": b.bytes,
-                "start_seconds": b.start.as_secs_f64(),
-                "seconds": b.took.as_secs_f64(),
-            })).collect::<Vec<_>>(),
-            "encode_cpu_seconds": {
-                "decode": a.decode.as_secs_f64(),
-                "tile_postprocess": a.tile.as_secs_f64(),
-                "mvt": a.mvt.as_secs_f64(),
-                "gzip": a.gzip.as_secs_f64(),
-                "layers": a.layers.iter().map(|(n, d)| (n.clone(), serde_json::json!(d.as_secs_f64())))
-                    .collect::<serde_json::Map<String, serde_json::Value>>(),
-            },
-        });
         outputs::write_checked(
             "--stats-json",
             p,
-            serde_json::to_string_pretty(&j)?.as_bytes(),
+            serde_json::to_string_pretty(&stats_j)?.as_bytes(),
+            &written,
+            inputs.iter().map(PathBuf::as_path),
+        )?;
+    }
+    if let Some(mp) = &manifest_path {
+        let output_size = std::fs::metadata(&out.path).map_or(0, |m| m.len());
+        let manifest = planetore_core::incremental::manifest_for(
+            env!("PLANETORE_VERSION"),
+            build_fingerprint,
+            input_fingerprints,
+            incremental_options,
+            started.elapsed().as_secs_f64(),
+            stats_j,
+            planetore_core::incremental::OutputFingerprint {
+                path: out.path.to_string_lossy().into_owned(),
+                size: output_size,
+                tiles: stats.tiles,
+                tile_entries: stats.tile_entries,
+                tile_contents: stats.tile_contents,
+                output_bytes: stats.output_bytes,
+            },
+        );
+        outputs::write_checked(
+            "--manifest",
+            mp,
+            &manifest.to_json()?,
             &written,
             inputs.iter().map(PathBuf::as_path),
         )?;

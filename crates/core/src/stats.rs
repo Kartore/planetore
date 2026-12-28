@@ -27,8 +27,8 @@ pub fn process_cpu_time() -> Option<std::time::Duration> {
     None
 }
 
-/// Physical memory (`MemTotal` in Linux `/proc/meminfo`, `hw.memsize` on macOS), or `None` if
-/// unavailable.
+/// Physical memory (`MemTotal` in Linux `/proc/meminfo`, `hw.memsize` on macOS), capped by the
+/// cgroup memory limit when running in a container, or `None` if unavailable.
 pub fn total_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -48,19 +48,227 @@ pub fn total_memory_bytes() -> Option<u64> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = s.lines().find(|l| l.starts_with("MemTotal:"))?;
-        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kb * 1024)
+        let host = meminfo_bytes("MemTotal:");
+        combine_total(host, cgroup_memory().map(|(limit, _)| limit))
     }
 }
 
-/// Available memory (`MemAvailable` in Linux `/proc/meminfo`), or `None` if unavailable.
+/// Available memory (`MemAvailable` in Linux `/proc/meminfo`), capped by the memory left in the
+/// cgroup when running in a container, or `None` if unavailable.
 pub fn available_memory_bytes() -> Option<u64> {
+    let host = meminfo_bytes("MemAvailable:");
+    let cgroup = cgroup_memory();
+    combine_available(host, cgroup.map(|(l, _)| l), cgroup.map(|(_, u)| u))
+}
+
+/// A value in bytes from `/proc/meminfo` (`key` includes the colon, e.g. `MemTotal:`).
+fn meminfo_bytes(key: &str) -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let line = s.lines().find(|l| l.starts_with(key))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
+}
+
+/// Memory limit (bytes) and current usage (bytes) of the cgroup this process belongs to, from
+/// cgroup v2 (`memory.max` / `memory.current`) or v1 (`memory.limit_in_bytes` /
+/// `memory.usage_in_bytes`). `None` if there is no finite cgroup limit (including when the limit
+/// is `max` or the v1 "unlimited" sentinel).
+pub fn cgroup_memory() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::PathBuf;
+        let (v2_path, v1_path, _) = proc_cgroup_paths();
+        let mut candidates: Vec<(PathBuf, &str, &str)> = Vec::new();
+        if let Some(path) = &v2_path {
+            candidates.push((
+                cgroup_join("/sys/fs/cgroup", path, "memory.max"),
+                "memory.max",
+                "memory.current",
+            ));
+        }
+        candidates.push((
+            PathBuf::from("/sys/fs/cgroup/memory.max"),
+            "memory.max",
+            "memory.current",
+        ));
+        if let Some(path) = &v1_path {
+            candidates.push((
+                cgroup_join("/sys/fs/cgroup/memory", path, "memory.limit_in_bytes"),
+                "memory.limit_in_bytes",
+                "memory.usage_in_bytes",
+            ));
+        }
+        candidates.push((
+            PathBuf::from("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+        ));
+        for (limit_path, _limit_name, usage_name) in candidates {
+            let Some(text) = std::fs::read_to_string(&limit_path).ok() else {
+                continue;
+            };
+            let Some(limit) = parse_cgroup_limit(&text) else {
+                continue;
+            };
+            let usage = limit_path
+                .parent()
+                .and_then(|dir| std::fs::read_to_string(dir.join(usage_name)).ok())
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            return Some((limit, usage));
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// The cgroup v2 path, v1 memory path and v1 cpu path of this process from `/proc/self/cgroup`.
+#[cfg(target_os = "linux")]
+fn proc_cgroup_paths() -> (Option<String>, Option<String>, Option<String>) {
+    let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let (mut v2, mut v1_memory, mut v1_cpu) = (None, None, None);
+    for line in proc_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if controllers.is_empty() && line.starts_with("0::") {
+            v2 = Some(path.trim().to_string());
+            continue;
+        }
+        for c in controllers.split(',') {
+            if c == "memory" {
+                v1_memory = Some(path.trim().to_string());
+            }
+            if c == "cpu" {
+                v1_cpu = Some(path.trim().to_string());
+            }
+        }
+    }
+    (v2, v1_memory, v1_cpu)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_join(base: &str, path: &str, file: &str) -> std::path::PathBuf {
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        std::path::PathBuf::from(base).join(file)
+    } else {
+        std::path::PathBuf::from(base).join(path).join(file)
+    }
+}
+
+/// CPU limit (in whole CPUs, rounded up) of the cgroup this process belongs to, from cgroup v2
+/// (`cpu.max`) or v1 (`cpu.cfs_quota_us` / `cpu.cfs_period_us`). `None` if there is no finite
+/// quota.
+pub fn cgroup_cpu_quota() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::PathBuf;
+        let (v2_path, _, v1_cpu_path) = proc_cgroup_paths();
+        let mut v2_candidates: Vec<PathBuf> = Vec::new();
+        if let Some(path) = &v2_path {
+            v2_candidates.push(cgroup_join("/sys/fs/cgroup", path, "cpu.max"));
+        }
+        v2_candidates.push(PathBuf::from("/sys/fs/cgroup/cpu.max"));
+        for p in v2_candidates {
+            if let Ok(text) = std::fs::read_to_string(&p)
+                && let Some(n) = parse_cpu_max(&text)
+            {
+                return Some(n);
+            }
+        }
+        let mut v1_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(path) = &v1_cpu_path {
+            let path = path.trim_start_matches('/');
+            if path.is_empty() {
+                v1_dirs.push(PathBuf::from("/sys/fs/cgroup/cpu"));
+            } else {
+                v1_dirs.push(PathBuf::from("/sys/fs/cgroup/cpu").join(path));
+            }
+        }
+        v1_dirs.push(PathBuf::from("/sys/fs/cgroup/cpu"));
+        for dir in v1_dirs {
+            let Some(quota) = std::fs::read_to_string(dir.join("cpu.cfs_quota_us"))
+                .ok()
+                .and_then(|t| t.trim().parse::<i64>().ok())
+            else {
+                continue;
+            };
+            if quota <= 0 {
+                continue;
+            }
+            let period = std::fs::read_to_string(dir.join("cpu.cfs_period_us"))
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(100_000);
+            if period == 0 {
+                continue;
+            }
+            return Some((quota as u64).div_ceil(period).max(1) as usize);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Effective CPU count for this process: available CPUs capped by the cgroup CPU quota.
+pub fn effective_cpus() -> usize {
+    let host = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    match cgroup_cpu_quota() {
+        Some(quota) => host.min(quota).max(1),
+        None => host,
+    }
+}
+
+/// Parses cgroup v2 `cpu.max` (`QUOTA PERIOD` or `max PERIOD`) into whole CPUs.
+fn parse_cpu_max(text: &str) -> Option<usize> {
+    let mut it = text.split_whitespace();
+    let quota = it.next()?;
+    if quota == "max" {
+        return None;
+    }
+    let quota: u64 = quota.parse().ok()?;
+    let period: u64 = it.next().and_then(|p| p.parse().ok()).unwrap_or(100_000);
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some(quota.div_ceil(period).max(1) as usize)
+}
+
+/// Parses a cgroup memory limit file. `max` and the very large v1 "unlimited" sentinel mean no
+/// limit.
+fn parse_cgroup_limit(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() || text == "max" {
+        return None;
+    }
+    let v: u64 = text.parse().ok()?;
+    (v < (1u64 << 60)).then_some(v)
+}
+
+fn combine_total(host: Option<u64>, limit: Option<u64>) -> Option<u64> {
+    match (host, limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn combine_available(host: Option<u64>, limit: Option<u64>, usage: Option<u64>) -> Option<u64> {
+    let cgroup = match (limit, usage) {
+        (Some(limit), Some(usage)) => Some(limit.saturating_sub(usage)),
+        (Some(limit), None) => Some(limit),
+        _ => None,
+    };
+    match (host, cgroup) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Bytes of the live [`CacheReservation`]s.
@@ -195,5 +403,53 @@ mod tests {
         assert_eq!(cache_reserved_bytes(), before + (5 << 20));
         drop(a);
         assert_eq!(cache_reserved_bytes(), before);
+    }
+
+    #[test]
+    fn cgroup_memory_limits_cap_host_memory() {
+        assert_eq!(parse_cgroup_limit("max\n"), None);
+        assert_eq!(parse_cgroup_limit(""), None);
+        // cgroup v1 "unlimited"
+        assert_eq!(parse_cgroup_limit("9223372036854771712"), None);
+        assert_eq!(parse_cgroup_limit("1073741824\n"), Some(1 << 30));
+        assert_eq!(parse_cgroup_limit("not a number"), None);
+        assert_eq!(parse_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cpu_max("200000 100000\n"), Some(2));
+        // Fractional quotas round up to a usable thread count.
+        assert_eq!(parse_cpu_max("150000 100000\n"), Some(2));
+        assert_eq!(parse_cpu_max("50000 100000\n"), Some(1));
+        assert_eq!(parse_cpu_max("0 100000\n"), None);
+
+        let gib = 1u64 << 30;
+        // Container limit below host total.
+        assert_eq!(combine_total(Some(64 * gib), Some(8 * gib)), Some(8 * gib));
+        // Host smaller than the cgroup limit (or no cgroup).
+        assert_eq!(combine_total(Some(4 * gib), Some(8 * gib)), Some(4 * gib));
+        assert_eq!(combine_total(Some(4 * gib), None), Some(4 * gib));
+        assert_eq!(combine_total(None, Some(8 * gib)), Some(8 * gib));
+        assert_eq!(combine_total(None, None), None);
+
+        // Available memory: min(host available, limit - usage).
+        assert_eq!(
+            combine_available(Some(32 * gib), Some(8 * gib), Some(6 * gib)),
+            Some(2 * gib)
+        );
+        assert_eq!(
+            combine_available(Some(2 * gib), Some(8 * gib), Some(6 * gib)),
+            Some(2 * gib)
+        );
+        // Usage above the limit saturates at zero rather than underflowing.
+        assert_eq!(
+            combine_available(Some(32 * gib), Some(8 * gib), Some(9 * gib)),
+            Some(0)
+        );
+        assert_eq!(
+            combine_available(Some(32 * gib), None, None),
+            Some(32 * gib)
+        );
+        assert_eq!(
+            combine_available(None, Some(8 * gib), Some(gib)),
+            Some(7 * gib)
+        );
     }
 }

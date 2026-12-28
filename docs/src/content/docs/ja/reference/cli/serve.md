@@ -21,6 +21,8 @@ planetore serve [OPTIONS] <FILE>
 
 | オプション | 説明 |
 |---|---|
+| `--log-level <LEVEL>` | ログレベル（error / warn / info / debug / trace）。デフォルト：RUST_LOG、無ければ info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | ログ形式：plain（人間向け）または json（コンテナのログ収集向けに1行1 JSON オブジェクト） [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `--port <PORT>` | 待ち受けるポート（0 で空きポートを選ぶ） [default: 8080] |
 | `--bind <BIND>` | 待ち受けるアドレス [default: 127.0.0.1] |
 | `--style <STYLE>` | 使うスタイル（JSON、`https://...` の URL も可）。ベクターソースはこのサーバーを向くようにする。省略時はレイヤーごとに色を分けたスタイルを生成する |

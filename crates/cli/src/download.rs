@@ -400,7 +400,12 @@ const PLANET_URL: &str = "https://planet.openstreetmap.org/pbf/planet-latest.osm
 /// (`hokkaido`, `japan`, `monaco`, ...; `planet` for the whole planet), downloading
 /// `NAME-latest.osm.pbf` into that source's directory if missing (Planetiler's `--area`).
 /// `overridden` names sources replaced by `--source`, which are left alone.
-pub fn apply_area(schema: &mut Schema, area: &str, overridden: &[String]) -> Result<()> {
+pub fn apply_area(
+    schema: &mut Schema,
+    area: &str,
+    overridden: &[String],
+    allow_download: bool,
+) -> Result<()> {
     let osm: Vec<String> = schema
         .sources
         .iter()
@@ -430,6 +435,13 @@ pub fn apply_area(schema: &mut Schema, area: &str, overridden: &[String]) -> Res
     let dir = def.path.parent().unwrap_or(Path::new("")).to_path_buf();
     let path = dir.join(format!("{}-latest.osm.pbf", area.replace(['/', '\\'], "-")));
     if !path.exists() {
+        if !allow_download {
+            bail!(
+                "--area {area}: {} is not there and downloads are disabled \
+                 (offline or dry-run mode)",
+                path.display()
+            );
+        }
         let url = area_url(area)?;
         log::info!("--area {area}: {}", crate::http::shown(&url));
         fetch_resumable(&url, &path).with_context(|| format!("--area {area}"))?;
@@ -437,6 +449,39 @@ pub fn apply_area(schema: &mut Schema, area: &str, overridden: &[String]) -> Res
     def.path = path;
     def.url = None;
     def.optional = false;
+    Ok(())
+}
+
+/// Checks that a build can run without the network: no source is a URL and every required source
+/// file and dictionary is already present. Used by `build --offline`.
+pub fn check_offline(schema: &Schema) -> Result<()> {
+    for (name, def) in &schema.sources {
+        if is_url(&def.path.to_string_lossy()) {
+            bail!(
+                "source '{name}': {} is a URL, but --offline forbids network access",
+                def.path.display()
+            );
+        }
+        let todo = missing_urls(name, def)?;
+        if !todo.is_empty() && !def.optional {
+            bail!(
+                "source '{name}': {} is not there (offline mode: network downloads are disabled)",
+                def.path.display()
+            );
+        }
+    }
+    if let Some(d) = schema.segmenter_download() {
+        let there = match d.dictionary.layout {
+            Layout::File { .. } => d.path.is_file(),
+            Layout::Dir { .. } => d.path.join("metadata.json").is_file(),
+        };
+        if !there && !d.optional {
+            bail!(
+                "segmenter: dictionary {} is not there (offline mode: network downloads are disabled)",
+                d.path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1335,16 +1380,16 @@ mod tests {
             dir.path(),
             "{type: osm, path: data/hokkaido-latest.osm.pbf, url: \"https://e.com/h.pbf\"}",
         );
-        apply_area(&mut s, "monaco", &[]).unwrap();
+        apply_area(&mut s, "monaco", &[], true).unwrap();
         assert_eq!(
             s.sources["s"].path,
             dir.path().join("data/monaco-latest.osm.pbf")
         );
         assert!(s.sources["s"].url.is_none());
         let mut s = schema(dir.path(), "{type: osm, path: data/x.osm.pbf}");
-        assert!(apply_area(&mut s, "monaco", &["s=other.pbf".into()]).is_err());
+        assert!(apply_area(&mut s, "monaco", &["s=other.pbf".into()], true).is_err());
         let mut s = schema(dir.path(), "{path: x.geojson}");
-        assert!(apply_area(&mut s, "monaco", &[]).is_err());
+        assert!(apply_area(&mut s, "monaco", &[], true).is_err());
     }
 
     #[test]

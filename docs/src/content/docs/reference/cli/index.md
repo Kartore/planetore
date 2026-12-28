@@ -10,7 +10,7 @@ This reference is generated from `planetore --help` and the help of each subcomm
 ## Usage
 
 ```sh
-planetore <COMMAND>
+planetore [OPTIONS] <COMMAND>
 ```
 
 ## Commands
@@ -35,11 +35,14 @@ planetore <COMMAND>
 | [`dict`](/reference/cli/dict/) | Download a dictionary for the schema's `segmenter:` (`build --download` does this for a schema with `segmenter: {download: NAME}`), or list them |
 | [`serve`](/reference/cli/serve/) | Serve PMTiles / MBTiles from a local HTTP server and view them in a browser (MapLibre) |
 | [`completions`](/reference/cli/completions/) | Print a shell completion script (e.g. `planetore completions bash > ~/.local/share/bash-completion/completions/planetore`) |
+| [`doctor`](/reference/cli/doctor/) | Check the runtime environment (CPU, memory / cgroup limits, temp and output directories, free space) for running in a container |
 
 ## Options
 
 | Option | Description |
 |---|---|
+| `--log-level <LEVEL>` | Log level (error / warn / info / debug / trace). Default: RUST_LOG, or info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | Log format: plain (human-readable) or json (one JSON object per line, for container log collectors) [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `-h, --help` | Print help |
 | `-V, --version` | Print version |
 

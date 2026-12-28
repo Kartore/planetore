@@ -122,6 +122,7 @@ RAID 0) with `planet-261214.osm.pbf` (96 GB).
 | `readings`, `wikidata`, `dict` | Prepare name readings, Wikidata name translations, and dictionaries for the Japanese text features |
 | `json-schema` | Print the JSON Schema of the schema format, for editor completion |
 | `completions` | Print a shell completion script |
+| `doctor` | Check the runtime environment for container / batch runs (CPUs, memory and cgroup limits, writable temp / output directories, free space) |
 
 Run `planetore <command> --help` for all options. Some notable `build` options:
 
@@ -132,7 +133,20 @@ Run `planetore <command> --help` for all options. Some notable `build` options:
 - `--part K/N` builds one of N parts, to be combined with `merge`
 - `--explain w123` shows which rule turned a feature into which layer, at which zooms and with which attributes
 - `--watch` rebuilds when the schema or the inputs change (use it together with `serve`)
+- `--incremental` skips the build when the schema, every input file and every output-affecting option are unchanged since the last build, using a manifest (`<output>.manifest.json` by default) with input SHA-256 fingerprints; changed inputs are logged before rebuilding. `--manifest FILE` writes the manifest without skipping, and `--verify-inputs` re-hashes inputs whose mtime/size look unchanged
+- `--download-only` fetches missing sources (and the dictionary) and exits without building; `--offline` forbids all network access; `--dry-run` reports sources, layers, zooms, missing inputs and estimated disk use without writing or downloading
 - Outputs can go straight to object storage: `-o s3://bucket/key.pmtiles` or `gs://bucket/key.pmtiles`
+
+## Containers and batch runs
+
+Planetore is a single self-contained binary; `planetore doctor` checks the runtime environment (CPUs, memory, cgroup limits, writable temp / output directories and free space). Behaviour that matters in containers:
+
+- **cgroup-aware resources.** Available memory, total memory, CPU count and the default thread pool respect cgroup v2 (`memory.max`, `cpu.max`) and v1 limits, so a container with a memory or CPU quota does not try to use the host's full capacity. `--sort-memory`, `--encode-memory` and `--threads` still override the automatic values.
+- **Environment variables.** Common options can be set from the environment: `PLANETORE_TMP_DIR`, `PLANETORE_THREADS`, `PLANETORE_SORT_CHUNK_SIZE`, `PLANETORE_SORT_MEMORY`, `PLANETORE_ENCODE_MEMORY`, `PLANETORE_BOUNDS`, `PLANETORE_DOWNLOAD`, `PLANETORE_DOWNLOAD_ONLY`, `PLANETORE_OFFLINE`, `PLANETORE_DRY_RUN`, `PLANETORE_VERIFY_INPUTS`, `PLANETORE_LOG_LEVEL` and `PLANETORE_LOG_FORMAT`. `RUST_LOG` still works.
+- **Structured logs.** `--log-format json` (or `PLANETORE_LOG_FORMAT=json`) writes one JSON object per line (`time`, `level`, `target`, `message`), including the build statistics summary, for container log collectors. `--log-level error|warn|info|debug|trace` sets the level.
+- **Separate fetch and build steps.** `--download-only` downloads missing sources and dictionaries and exits; `--offline` fails before any network access; `--incremental` skips unchanged builds and logs changed inputs; `--verify-inputs` hashes inputs even when size and mtime match.
+- **Dry run.** `--dry-run` validates inputs and prints what would be built, including missing files and estimated temporary / output disk use; with `--stats-json` it writes the summary as JSON and exits non-zero if a required input is missing.
+- **Safe interruption.** Ctrl-C / SIGTERM remove partial outputs, temporary sort files and extracted archives; outputs are renamed into place only when complete. `--tmp-dir` (or `PLANETORE_TMP_DIR`) puts temporary files on a mounted volume instead of the container's overlay filesystem.
 
 ## Schema
 

@@ -87,6 +87,10 @@
     {
       "label": "completions",
       "slug": "reference/cli/completions"
+    },
+    {
+      "label": "doctor",
+      "slug": "reference/cli/doctor"
     }
   ],
   "schema": [

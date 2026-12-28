@@ -21,6 +21,8 @@ planetore wikidata [OPTIONS] <INPUTS>...
 
 | オプション | 説明 |
 |---|---|
+| `--log-level <LEVEL>` | ログレベル（error / warn / info / debug / trace）。デフォルト：RUST_LOG、無ければ info [env: PLANETORE_LOG_LEVEL=] |
+| `--log-format <plain\|json>` | ログ形式：plain（人間向け）または json（コンテナのログ収集向けに1行1 JSON オブジェクト） [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `-o, --output <OUTPUT>` | 出力ファイル。存在すればまだ入っていない QID だけを取得して追加する |
 | `--source <NAME=PATH>` | スキーマのソースパスを上書きする（build と同様。例：--source osm=data/hokkaido.osm.pbf） |
 | `--arg <NAME=VALUE>` | スキーマ引数（`args:`）の値（build と同じ） |

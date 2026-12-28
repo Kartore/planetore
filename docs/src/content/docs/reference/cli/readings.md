@@ -21,7 +21,9 @@ planetore readings [OPTIONS] <INPUTS>...
 
 | Option | Description |
 |---|---|
+| `--log-level <LEVEL>` | Log level (error / warn / info / debug / trace). Default: RUST_LOG, or info [env: PLANETORE_LOG_LEVEL=] |
 | `-o, --output <OUTPUT>` | Output TSV (name, reading, count) |
+| `--log-format <plain\|json>` | Log format: plain (human-readable) or json (one JSON object per line, for container log collectors) [env: PLANETORE_LOG_FORMAT=] [default: plain] [possible values: plain, json] |
 | `--source <NAME=PATH>` | Override schema source paths (same as build) |
 | `--arg <NAME=VALUE>` | Values for schema arguments (`args:`) (same as build) |
 | `--name-tag <NAME_TAGS>` | Name tags, searched in this order (default name:ja, name) |
