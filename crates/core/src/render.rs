@@ -51,18 +51,10 @@ pub fn in_part(z: u8, id: u64, k: u32, n: u32) -> bool {
 }
 
 /// Per-worker scratch buffers reused while rendering features.
+#[derive(Default)]
 pub struct RenderScratch {
     simplify: SimplifyCache,
     attrs: Vec<u8>,
-}
-
-impl Default for RenderScratch {
-    fn default() -> Self {
-        Self {
-            simplify: SimplifyCache::new(),
-            attrs: Vec::new(),
-        }
-    }
 }
 
 impl RenderScratch {
