@@ -1081,7 +1081,16 @@ fn process_nodes<'a>(
     stats: &PassStats,
     keep_locations: bool,
 ) -> Vec<(i64, u64)> {
-    let mut out = Vec::new();
+    // Reserve exactly the block's node count so the coordinates do not grow through repeated
+    // reallocations (blocks hold thousands of nodes).
+    let mut out = Vec::with_capacity(if keep_locations {
+        block
+            .groups()
+            .map(|g| g.dense_nodes().len() + g.nodes().len())
+            .sum()
+    } else {
+        0
+    });
     let mut count = 0u64;
     let mut handle = |id: i64, lat: i32, lon: i32, tags: &[(&str, &str)]| {
         if !tags.is_empty() {

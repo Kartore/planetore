@@ -23,7 +23,7 @@ use crate::plugin::{FinishedFeature, LayerRegistry, Plugin, TilePatch};
 use crate::pmtiles::{TileCompression, TileType, WriterOptions, gzip_capped};
 use crate::progress::{Progress, Unit, human_bytes};
 use crate::record::{SortKey, decode_feature, decode_tagged_feature};
-use crate::render::Renderer;
+use crate::render::{RenderScratch, Renderer};
 use crate::sorter::{RecordBuf, SortedRuns, Sorter, SorterSink};
 use crate::stats::peak_rss_bytes;
 use crate::tileid::TileCoord;
@@ -273,6 +273,7 @@ impl<'a> SourceContext<'a> {
             source_features: 0,
             out_features: 0,
             records: 0,
+            render_scratch: RenderScratch::new(),
         }
     }
 }
@@ -303,6 +304,7 @@ pub struct FeatureWorker<'a> {
     source_features: u64,
     out_features: u64,
     records: u64,
+    render_scratch: RenderScratch,
 }
 
 impl FeatureWorker<'_> {
@@ -401,12 +403,13 @@ impl FeatureWorker<'_> {
                 self.bounds[3] = self.bounds[3].max(b[3]);
             }
             self.out_features += 1;
-            self.records += self.ctx.renderer.render_tagged_with_bbox(
+            self.records += self.ctx.renderer.render_tagged_with_bbox_scratch(
                 &f,
                 &mut self.buf,
                 Some(&mut self.fills),
                 tag,
                 Some(b),
+                &mut self.render_scratch,
             ) as u64;
         }
         self.features = features;

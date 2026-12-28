@@ -469,6 +469,18 @@ fn simplify_forced(points: &[Point], tolerance: f64, forced: i32) -> Vec<Point> 
     simplify_forced_side(points, tolerance, forced, None)
 }
 
+#[derive(Default)]
+struct SimplifyScratch {
+    keep: Vec<bool>,
+    stack: Vec<(usize, usize, i32)>,
+    sig_stack: Vec<(usize, usize, i32, f64)>,
+}
+
+thread_local! {
+    static SIMPLIFY_SCRATCH: std::cell::RefCell<SimplifyScratch> =
+        std::cell::RefCell::new(SimplifyScratch::default());
+}
+
 /// With `side = Some(s)`, points where the cross product of edge a->b and p times s is negative
 /// (removing them would shrink the polygon) are always kept.
 fn simplify_forced_side(
@@ -480,53 +492,60 @@ fn simplify_forced_side(
     if points.len() <= 2 || (tolerance <= 0.0 && forced == 0) {
         return points.to_vec();
     }
+    let n = points.len();
     let sq = tolerance.max(0.0).powi(2);
-    let mut keep = vec![false; points.len()];
-    keep[0] = true;
-    keep[points.len() - 1] = true;
-    let mut stack = vec![(0usize, points.len() - 1, forced)];
-    while let Some((first, last, forced)) = stack.pop() {
-        let force = forced > 0;
-        let mut max = if force { -1.0 } else { sq };
-        let mut index = 0;
-        // Even within tolerance, split at the farthest point outside the edge (where removal
-        // shrinks).
-        let mut outside = -1.0;
-        let mut outside_index = 0;
-        for i in first + 1..last {
-            let (a, b, p) = (points[first], points[last], points[i]);
-            let d = seg_dist2(p, a, b);
-            if d > max {
-                max = d;
-                index = i;
+    SIMPLIFY_SCRATCH.with_borrow_mut(|scratch| {
+        let keep = &mut scratch.keep;
+        keep.clear();
+        keep.resize(n, false);
+        keep[0] = true;
+        keep[n - 1] = true;
+        let stack = &mut scratch.stack;
+        stack.clear();
+        stack.push((0usize, n - 1, forced));
+        while let Some((first, last, forced)) = stack.pop() {
+            let force = forced > 0;
+            let mut max = if force { -1.0 } else { sq };
+            let mut index = 0;
+            // Even within tolerance, split at the farthest point outside the edge (where removal
+            // shrinks).
+            let mut outside = -1.0;
+            let mut outside_index = 0;
+            for i in first + 1..last {
+                let (a, b, p) = (points[first], points[last], points[i]);
+                let d = seg_dist2(p, a, b);
+                if d > max {
+                    max = d;
+                    index = i;
+                }
+                if let Some(sg) = side {
+                    let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+                    if cross * sg < 0.0 && d > outside {
+                        outside = d;
+                        outside_index = i;
+                    }
+                }
             }
-            if let Some(sg) = side {
-                let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-                if cross * sg < 0.0 && d > outside {
-                    outside = d;
-                    outside_index = i;
+            if !force && max <= sq && outside >= 0.0 {
+                max = f64::INFINITY;
+                index = outside_index;
+            }
+            if force || max > sq {
+                keep[index] = true;
+                if index - first > 1 {
+                    stack.push((first, index, forced - 1));
+                }
+                if last - index > 1 {
+                    stack.push((index, last, forced - 2));
                 }
             }
         }
-        if !force && max <= sq && outside >= 0.0 {
-            max = f64::INFINITY;
-            index = outside_index;
-        }
-        if force || max > sq {
-            keep[index] = true;
-            if index - first > 1 {
-                stack.push((first, index, forced - 1));
-            }
-            if last - index > 1 {
-                stack.push((index, last, forced - 2));
-            }
-        }
-    }
-    points
-        .iter()
-        .zip(keep)
-        .filter_map(|(p, k)| k.then_some(*p))
-        .collect()
+        points
+            .iter()
+            .zip(keep.iter())
+            .filter_map(|(p, k)| (*k).then_some(*p))
+            .collect()
+    })
 }
 
 /// Computes, per point, the squared Douglas-Peucker tolerance at which it is kept: for squared
@@ -534,8 +553,9 @@ fn simplify_forced_side(
 /// points do not depend on the tolerance, and a point survives iff its distance and those of all
 /// ancestor splits exceed the tolerance, so the value is the min with the parent's. Endpoints and
 /// `forced` points get infinity.
-fn simplify_significance(points: &[Point], forced: i32) -> Vec<f64> {
-    let mut sig = vec![0.0; points.len()];
+fn simplify_significance_into(points: &[Point], forced: i32, sig: &mut Vec<f64>) {
+    sig.clear();
+    sig.resize(points.len(), 0.0);
     if let Some(s) = sig.first_mut() {
         *s = f64::INFINITY;
     }
@@ -543,41 +563,70 @@ fn simplify_significance(points: &[Point], forced: i32) -> Vec<f64> {
         *s = f64::INFINITY;
     }
     if points.len() <= 2 {
-        return sig;
+        return;
     }
-    let mut stack = vec![(0usize, points.len() - 1, forced, f64::INFINITY)];
-    while let Some((first, last, forced, parent)) = stack.pop() {
-        let mut max = -1.0;
-        let mut index = 0;
-        for i in first + 1..last {
-            let d = seg_dist2(points[i], points[first], points[last]);
-            if d > max {
-                max = d;
-                index = i;
+    SIMPLIFY_SCRATCH.with_borrow_mut(|scratch| {
+        let stack = &mut scratch.sig_stack;
+        stack.clear();
+        stack.push((0usize, points.len() - 1, forced, f64::INFINITY));
+        while let Some((first, last, forced, parent)) = stack.pop() {
+            let mut max = -1.0;
+            let mut index = 0;
+            for i in first + 1..last {
+                let d = seg_dist2(points[i], points[first], points[last]);
+                if d > max {
+                    max = d;
+                    index = i;
+                }
+            }
+            let v = if forced > 0 { parent } else { max.min(parent) };
+            sig[index] = v;
+            if index - first > 1 {
+                stack.push((first, index, forced - 1, v));
+            }
+            if last - index > 1 {
+                stack.push((index, last, forced - 2, v));
             }
         }
-        let v = if forced > 0 { parent } else { max.min(parent) };
-        sig[index] = v;
-        if index - first > 1 {
-            stack.push((first, index, forced - 1, v));
-        }
-        if last - index > 1 {
-            stack.push((index, last, forced - 2, v));
-        }
-    }
-    sig
+    });
 }
 
 /// Per-line/ring `simplify_significance` of a feature, computed in world coordinates and reused
 /// across zooms. Scales are powers of 2, so world and per-zoom distances compare exactly.
 #[derive(Default)]
+struct PartSig {
+    sig: Vec<f64>,
+    generation: u32,
+}
+
 pub struct SimplifyCache {
-    parts: Vec<Option<Vec<f64>>>,
+    parts: Vec<PartSig>,
+    generation: u32,
+}
+
+impl Default for SimplifyCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SimplifyCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            parts: Vec::new(),
+            generation: 1,
+        }
+    }
+
+    /// Starts a new feature: cached significance values are invalidated but their buffers are kept.
+    pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            for p in &mut self.parts {
+                p.generation = 0;
+            }
+            self.generation = 1;
+        }
     }
 
     /// Simplifies line/ring `part` (`world` in world coordinates) given as `scaled` at scale
@@ -595,9 +644,14 @@ impl SimplifyCache {
             return scaled.to_vec();
         }
         if self.parts.len() <= part {
-            self.parts.resize(part + 1, None);
+            self.parts.resize_with(part + 1, PartSig::default);
         }
-        let sig = self.parts[part].get_or_insert_with(|| simplify_significance(world, forced));
+        let p = &mut self.parts[part];
+        if p.generation != self.generation {
+            simplify_significance_into(world, forced, &mut p.sig);
+            p.generation = self.generation;
+        }
+        let sig = &p.sig;
         let sq = tolerance.max(0.0).powi(2) / (scale * scale);
         scaled
             .iter()
@@ -1027,6 +1081,11 @@ fn small_segment(line: &[Point], size: f64, scale: f64, id: u64) -> Option<Vec<P
     ])
 }
 
+thread_local! {
+    /// Reusable buffer for world-to-pixel scaled coordinates, one per slicing thread.
+    static SLICE_SCALED: RefCell<Vec<Point>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Same as [`slice_to_tiles_fill`]. When slicing one feature at several zooms, pass `cache` to
 /// reuse simplification work across zooms (same result).
 pub fn slice_to_tiles_cached(
@@ -1051,30 +1110,33 @@ pub fn slice_to_tiles_cached(
         Geometry::Line(ls) => {
             let mut out = Vec::with_capacity(ls.len());
             for (part, l) in ls.iter().enumerate() {
-                let scaled: Vec<Point> = l.iter().map(sc).collect();
-                // Length is measured after simplification (same as Planetiler). Simplification only
-                // shortens lines, so drop those already too short before simplifying.
-                let kept = line_length(&scaled) >= opts.min_size && {
-                    let s = match cache.as_deref_mut() {
-                        _ if opts.visvalingam => simplify_visvalingam(&scaled, tol, 2),
-                        Some(c) => c.simplify(part, l, &scaled, scale, tol, 0),
-                        None => simplify(&scaled, tol),
+                SLICE_SCALED.with_borrow_mut(|scaled| {
+                    scaled.clear();
+                    scaled.extend(l.iter().map(sc));
+                    // Length is measured after simplification (same as Planetiler). Simplification
+                    // only shortens lines, so drop those already too short before simplifying.
+                    let kept = line_length(scaled) >= opts.min_size && {
+                        let s = match cache.as_deref_mut() {
+                            _ if opts.visvalingam => simplify_visvalingam(scaled, tol, 2),
+                            Some(c) => c.simplify(part, l, scaled, scale, tol, 0),
+                            None => simplify(scaled, tol),
+                        };
+                        let ok = s.len() >= 2
+                            && (opts.min_size <= 0.0 || line_length(&s) >= opts.min_size);
+                        if ok {
+                            out.push(s);
+                        }
+                        ok
                     };
-                    let ok =
-                        s.len() >= 2 && (opts.min_size <= 0.0 || line_length(&s) >= opts.min_size);
-                    if ok {
-                        out.push(s);
+                    if !kept {
+                        small += 1;
+                        if let Some(id) = opts.keep_small
+                            && let Some(seg) = small_segment(scaled, opts.min_size, scale, id)
+                        {
+                            out.push(seg);
+                        }
                     }
-                    ok
-                };
-                if !kept {
-                    small += 1;
-                    if let Some(id) = opts.keep_small
-                        && let Some(seg) = small_segment(&scaled, opts.min_size, scale, id)
-                    {
-                        out.push(seg);
-                    }
-                }
+                });
             }
             PxGeom::Lines(out)
         }
@@ -1086,44 +1148,47 @@ pub fn slice_to_tiles_cached(
                 let mut rings = Vec::with_capacity(poly.len());
                 let mut outer_kept = true;
                 for (i, ring) in poly.iter().enumerate() {
-                    let scaled: Vec<Point> = ring.iter().map(sc).collect();
-                    // Size is measured after simplification (same as Planetiler); thin polygons
-                    // collapse and shrink. Short rings that are not simplified are used as is (the
-                    // unsimplified ring feeds keep_small).
-                    let (s, original) = match cache.as_deref_mut() {
-                        _ if opts.outward && scaled.len() > 4 => {
-                            (simplify_ring_outward(&scaled, tol, i == 0), Some(scaled))
+                    SLICE_SCALED.with_borrow_mut(|scaled| {
+                        scaled.clear();
+                        scaled.extend(ring.iter().map(sc));
+                        // Size is measured after simplification (same as Planetiler); thin polygons
+                        // collapse and shrink. Short rings that are not simplified are used as is
+                        // (the unsimplified ring feeds keep_small).
+                        let (s, has_original) = match cache.as_deref_mut() {
+                            _ if opts.outward && scaled.len() > 4 => {
+                                (simplify_ring_outward(scaled, tol, i == 0), true)
+                            }
+                            _ if opts.visvalingam && scaled.len() > 4 => {
+                                (simplify_visvalingam(scaled, tol, 4), true)
+                            }
+                            Some(_) if scaled.len() <= 4 => (scaled.clone(), false),
+                            Some(c) => (c.simplify(part, ring, scaled, scale, tol, 2), true),
+                            None => (simplify_ring(scaled, tol), true),
+                        };
+                        // Count points of dropped rings too (Planetiler counts the geometry before
+                        // dropping).
+                        all_points += s.len();
+                        if !outer_kept {
+                            return;
                         }
-                        _ if opts.visvalingam && scaled.len() > 4 => {
-                            (simplify_visvalingam(&scaled, tol, 4), Some(scaled))
+                        if s.len() >= 4 && ring_area_f(&s).abs() >= min_area {
+                            rings.push(s);
+                        } else if i == 0 {
+                            outer_kept = false;
+                            small += 1;
+                            if let Some(id) = opts.keep_small
+                                && let Some(sq) = small_square(
+                                    if has_original { scaled } else { &s },
+                                    opts.min_size,
+                                    scale,
+                                    id,
+                                )
+                            {
+                                rings.push(sq);
+                            }
                         }
-                        Some(_) if scaled.len() <= 4 => (scaled, None),
-                        Some(c) => (c.simplify(part, ring, &scaled, scale, tol, 2), Some(scaled)),
-                        None => (simplify_ring(&scaled, tol), Some(scaled)),
-                    };
+                    });
                     part += 1;
-                    // Count points of dropped rings too (Planetiler counts the geometry before
-                    // dropping).
-                    all_points += s.len();
-                    if !outer_kept {
-                        continue;
-                    }
-                    if s.len() >= 4 && ring_area_f(&s).abs() >= min_area {
-                        rings.push(s);
-                    } else if i == 0 {
-                        outer_kept = false;
-                        small += 1;
-                        if let Some(id) = opts.keep_small
-                            && let Some(sq) = small_square(
-                                original.as_deref().unwrap_or(&s),
-                                opts.min_size,
-                                scale,
-                                id,
-                            )
-                        {
-                            rings.push(sq);
-                        }
-                    }
                 }
                 if !rings.is_empty() {
                     out.push(rings);
