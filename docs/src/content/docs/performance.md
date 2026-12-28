@@ -3,24 +3,23 @@ title: Performance
 description: Planet builds compared with Planetiler.
 ---
 
-Building the whole planet with the OpenMapTiles layers, Planetore was about 4.6 times as fast as Planetiler and used about a fifth of the CPU time:
+Building the whole planet with the OpenMapTiles layers, Planetore was about 3.8 times as fast as Planetiler and used less than a quarter of the CPU time:
 
-| | Planetore 0.1.2 | Planetiler 0.11.2 |
+| | Planetore 0.1.3 | Planetiler 0.12.0 |
 |---|---|---|
-| Time | **5m57s** | 27m11s – 28m08s |
-| CPU time | 5h16m – 5h17m | 25h04m – 25h44m |
-| Peak memory (RSS) | 417 – 418 GiB | 330 – 364 GiB |
-| Disk reads | 97 GB | 363 – 421 GB |
-| Disk writes | 165 – 166 GB | 670 – 675 GB |
+| Time | **5m49s – 5m52s** | 22m10s – 22m18s |
+| CPU time | 5h09m – 5h11m | 21h54m – 22h03m |
+| Peak memory (RSS) | 416 GiB | 339 – 342 GiB |
+| Disk reads | 97 GB | 255 – 263 GB |
+| Disk writes | 152 – 153 GB | 368 GB |
 | Output (PMTiles, z0–14) | 85.4 GB | 85.2 GB |
-| Runs | 2 | 4 |
+| Runs | 2 | 2 |
 
 Measured in December 2026 on AWS r8gd.16xlarge instances (Graviton4, 64 vCPUs, 512 GiB of memory, two local NVMe SSDs in RAID 0) with `planet-261214.osm.pbf` (96 GB).
 
-- **Settings**: Planetore ran [examples/openmaptiles-plugin](https://github.com/Kartore/planetore/tree/main/examples/openmaptiles-plugin) with default options, and Planetiler its OpenMapTiles profile with the in-memory settings of its [planet guide](https://github.com/onthegomap/planetiler/blob/v0.11.2/PLANET.md) (`--storage=ram --nodemap-type=array`) and half of the memory as heap (`-Xmx247g`). Both merged buildings at z13 (the default) and left out Wikidata names. The times do not include downloads, and the page cache was dropped before each run.
+- **Settings**: Planetore ran [examples/openmaptiles-plugin](https://github.com/Kartore/planetore/tree/main/examples/openmaptiles-plugin) with default options, and Planetiler its OpenMapTiles profile with the in-memory settings of its [planet guide](https://github.com/onthegomap/planetiler/blob/v0.12.0/PLANET.md) (`--storage=ram --nodemap-type=array`) and half of the memory as heap (`-Xmx247g`). Both merged buildings at z13 (the default) and left out Wikidata names. The times do not include downloads, and the page cache was dropped before each run.
 - **Memory**: Planetore keeps sorted data in memory while there is room, so it uses more on a machine this size. `--sort-memory` limits it. The two have not been compared on smaller machines.
 - **Output**: the tilesets are not identical, but close in size and number of tiles (276.3 and 276.4 million). See [the differences from Planetiler](/guides/examples/#differences-from-planetiler).
-- **Tuning**: with `--encode-memory 4G`, which reads more tiles ahead of writing, Planetore took 5m25s (one run).
 
 The scripts to run the same comparison on EC2 are in [scripts/bench](https://github.com/Kartore/planetore/tree/main/scripts/bench).
 

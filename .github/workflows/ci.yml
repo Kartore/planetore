@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # Branch pushes are checked by pull_request; push only runs for main (e.g. after a merge)
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

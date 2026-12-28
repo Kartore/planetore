@@ -3,7 +3,9 @@ name: Docker
 # Checks that the Dockerfile still builds (the image is not pushed anywhere).
 # Rust code changes are covered by ci.yml, so this only runs when Docker-related files change.
 on:
+  # Branch pushes are checked by pull_request; push only runs for main (e.g. after a merge)
   push:
+    branches: [main]
     paths:
       - Dockerfile
       - .dockerignore
